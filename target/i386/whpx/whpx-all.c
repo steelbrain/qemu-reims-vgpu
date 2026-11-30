@@ -530,7 +530,8 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
 
     /* Assumes that cpu_synchronize_all_post_reset() runs cpu 0 first. */
-    if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0) {
+    if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0 &&
+        whp_dispatch.WHvResetPartition) {
         hr = whp_dispatch.WHvResetPartition(whpx->partition);
         if (FAILED(hr)) {
             error_report("WHPX: Failed to reset partition, hr=%08lx", hr);
@@ -3211,22 +3212,56 @@ static bool whpx_tsc_deadline_refused(void)
 {
     WHV_REGISTER_NAME name = WHvX64RegisterTscDeadline;
     WHV_REGISTER_VALUE value = {};
+    WHV_PARTITION_HANDLE probe = NULL;
+    WHV_PARTITION_PROPERTY prop = {};
     HRESULT hr;
+    bool refused = false;
 
-    hr = whp_dispatch.WHvCreateVirtualProcessor(whpx_global.partition, 0, 0);
+    /*
+     * Probe on a throwaway partition: on Windows 10 (e.g. 19045), deleting
+     * vCPU 0 on the real partition causes a subsequent WHvCreateVirtualProcessor
+     * for vCPU 0 in whpx_init_vcpu() to fail with E_INVALIDARG (0x80070057).
+     */
+    hr = whp_dispatch.WHvCreatePartition(&probe);
     if (FAILED(hr)) {
         return false;
     }
-    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
-                                                      0, &name, 1, &value);
-    whp_dispatch.WHvDeleteVirtualProcessor(whpx_global.partition, 0);
+    prop.ProcessorCount = 1;
+    hr = whp_dispatch.WHvSetPartitionProperty(
+        probe, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
+    if (FAILED(hr)) {
+        goto out;
+    }
+    if (whpx_irqchip_in_kernel()) {
+        WHV_X64_LOCAL_APIC_EMULATION_MODE mode =
+            WHvX64LocalApicEmulationModeX2Apic;
+        hr = whp_dispatch.WHvSetPartitionProperty(
+            probe, WHvPartitionPropertyCodeLocalApicEmulationMode,
+            &mode, sizeof(mode));
+        if (FAILED(hr)) {
+            goto out;
+        }
+    }
+    hr = whp_dispatch.WHvSetupPartition(probe);
+    if (FAILED(hr)) {
+        goto out;
+    }
+    hr = whp_dispatch.WHvCreateVirtualProcessor(probe, 0, 0);
+    if (FAILED(hr)) {
+        goto out;
+    }
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(probe, 0, &name, 1, &value);
+    whp_dispatch.WHvDeleteVirtualProcessor(probe, 0);
     if (FAILED(hr)) {
         warn_report("WHPX: Hyper-V refuses the TSC deadline timer's register,"
                     " hr=%08lx: the guest is offered no TSC deadline timer",
                     hr);
-        return true;
+        refused = true;
     }
-    return false;
+
+out:
+    whp_dispatch.WHvDeletePartition(probe);
+    return refused;
 }
 
 int whpx_accel_init(AccelState *as, MachineState *ms)
