@@ -3464,7 +3464,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
             &prop,
             sizeof(WHV_PARTITION_PROPERTY));
             if (FAILED(hr)) {
-                warn_report("WHPX: Failed to enable nested virtualization, hr=%08lx", hr);
+                warn_report("WHPX: Failed to enable nested virtualization, hr=%08lx; continuing without nested virt", hr);
+                processor_features.Bank1.NestedVirtSupport = 0;
         }
     }
 
