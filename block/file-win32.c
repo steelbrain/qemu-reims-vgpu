@@ -51,10 +51,6 @@ typedef struct RawWin32AIOData {
     size_t aio_nbytes;
     int64_t aio_offset;
     int aio_type;
-    bool direct;
-    uint32_t req_align;
-    size_t mem_align;
-    int ret;
 } RawWin32AIOData;
 
 typedef struct BDRVRawState {
@@ -147,13 +143,9 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
 static int aio_worker(void *arg)
 {
     RawWin32AIOData *aiocb = arg;
-    int ret = aiocb->ret;
+    int ret = 0;
     size_t count;
     QEMUIOVector *qiov = aiocb->qiov;
-
-    if (ret < 0) {
-        goto out;
-    }
 
     switch (aiocb->aio_type & QEMU_AIO_TYPE_MASK) {
     case QEMU_AIO_READ:
@@ -185,57 +177,47 @@ static int aio_worker(void *arg)
         break;
     }
 
-out:
-    if (aiocb->bounce_buf) {
-        qemu_vfree(aiocb->bounce_buf);
-    }
-    g_free(aiocb);
     return ret;
 }
 
-static BlockAIOCB *paio_submit(BlockDriverState *bs, HANDLE hfile,
-        int64_t offset, QEMUIOVector *qiov, int64_t bytes,
-        BlockCompletionFunc *cb, void *opaque, int type)
+static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
+        int64_t offset, QEMUIOVector *qiov, int64_t bytes, int type)
 {
-    RawWin32AIOData *acb = g_new0(RawWin32AIOData, 1);
-
-    acb->hfile = hfile;
-    acb->aio_type = type;
-    acb->aio_offset = offset;
-    acb->qiov = qiov;
-    acb->direct = bs->open_flags & BDRV_O_NOCACHE;
-    acb->req_align = bs->bl.request_alignment;
-    acb->mem_align = bdrv_min_mem_align(bs);
+    RawWin32AIOData acb = {
+        .hfile = hfile,
+        .aio_type = type,
+        .aio_offset = offset,
+        .qiov = qiov,
+    };
+    int ret;
 
     if (bytes < 0 || bytes > BDRV_REQUEST_MAX_BYTES ||
         (qiov && qiov->size != (uint64_t)bytes)) {
-        acb->ret = -EINVAL;
-        goto submit;
+        return -EINVAL;
     }
-    acb->aio_nbytes = bytes;
-    if (!acb->direct || bytes == 0) {
-        goto submit;
-    }
-    if (!QEMU_IS_ALIGNED(offset, acb->req_align) ||
-        !QEMU_IS_ALIGNED(bytes, acb->req_align)) {
-        acb->ret = -EINVAL;
-        goto submit;
-    }
-    if (qiov->niov > 1 ||
-        !QEMU_PTR_IS_ALIGNED(qiov->iov[0].iov_base, acb->mem_align)) {
-        acb->bounce_buf = qemu_try_blockalign(bs, bytes);
-        if (!acb->bounce_buf) {
-            acb->ret = -ENOMEM;
-            goto submit;
+    acb.aio_nbytes = bytes;
+    if (bytes && (bs->open_flags & BDRV_O_NOCACHE)) {
+        if (!QEMU_IS_ALIGNED(offset, bs->bl.request_alignment) ||
+            !QEMU_IS_ALIGNED(bytes, bs->bl.request_alignment)) {
+            return -EINVAL;
         }
-        if (type & QEMU_AIO_WRITE) {
-            iov_to_buf(qiov->iov, qiov->niov, 0, acb->bounce_buf, bytes);
+        if (qiov->niov > 1 ||
+            !QEMU_PTR_IS_ALIGNED(qiov->iov[0].iov_base,
+                                 bdrv_min_mem_align(bs))) {
+            acb.bounce_buf = qemu_try_blockalign(bs, bytes);
+            if (!acb.bounce_buf) {
+                return -ENOMEM;
+            }
+            if (type & QEMU_AIO_WRITE) {
+                iov_to_buf(qiov->iov, qiov->niov, 0, acb.bounce_buf, bytes);
+            }
         }
     }
 
-submit:
-    trace_file_paio_submit(acb, opaque, offset, (int)acb->aio_nbytes, type);
-    return thread_pool_submit_aio(aio_worker, acb, cb, opaque);
+    trace_file_paio_submit(&acb, NULL, offset, (int)acb.aio_nbytes, type);
+    ret = thread_pool_submit_co(aio_worker, &acb);
+    qemu_vfree(acb.bounce_buf);
+    return ret;
 }
 
 static int set_sparse(int fd)
@@ -628,41 +610,39 @@ fail:
     return ret;
 }
 
-static BlockAIOCB *raw_aio_preadv(BlockDriverState *bs,
-                                  int64_t offset, int64_t bytes,
-                                  QEMUIOVector *qiov, BdrvRequestFlags flags,
-                                  BlockCompletionFunc *cb, void *opaque)
+static int coroutine_fn raw_co_preadv(BlockDriverState *bs,
+                                       int64_t offset, int64_t bytes,
+                                       QEMUIOVector *qiov,
+                                       BdrvRequestFlags flags)
 {
     BDRVRawState *s = bs->opaque;
+
     if (s->aio) {
-        return win32_aio_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
-                                cb, opaque, QEMU_AIO_READ);
-    } else {
-        return paio_submit(bs, s->hfile, offset, qiov, bytes,
-                           cb, opaque, QEMU_AIO_READ);
+        return win32_aio_co_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
+                                   QEMU_AIO_READ);
     }
+    return paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_READ);
 }
 
-static BlockAIOCB *raw_aio_pwritev(BlockDriverState *bs,
-                                   int64_t offset, int64_t bytes,
-                                   QEMUIOVector *qiov, BdrvRequestFlags flags,
-                                   BlockCompletionFunc *cb, void *opaque)
+static int coroutine_fn raw_co_pwritev(BlockDriverState *bs,
+                                        int64_t offset, int64_t bytes,
+                                        QEMUIOVector *qiov,
+                                        BdrvRequestFlags flags)
 {
     BDRVRawState *s = bs->opaque;
+
     if (s->aio) {
-        return win32_aio_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
-                                cb, opaque, QEMU_AIO_WRITE);
-    } else {
-        return paio_submit(bs, s->hfile, offset, qiov, bytes,
-                           cb, opaque, QEMU_AIO_WRITE);
+        return win32_aio_co_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
+                                   QEMU_AIO_WRITE);
     }
+    return paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
 }
 
-static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
-                         BlockCompletionFunc *cb, void *opaque)
+static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
-    return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
+
+    return paio_co_submit(bs, s->hfile, 0, NULL, 0, QEMU_AIO_FLUSH);
 }
 
 static void raw_close(BlockDriverState *bs)
@@ -949,9 +929,9 @@ BlockDriver bdrv_file = {
     .bdrv_reopen_commit  = raw_reopen_commit,
     .bdrv_reopen_abort   = raw_reopen_abort,
 
-    .bdrv_aio_preadv    = raw_aio_preadv,
-    .bdrv_aio_pwritev   = raw_aio_pwritev,
-    .bdrv_aio_flush     = raw_aio_flush,
+    .bdrv_co_preadv          = raw_co_preadv,
+    .bdrv_co_pwritev         = raw_co_pwritev,
+    .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
 
     .bdrv_detach_aio_context = raw_detach_aio_context,
     .bdrv_attach_aio_context = raw_attach_aio_context,
@@ -1120,9 +1100,9 @@ static BlockDriver bdrv_host_device = {
     .bdrv_close             = raw_close,
     .bdrv_refresh_limits    = hdev_refresh_limits,
 
-    .bdrv_aio_preadv    = raw_aio_preadv,
-    .bdrv_aio_pwritev   = raw_aio_pwritev,
-    .bdrv_aio_flush     = raw_aio_flush,
+    .bdrv_co_preadv          = raw_co_preadv,
+    .bdrv_co_pwritev         = raw_co_pwritev,
+    .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
 
     .bdrv_detach_aio_context = raw_detach_aio_context,
     .bdrv_attach_aio_context = raw_attach_aio_context,

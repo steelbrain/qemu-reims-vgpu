@@ -27,11 +27,12 @@
 #include "block/block_int.h"
 #include "qemu/aio.h"
 #include "block/raw-aio.h"
-#include "qemu/aiocb.h"
 #include "qemu/error-report.h"
 #include "qemu/iov.h"
+#include "qemu/lockable.h"
 #include "qemu/memalign.h"
 #include "qemu/thread.h"
+#include "qemu/units.h"
 #include <windows.h>
 
 enum {
@@ -39,25 +40,39 @@ enum {
     WIN32_AIO_KEY_STOP,
 };
 
+#define WIN32_AIO_BOUNCE_MAX_CACHED 16
+
+static const struct {
+    size_t size;
+    unsigned int capacity;
+} bounce_buckets[] = {
+    { 64 * KiB, WIN32_AIO_BOUNCE_MAX_CACHED },
+    { 256 * KiB, 8 },
+    { MiB, 8 },
+};
+
+typedef struct Win32AioBounceBucket {
+    void *buffers[WIN32_AIO_BOUNCE_MAX_CACHED];
+    unsigned int count;
+} Win32AioBounceBucket;
+
 struct QEMUWin32AIOState {
     HANDLE hIOCP;
     QemuThread waiter_thread;
     AioContext *aio_ctx;
     bool skip_iocp_on_success;
+    QemuMutex pool_lock;
+    size_t pool_align;
+    Win32AioBounceBucket pool[ARRAY_SIZE(bounce_buckets)];
 };
 
-typedef struct QEMUWin32AIOCB {
-    BlockAIOCB common;
-    AioContext *req_ctx;
-    DWORD nbytes;
+typedef struct Win32AioCoReq {
     OVERLAPPED ov;
-    QEMUIOVector *qiov;
-    void *bounce_buf;
-    bool is_read;
-    int ret;
+    Coroutine *co;
+    AioContext *req_ctx;
     DWORD win32_err;
     DWORD transferred;
-} QEMUWin32AIOCB;
+} Win32AioCoReq;
 
 static int win32_error_to_errno(DWORD err)
 {
@@ -79,39 +94,53 @@ static int win32_error_to_errno(DWORD err)
     }
 }
 
-static void win32_aio_completion_cb_bh(void *opaque)
+static void *win32_aio_bounce_alloc(QEMUWin32AIOState *aio,
+                                    BlockDriverState *bs, size_t bytes,
+                                    int *bucket_out)
 {
-    QEMUWin32AIOCB *waiocb = opaque;
-    int ret = waiocb->ret;
+    int bucket = 0;
+    void *buf;
 
-    if (ret == 0 && waiocb->win32_err != ERROR_SUCCESS &&
-        !(waiocb->is_read && waiocb->win32_err == ERROR_HANDLE_EOF)) {
-        ret = win32_error_to_errno(waiocb->win32_err);
+    while (bucket < ARRAY_SIZE(bounce_buckets) &&
+           bytes > bounce_buckets[bucket].size) {
+        bucket++;
     }
-    if (ret == 0) {
-        DWORD count = waiocb->transferred;
-        QEMUIOVector *qiov = waiocb->qiov;
+    if (bucket == ARRAY_SIZE(bounce_buckets) ||
+        bdrv_min_mem_align(bs) > aio->pool_align) {
+        *bucket_out = -1;
+        return qemu_try_blockalign(bs, bytes);
+    }
 
-        if (count > waiocb->nbytes ||
-            (!waiocb->is_read && count < waiocb->nbytes)) {
-            ret = -EIO;
-        } else if (waiocb->is_read) {
-            if (waiocb->bounce_buf && count) {
-                iov_from_buf(qiov->iov, qiov->niov, 0, waiocb->bounce_buf,
-                             count);
-            }
-            if (count < waiocb->nbytes) {
-                qemu_iovec_memset(qiov, count, 0, waiocb->nbytes - count);
-            }
+    WITH_QEMU_LOCK_GUARD(&aio->pool_lock) {
+        Win32AioBounceBucket *pool = &aio->pool[bucket];
+
+        if (pool->count) {
+            *bucket_out = bucket;
+            return pool->buffers[--pool->count];
         }
     }
-
-    if (waiocb->bounce_buf) {
-        qemu_vfree(waiocb->bounce_buf);
+    buf = qemu_try_memalign(aio->pool_align, bounce_buckets[bucket].size);
+    if (buf) {
+        *bucket_out = bucket;
     }
-    waiocb->common.cb(waiocb->common.opaque, ret);
-    aio_context_unref(waiocb->req_ctx);
-    qemu_aio_unref(waiocb);
+    return buf;
+}
+
+static void win32_aio_bounce_free(QEMUWin32AIOState *aio, void *buf, int bucket)
+{
+    if (!buf) {
+        return;
+    }
+    if (bucket >= 0) {
+        Win32AioBounceBucket *pool = &aio->pool[bucket];
+        QEMU_LOCK_GUARD(&aio->pool_lock);
+
+        if (pool->count < bounce_buckets[bucket].capacity) {
+            pool->buffers[pool->count++] = buf;
+            return;
+        }
+    }
+    qemu_vfree(buf);
 }
 
 static void *win32_aio_waiter(void *opaque)
@@ -122,7 +151,9 @@ static void *win32_aio_waiter(void *opaque)
         DWORD count = 0;
         ULONG_PTR key;
         OVERLAPPED *ov;
-        QEMUWin32AIOCB *waiocb;
+        Win32AioCoReq *req;
+        AioContext *ctx;
+        Coroutine *co;
         BOOL ok = GetQueuedCompletionStatus(s->hIOCP, &count, &key, &ov,
                                             INFINITE);
         DWORD err = ok ? ERROR_SUCCESS : GetLastError();
@@ -137,121 +168,102 @@ static void *win32_aio_waiter(void *opaque)
         }
 
         assert(key == WIN32_AIO_KEY_IO);
-        waiocb = container_of(ov, QEMUWin32AIOCB, ov);
-        waiocb->win32_err = err;
-        waiocb->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
-        aio_bh_schedule_oneshot(waiocb->req_ctx, win32_aio_completion_cb_bh,
-                                waiocb);
+        req = container_of(ov, Win32AioCoReq, ov);
+        ctx = req->req_ctx;
+        co = req->co;
+        req->win32_err = err;
+        req->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
+        aio_co_schedule(ctx, co);
     }
     return NULL;
 }
 
-static const AIOCBInfo win32_aiocb_info = {
-    .aiocb_size         = sizeof(QEMUWin32AIOCB),
-};
-
-BlockAIOCB *win32_aio_submit(BlockDriverState *bs,
+int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         QEMUWin32AIOState *aio, HANDLE hfile,
-        uint64_t offset, uint64_t bytes, QEMUIOVector *qiov,
-        BlockCompletionFunc *cb, void *opaque, int type)
+        uint64_t offset, uint64_t bytes, QEMUIOVector *qiov, int type)
 {
-    QEMUWin32AIOCB *waiocb;
-    BlockAIOCB *acb;
+    Win32AioCoReq req;
+    void *bounce_buf = NULL;
+    int bucket = -1;
     void *buf;
     BOOL ok;
-    DWORD err;
+    DWORD sync_transferred = 0;
+    DWORD transferred;
+    DWORD win32_err;
+    int ret = 0;
     bool direct = bs->open_flags & BDRV_O_NOCACHE;
+    bool is_read = (type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_READ;
 
     assert(aio->aio_ctx);
-    waiocb = qemu_aio_get(&win32_aiocb_info, bs, cb, opaque);
-    acb = &waiocb->common;
-    waiocb->req_ctx = qemu_get_current_aio_context();
-    waiocb->nbytes = 0;
-    waiocb->qiov = qiov;
-    waiocb->bounce_buf = NULL;
-    waiocb->is_read = (type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_READ;
-    waiocb->ret = 0;
-    waiocb->win32_err = ERROR_SUCCESS;
-    waiocb->transferred = 0;
-    waiocb->ov = (OVERLAPPED) {
-        .Offset = (DWORD)offset,
-        .OffsetHigh = (DWORD)(offset >> 32),
-        .hEvent = NULL,
-    };
-
-    aio_context_ref(waiocb->req_ctx);
-
     if (bytes != qiov->size || bytes > BDRV_REQUEST_MAX_BYTES ||
         bytes > UINT32_MAX) {
-        waiocb->ret = -EINVAL;
-        goto complete;
+        return -EINVAL;
     }
-    waiocb->nbytes = (DWORD)bytes;
     if (bytes == 0) {
-        goto complete;
+        return 0;
     }
     if (direct && (!QEMU_IS_ALIGNED(offset, bs->bl.request_alignment) ||
                    !QEMU_IS_ALIGNED(bytes, bs->bl.request_alignment))) {
-        waiocb->ret = -EINVAL;
-        goto complete;
+        return -EINVAL;
     }
 
     if (qiov->niov > 1 ||
         (direct && !QEMU_PTR_IS_ALIGNED(qiov->iov[0].iov_base,
                                        bdrv_min_mem_align(bs)))) {
-        waiocb->bounce_buf = qemu_try_blockalign(bs, bytes);
-        if (!waiocb->bounce_buf) {
-            waiocb->ret = -ENOMEM;
-            goto complete;
+        bounce_buf = win32_aio_bounce_alloc(aio, bs, bytes, &bucket);
+        if (!bounce_buf) {
+            return -ENOMEM;
         }
-        if (!waiocb->is_read) {
-            iov_to_buf(qiov->iov, qiov->niov, 0, waiocb->bounce_buf, bytes);
+        if (!is_read) {
+            iov_to_buf(qiov->iov, qiov->niov, 0, bounce_buf, bytes);
         }
     }
-    buf = waiocb->bounce_buf ? waiocb->bounce_buf : qiov->iov[0].iov_base;
+    buf = bounce_buf ? bounce_buf : qiov->iov[0].iov_base;
 
-    if (waiocb->is_read) {
-        DWORD transferred = 0;
-
-        ok = ReadFile(hfile, buf, waiocb->nbytes,
-                      aio->skip_iocp_on_success ? &transferred : NULL,
-                      &waiocb->ov);
-        if (ok) {
-            if (aio->skip_iocp_on_success) {
-                waiocb->transferred = transferred;
-                goto complete;
-            }
-            /* Synchronous success still queues a completion packet. */
-            return acb;
-        }
+    /* The waiter can queue the coroutine before the system call returns. */
+    req = (Win32AioCoReq) {
+        .ov = {
+            .Offset = (DWORD)offset,
+            .OffsetHigh = (DWORD)(offset >> 32),
+            .hEvent = NULL,
+        },
+        .co = qemu_coroutine_self(),
+        .req_ctx = qemu_get_current_aio_context(),
+    };
+    if (is_read) {
+        ok = ReadFile(hfile, buf, (DWORD)bytes,
+                      aio->skip_iocp_on_success ? &sync_transferred : NULL,
+                      &req.ov);
     } else {
-        DWORD transferred = 0;
+        ok = WriteFile(hfile, buf, (DWORD)bytes,
+                       aio->skip_iocp_on_success ? &sync_transferred : NULL,
+                       &req.ov);
+    }
+    win32_err = ok ? ERROR_SUCCESS : GetLastError();
+    if (win32_err == ERROR_IO_PENDING || (ok && !aio->skip_iocp_on_success)) {
+        qemu_coroutine_yield();
+        win32_err = req.win32_err;
+        transferred = req.transferred;
+    } else {
+        transferred = ok ? sync_transferred : 0;
+    }
 
-        ok = WriteFile(hfile, buf, waiocb->nbytes,
-                       aio->skip_iocp_on_success ? &transferred : NULL,
-                       &waiocb->ov);
-        if (ok) {
-            if (aio->skip_iocp_on_success) {
-                waiocb->transferred = transferred;
-                goto complete;
-            }
-            /* Synchronous success still queues a completion packet. */
-            return acb;
+    if (win32_err != ERROR_SUCCESS &&
+        !(is_read && win32_err == ERROR_HANDLE_EOF)) {
+        ret = win32_error_to_errno(win32_err);
+    } else if (transferred > bytes || (!is_read && transferred < bytes)) {
+        ret = -EIO;
+    } else if (is_read) {
+        if (bounce_buf && transferred) {
+            iov_from_buf(qiov->iov, qiov->niov, 0, bounce_buf, transferred);
+        }
+        if (transferred < bytes) {
+            qemu_iovec_memset(qiov, transferred, 0, bytes - transferred);
         }
     }
-    err = GetLastError();
-    if (err == ERROR_IO_PENDING) {
-        return acb;
-    }
-    waiocb->win32_err = err;
-    if (!waiocb->is_read || err != ERROR_HANDLE_EOF) {
-        waiocb->ret = win32_error_to_errno(err);
-    }
 
-complete:
-    aio_bh_schedule_oneshot(waiocb->req_ctx, win32_aio_completion_cb_bh,
-                            waiocb);
-    return acb;
+    win32_aio_bounce_free(aio, bounce_buf, bucket);
+    return ret;
 }
 
 int win32_aio_attach(QEMUWin32AIOState *aio, HANDLE hfile)
@@ -280,7 +292,7 @@ void win32_aio_detach_aio_context(QEMUWin32AIOState *aio,
                                   AioContext *old_context)
 {
     assert(aio->aio_ctx == old_context);
-    /* Block layer drain has waited for all request callbacks. */
+    /* Block layer drain has waited for all requests to finish. */
     if (!PostQueuedCompletionStatus(aio->hIOCP, 0, WIN32_AIO_KEY_STOP, NULL)) {
         error_report("PostQueuedCompletionStatus failed: %lu", GetLastError());
         abort();
@@ -308,12 +320,22 @@ QEMUWin32AIOState *win32_aio_init(void)
     }
     s = g_new0(QEMUWin32AIOState, 1);
     s->hIOCP = port;
+    qemu_mutex_init(&s->pool_lock);
+    s->pool_align = qemu_real_host_page_size();
     return s;
 }
 
 void win32_aio_cleanup(QEMUWin32AIOState *aio)
 {
     assert(!aio->aio_ctx);
+    for (int i = 0; i < ARRAY_SIZE(aio->pool); i++) {
+        Win32AioBounceBucket *pool = &aio->pool[i];
+
+        for (unsigned int j = 0; j < pool->count; j++) {
+            qemu_vfree(pool->buffers[j]);
+        }
+    }
+    qemu_mutex_destroy(&aio->pool_lock);
     CloseHandle(aio->hIOCP);
     g_free(aio);
 }
