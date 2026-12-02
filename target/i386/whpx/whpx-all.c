@@ -28,6 +28,7 @@
 #include "hw/i386/x86.h"
 #include "hw/i386/apic_internal.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "qapi/error.h"
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-type-infos-common.h"
@@ -41,6 +42,7 @@
 #include "system/whpx-all.h"
 #include "system/whpx-common.h"
 #include "whpx-i386.h"
+#include "whpx-mmio.h"
 
 #include "emulate/x86_decode.h"
 #include "emulate/x86_emu.h"
@@ -1093,10 +1095,102 @@ static int emulate_msr_instruction(CPUState *cpu,
     return 0;
 }
 
-static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+/* Returns 1 if the original emulator must handle the exit. */
+static int whpx_try_mmio_write32(CPUState *cpu,
+                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+{
+    const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
+    const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+    WhpxMovStore32 store;
+
+    /* Require an unmapped GPA and a corresponding valid linear address. */
+    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
+        !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
+        !vp->ExecutionState.EferLma || !vp->Cs.Long ||
+        vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
+        vp->ExecutionState.InterruptionPending ||
+        (vp->Rflags & (TF_MASK | RF_MASK)) || cpu_single_stepping(cpu) ||
+        cpu->vcpu_dirty ||
+        !whpx_decode_mov_store32(mem->InstructionBytes,
+                                 mem->InstructionByteCount,
+                                 vp->InstructionLength, &store)) {
+        return 1;
+    }
+
+    WHV_REGISTER_NAME names[3];
+    WHV_REGISTER_VALUE values[3];
+    unsigned int reg_count = 0;
+
+    if (!store.immediate) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
+    }
+    unsigned int base_slot = reg_count;
+    if (store.has_base) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.base_reg];
+    }
+    unsigned int index_slot = reg_count;
+    if (store.has_index) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
+    }
+    if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
+        return 1;
+    }
+
+    uint64_t ea = whpx_mov_store32_ea(
+        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
+        store.has_index ? values[index_slot].Reg64 : 0);
+    if (!whpx_mmio_write32_address_valid(mem->Gpa, mem->Gva, ea)) {
+        return 1;
+    }
+
+    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
+    /* Once dispatched, the write must never be replayed by the emulator. */
+    const uint32_t data = cpu_to_le32(value);
+    MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
+                                             MEMTXATTRS_UNSPECIFIED, &data,
+                                             sizeof(data));
+
+    if (result != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "WHPX: MMIO write at GPA 0x%" PRIx64 " returned 0x%" PRIx32 "\n",
+                      (uint64_t)mem->Gpa, result);
+        if (result == MEMTX_ACCESS_ERROR) {
+            /* Like exec_mov(), leave RIP at the denied write. */
+            return 0;
+        }
+    }
+
+    /* As in the emulator, writes to unassigned addresses complete. */
+    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
+    if (cpu->vcpu_dirty) {
+        X86_CPU(cpu)->env.eip = rip.Reg64;
+        return 0;
+    }
+
+    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
+    HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
+    if (FAILED(hr)) {
+        error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
+                     hr);
+        return -1;
+    }
+    return 0;
+}
+
+static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
+                           bool allow_fast_path)
 {
     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
     int ret;
+
+    if (allow_fast_path) {
+        ret = whpx_try_mmio_write32(cpu, exit_ctx);
+        if (ret <= 0) {
+            return ret;
+        }
+    }
 
     ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);
     if (ret < 0) {
@@ -2506,7 +2600,8 @@ int whpx_vcpu_run(CPUState *cpu)
 
         switch (vcpu->exit_ctx.ExitReason) {
         case WHvRunVpExitReasonMemoryAccess:
-            ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx);
+            ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx,
+                                  exclusive_step_mode == WHPX_STEP_NONE);
             break;
 
         case WHvRunVpExitReasonX64IoPortAccess:
