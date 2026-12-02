@@ -2637,7 +2637,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
 #ifdef CONFIG_LINUX
         /*
          * Blocks of host memory where KVM takes no cacheable mapping of the
-         * GPU's own memory as guest memory (reims_graphics_kvm_pool_host_memory).
+         * GPU's own memory as guest memory
+         * (reims_graphics_kvm_pool_host_memory).
          */
         config.pool_host_memory = reims_graphics_kvm_pool_host_memory();
 #endif
