@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/coroutine_int.h"
 #include "qemu/coroutine-tls.h"
 
@@ -79,18 +80,17 @@ Coroutine *qemu_coroutine_new(void)
 
     co = g_malloc0(sizeof(*co));
     /*
-     * CreateFiber(stack_size, ...) commits the full 1 MiB stack up front,
-     * which can exhaust Windows commit charge during burst disk I/O + GPU
-     * workloads and return NULL (later crashing inside SwitchToFiber(NULL)
-     * reading 0x10). Reserve stack_size while committing only 64 KiB upfront.
+     * The fiber's stack is reserved whole and committed 64 KiB at first, the
+     * rest as the stack grows into it. CreateFiber committed all 1 MiB of it
+     * for each coroutine, and with the host's commit charge used up it
+     * returned NULL, which SwitchToFiber then crashed on.
      */
     co->fiber = CreateFiberEx(commit_size, stack_size, 0,
                               coroutine_trampoline, &co->base);
     if (!co->fiber) {
-        fprintf(stderr,
-                "qemu_coroutine_new: CreateFiberEx(commit=%zu, reserve=%zu) failed: "
-                "GetLastError()=%lu\n",
-                commit_size, stack_size, (unsigned long)GetLastError());
+        error_report("CreateFiberEx of a %zu-byte stack, %zu bytes committed, "
+                     "failed: error %lu", stack_size, commit_size,
+                     (unsigned long)GetLastError());
         abort();
     }
     return &co->base;
@@ -119,10 +119,8 @@ Coroutine *qemu_coroutine_self(void)
             leader->fiber = ConvertThreadToFiber(NULL);
         }
         if (!leader->fiber) {
-            fprintf(stderr,
-                    "qemu_coroutine_self: ConvertThreadToFiber failed: "
-                    "GetLastError()=%lu\n",
-                    (unsigned long)GetLastError());
+            error_report("ConvertThreadToFiber failed: error %lu",
+                         (unsigned long)GetLastError());
             abort();
         }
     }
