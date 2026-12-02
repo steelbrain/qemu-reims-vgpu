@@ -1,0 +1,125 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#ifndef WHPX_MMIO_H
+#define WHPX_MMIO_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct WhpxMovStore32 {
+    unsigned int len;
+    unsigned int reg;
+    uint32_t value;
+    bool immediate;
+    bool has_base;
+    unsigned int base_reg;
+    bool has_index;
+    unsigned int index_reg;
+    unsigned int scale;
+    bool rip_relative;
+    int32_t disp;
+} WhpxMovStore32;
+
+static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
+                                          uint64_t rip, uint64_t base,
+                                          uint64_t index)
+{
+    if (store->rip_relative) {
+        base = rip + store->len;
+    }
+    return base + index * store->scale + store->disp;
+}
+
+static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
+                                                   uint64_t ea)
+{
+    return ea == gva && (ea & 3) == 0 && (ea & 0xfff) <= 0xffc &&
+           (gpa & 0xfff) == (ea & 0xfff);
+}
+
+static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
+                                           unsigned int available,
+                                           unsigned int exit_len,
+                                           WhpxMovStore32 *store)
+{
+    unsigned int len = 0;
+    uint8_t rex = 0;
+
+    if (available < 2 || available > 16) {
+        return false;
+    }
+    if ((bytes[0] & 0xf0) == 0x40) {
+        rex = bytes[len++];
+        if ((rex & 8) || available < 3) {
+            return false;
+        }
+    }
+
+    uint8_t opcode = bytes[len++];
+    if (opcode != 0x89 && opcode != 0xc7) {
+        return false;
+    }
+    uint8_t modrm = bytes[len++];
+    unsigned int mod = modrm >> 6;
+    unsigned int reg = (modrm >> 3) & 7;
+    unsigned int base = modrm & 7;
+    bool immediate = opcode == 0xc7;
+    bool has_sib = base == 4;
+    unsigned int index = 4;
+    unsigned int scale = 1;
+
+    if (mod == 3 || (immediate && reg != 0)) {
+        return false;
+    }
+    if (has_sib) {
+        if (len == available) {
+            return false;
+        }
+        uint8_t sib = bytes[len++];
+
+        base = sib & 7;
+        index = ((sib >> 3) & 7) + ((rex & 2) ? 8 : 0);
+        scale = 1U << (sib >> 6);
+    }
+    /* mod=00/base=5 means disp32, with or without a SIB or REX.B. */
+    bool has_base = mod != 0 || base != 5;
+    unsigned int disp_size = (mod == 2 || !has_base) ? 4 : (mod == 1);
+    const uint8_t *disp = bytes + len;
+
+    len += disp_size;
+    if (immediate) {
+        len += 4;
+    }
+    if (len > available || (exit_len && len != exit_len)) {
+        return false;
+    }
+
+    *store = (WhpxMovStore32) {
+        .len = len,
+        .reg = reg + ((rex & 4) ? 8 : 0),
+        .immediate = immediate,
+        .has_base = has_base,
+        .base_reg = base + ((rex & 1) ? 8 : 0),
+        .has_index = index != 4,
+        .index_reg = index,
+        .scale = scale,
+        .rip_relative = !has_sib && !has_base,
+    };
+    if (disp_size == 4) {
+        store->disp = (int32_t)whpx_mov_read_le32(disp);
+    } else if (disp_size == 1) {
+        store->disp = (int8_t)*disp;
+    }
+    if (immediate) {
+        store->value = whpx_mov_read_le32(bytes + len - 4);
+    }
+    return true;
+}
+
+#endif
