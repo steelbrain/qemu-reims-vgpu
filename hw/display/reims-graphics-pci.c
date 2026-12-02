@@ -89,7 +89,10 @@
  * At QEMU's quit, once the VM stopped for good, the device is torn down
  * (reims_graphics_pci_vm_state_change): every pool piece leaves the guest's
  * address space, and the library's release of its last device lets go of
- * the GPU device before the process exits. A read of a
+ * the GPU device before the process exits. A quit of a VM that was not
+ * running (paused, stopped, or paused by a shutdown whose action pauses)
+ * tears it down at the end of QEMU's cleanup instead
+ * (reims_graphics_pci_cleanup). A read of a
  * display still waiting for the GPU 5 s into the teardown keeps the device to
  * the exit instead, so a GPU that stopped answering does not hold the quit.
  * Whether released or kept, the library is quiesced at the end of QEMU's
@@ -2331,14 +2334,15 @@ static void reims_graphics_pci_check_low_ram(void)
  * runs no more of the device's MMIO.
  *
  * A shutdown whose action pauses the VM (-action shutdown=pause,
- * -no-shutdown) keeps the device, which the guest uses again after a reset,
- * and then so does its quit, as does a quit of a VM stopped before it: no
- * handler hears it. The device then stays to the exit. So does it when a read
- * of a display under way still waits for the GPU 5 s into the teardown
- * (reims_graphics_pci_teardown). Either way the library's quiesce at the end
- * of QEMU's cleanup (reims_graphics_pci_cleanup) stops its GPU work, and QEMU
- * then ends with _exit, so the driver's exit handlers never run with the GPU
- * device live.
+ * -no-shutdown) keeps the device, which the guest uses again after a reset.
+ * Its quit, as a quit of a VM stopped before it (paused, or never started
+ * past -S), stops no running VM, so no handler hears it: the end of QEMU's
+ * cleanup tears such a device down (reims_graphics_pci_cleanup). A read of a
+ * display under way that still waits for the GPU 5 s into the teardown
+ * (reims_graphics_pci_teardown) keeps the device to the exit; the library's
+ * quiesce at the end of QEMU's cleanup then stops its GPU work, and QEMU ends
+ * with _exit, so the driver's exit handlers never run with the GPU device
+ * live.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -2413,21 +2417,53 @@ static bool reims_graphics_pci_exit_hooked;
 static bool reims_graphics_pci_cleaned_up;
 
 /*
+ * Adds @obj to the list at @opaque where it is a device no teardown ran for:
+ * one whose VM was not running at the quit
+ * (reims_graphics_pci_vm_state_change), so its VM state handler is still
+ * set. For object_child_foreach_recursive, which the teardown, closing the
+ * device's consoles, must not run inside.
+ */
+static int reims_graphics_pci_find_left(Object *obj, void *opaque)
+{
+    GSList **left = opaque;
+    ReimsGraphicsPCIState *s = (ReimsGraphicsPCIState *)
+        object_dynamic_cast(obj, TYPE_REIMS_GRAPHICS_PCI);
+
+    if (s && s->vm_state) {
+        *left = g_slist_prepend(*left, s);
+    }
+    return 0;
+}
+
+/*
  * At the end of QEMU's cleanup (qemu_add_cleanup_notifier), on every quit
- * that reaches it: once the device was released, and where it stays to the
- * exit (a shutdown action that pauses, a quit of a stopped VM, a read of a
- * display that kept it, reims_graphics_pci_vm_state_change). That is before
- * exit() runs any exit handler, so before the GPU driver's: QEMU's own exit
- * notifiers run after the driver's, from a handler registered before it
- * loaded. Where the release let go of the GPU device, the quiesce answers
- * true and the exit goes on. Where the library still holds one, it answers
- * false, and QEMU ends with _exit and the cleanup's exit status, after its
- * own exit work (reims_graphics_pci_end).
+ * that reaches it, with the BQL held. A device whose VM was not running at
+ * the quit (paused, stopped before it, or paused by a shutdown whose action
+ * pauses: reims_graphics_pci_vm_state_change) is torn down first, as a
+ * running VM's is at its stop, so the library's release of its last device
+ * lets go of the GPU device. That is before exit() runs any exit handler, so
+ * before the GPU driver's: QEMU's own exit notifiers run after the driver's,
+ * from a handler registered before it loaded. Where the release let go of
+ * the GPU device, the quiesce answers true and the exit goes on. Where the
+ * library still holds one (a read of a display that kept the device), it
+ * answers false, and QEMU ends with _exit and the cleanup's exit status,
+ * after its own exit work (reims_graphics_pci_end).
  */
 static void reims_graphics_pci_cleanup(Notifier *notifier, void *data)
 {
     int status = *(int *)data;
+    GSList *left = NULL;
 
+    object_child_foreach_recursive(object_get_root(),
+                                   reims_graphics_pci_find_left, &left);
+    for (GSList *l = left; l; l = l->next) {
+        ReimsGraphicsPCIState *s = l->data;
+
+        /* BAR 2 leaves the guest's address space first, as at a stop. */
+        memory_region_set_enabled(&s->region, false);
+        reims_graphics_pci_teardown(s, true);
+    }
+    g_slist_free(left);
     if (!reims_graphics_pci_quiesce("cleanup")) {
         reims_graphics_pci_end("cleanup", status);
     }
