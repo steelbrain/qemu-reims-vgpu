@@ -574,8 +574,6 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
     v86 = (env->eflags & VM_MASK);
     r86 = !(env->cr[0] & CR0_PE_MASK);
 
-    vcpu->tpr = cpu_get_apic_tpr(x86_cpu->apic_state);
-
     idx = 0;
 
     /* Indexes for first 16 registers match between HV and QEMU definitions */
@@ -631,8 +629,16 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         vcxt.values[idx++].Reg64 = env->cr[3];
         assert(whpx_register_names[idx] == WHvX64RegisterCr4);
         vcxt.values[idx++].Reg64 = env->cr[4];
-        /* For kernel-irqchip=on, TPR is managed as part of APIC state */
+        /*
+         * For kernel-irqchip=on, TPR is managed as part of APIC state.
+         * vcpu->tpr is the TPR CR8 holds, so it changes only where CR8 is
+         * written: at WHPX_LEVEL_FAST_RUNTIME_STATE, after an emulated
+         * instruction, a TPR the instruction changed differs from it, and
+         * whpx_vcpu_pre_run writes CR8, rather than whpx_vcpu_post_run
+         * putting CR8's old TPR back into the APIC.
+         */
         if (!whpx_irqchip_in_kernel()) {
+            vcpu->tpr = cpu_get_apic_tpr(x86_cpu->apic_state);
             WHV_REGISTER_VALUE cr8 = {.Reg64 = vcpu->tpr};
             whpx_set_reg(cpu, WHvX64RegisterCr8, cr8);
         }
