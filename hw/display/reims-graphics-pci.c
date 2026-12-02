@@ -69,7 +69,10 @@
  * with a console of its own. Under -display none the library opens a window
  * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at the
  * resolution property's size, "<width>x<height>" (1920x1080 without it), then
- * keeps the size the person gives it, and the guest follows it. A window's
+ * keeps the size the person gives it, and the guest follows it. With no
+ * window (REIMS_VGPU_WINDOW "0", or another display of QEMU's), each display
+ * offers the guest the resolution property's size as its mode, at 60 Hz
+ * (the config's headless mode). A window's
  * input reaches the guest through its display's console. A console shows what
  * its display shows, read back from the library on a thread of the device's
  * pool at each of its updates (rvg_graphics_device_read_display_at): QEMU's
@@ -243,7 +246,11 @@ struct ReimsGraphicsPCIState {
     QSIMPLEQ_HEAD(, ReimsGraphicsEvent) events; /* event_lock protected */
     QEMUBH *event_bh;
 
-    char *resolution; /* the property: each window's first size, or NULL */
+    /*
+     * The property: each window's first size, or each display's mode with
+     * no window; or NULL.
+     */
+    char *resolution;
     uint32_t displays; /* the property: 1 to RVG_GRAPHICS_DISPLAYS_MAX */
 
     /* Mutable state (BQL protected) */
@@ -952,9 +959,9 @@ static void reims_graphics_cursor_move_cb(void *ctx)
 }
 
 /*
- * The window's first size, from the resolution property: NULL is 0x0, which
- * the library opens at 1920x1080, else "<width>x<height>", each 1 to 65535
- * pixels.
+ * The window's first size, or each display's mode where the device has no
+ * window, from the resolution property: NULL is 0x0, which the library takes
+ * as 1920x1080, else "<width>x<height>", each 1 to 65535 pixels.
  */
 static bool reims_graphics_parse_resolution(const char *str, uint16_t *width,
                                             uint16_t *height, Error **errp)
@@ -2575,6 +2582,10 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     if (window) {
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
+    } else {
+        /* With no window, each display offers the resolution as its mode. */
+        config.headless_mode_width = mode_width;
+        config.headless_mode_height = mode_height;
     }
     reims_graphics_pci_check_low_ram();
 
