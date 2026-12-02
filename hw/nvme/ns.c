@@ -240,6 +240,8 @@ static int nvme_ns_init_blk(NvmeNamespace *ns, Error **errp)
     }
 
     blk_set_dev_ops(ns->blkconf.blk, &nvme_ns_block_ops, ns);
+    /* query-block's io-status: why the drive's stop action paused the VM */
+    blk_iostatus_enable(ns->blkconf.blk);
 
     if (ns->blkconf.discard_granularity == -1) {
         ns->blkconf.discard_granularity =
@@ -1140,6 +1142,7 @@ const VMStateDescription nvme_vmstate_ns = {
 
 static const Property nvme_ns_props[] = {
     DEFINE_BLOCK_PROPERTIES(NvmeNamespace, blkconf),
+    DEFINE_BLOCK_ERROR_PROPERTIES(NvmeNamespace, blkconf),
     DEFINE_PROP_BOOL("detached", NvmeNamespace, params.detached, false),
     DEFINE_PROP_BOOL("shared", NvmeNamespace, params.shared, true),
     DEFINE_PROP_UINT32("nsid", NvmeNamespace, params.nsid, 0),

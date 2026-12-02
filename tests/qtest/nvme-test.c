@@ -14,6 +14,8 @@
 #include "qemu/units.h"
 #include "libqtest.h"
 #include "libqtest-single.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
 #include "libqos/qgraph.h"
 #include "libqos/pci.h"
 #include "block/nvme.h"
@@ -554,6 +556,230 @@ static void test_migrate(void *obj, void *data, QGuestAllocator *alloc)
     g_string_free(dest_cmdline, true);
 }
 
+/*
+ * Error actions: the namespace the tests write to (nsid 2) is a blkdebug
+ * drive whose first write fails with the errno the test names. The drive
+ * takes -drive's default werror=enospc, which virtio-blk and IDE follow.
+ */
+#define ERR_NSID 2
+#define ERR_DRIVE(err) \
+    "-drive id=drv1,if=none,format=raw,file.driver=blkdebug," \
+    "file.image.driver=null-co,file.image.read-zeroes=on," \
+    "file.inject-error.0.event=write_aio," \
+    "file.inject-error.0.errno=" err "," \
+    "file.inject-error.0.once=on " \
+    "-device nvme-ns,drive=drv1,bus=nvme0,nsid=2"
+
+static void nvme_submit(nvme_sq *sq, uint8_t opcode, uint16_t cid,
+                        uint32_t nsid, uint64_t prp1,
+                        uint32_t cdw10, uint32_t cdw11, uint32_t cdw12)
+{
+    QTestState *qts = sq->common.ctrl->pdev->bus->qts;
+    uint64_t sqe = nvme_get_next_sqe(sq, opcode, cid, prp1);
+
+    qtest_writel(qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, nsid), nsid);
+    qtest_writel(qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw10), cdw10);
+    qtest_writel(qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw11), cdw11);
+    qtest_writel(qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw12), cdw12);
+    nvme_commit_sqe(sq);
+}
+
+static const char *vm_status(QTestState *qts)
+{
+    static char status[32];
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-status' }");
+
+    g_strlcpy(status,
+              qdict_get_str(qdict_get_qdict(rsp, "return"), "status"),
+              sizeof(status));
+    qobject_unref(rsp);
+    return status;
+}
+
+/* The io-status query-block gives the drive drv1. */
+static char *drv1_io_status(QTestState *qts)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-block' }");
+    QList *blocks = qdict_get_qlist(rsp, "return");
+    const QListEntry *e;
+    char *io_status = NULL;
+
+    QLIST_FOREACH_ENTRY(blocks, e) {
+        QDict *b = qobject_to(QDict, qlist_entry_obj(e));
+
+        if (!strcmp(qdict_get_str(b, "device"), "drv1")) {
+            io_status = g_strdup(qdict_haskey(b, "io-status") ?
+                                 qdict_get_str(b, "io-status") : "none");
+        }
+    }
+    qobject_unref(rsp);
+    g_assert(io_status);
+    return io_status;
+}
+
+/*
+ * Waits up to 5 s for the write's completion or for QEMU to pause the VM,
+ * whichever comes first: true where a completion is there.
+ */
+static bool nvme_wait_cqe_or_pause(nvme_cq *cq, QTestState *qts)
+{
+    for (int i = 0; i < 5000; i++) {
+        if (nvme_cqe_pending(cq)) {
+            return true;
+        }
+        if (!strcmp(vm_status(qts), "io-error")) {
+            return false;
+        }
+        g_usleep(1000);
+    }
+    g_assert_not_reached();
+}
+
+/* An I/O queue pair (qid 1), and a one-block write to ERR_NSID on it. */
+static void nvme_err_setup(nvme_ctrl *ctrl, nvme_sq *io_sq, nvme_cq *io_cq,
+                           void *obj, QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+    NvmeCqe cqe;
+    uint64_t buf;
+
+    qpci_device_enable(&nvme->dev);
+    ctrl->alloc = alloc;
+    ctrl->pdev = &nvme->dev;
+    ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    /* I/O queues take the entry sizes CC gives, which an enable sets. */
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, 0);
+    nvme_wait_ready(ctrl, 0);
+    {
+        uint32_t cc = 0;
+
+        NVME_SET_CC_EN(cc, 1);
+        NVME_SET_CC_IOSQES(cc, 6);
+        NVME_SET_CC_IOCQES(cc, 4);
+        qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, cc);
+    }
+    nvme_wait_ready(ctrl, 1);
+
+    nvme_init_cq(ctrl, io_cq, 3, 4);
+    nvme_submit(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_CQ, 1, 0,
+                io_cq->phys_cqe, (3 << 16) | 1, 1, 0);
+    cqe = nvme_wait(&ctrl->admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    nvme_init_sq(ctrl, io_sq, 2, 4, io_cq);
+    nvme_submit(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_SQ, 2, 0,
+                io_sq->phys_sqe, (3 << 16) | 1, (1 << 16) | 1, 0);
+    cqe = nvme_wait(&ctrl->admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    buf = guest_alloc(alloc, 4096);
+    qtest_memset(ctrl->pdev->bus->qts, buf, 0xa5, 4096);
+    nvme_submit(io_sq, NVME_CMD_WRITE, 7, ERR_NSID, buf, 0, 0, 0);
+}
+
+/*
+ * A write that fails with ENOSPC, as a full host disk fails it, pauses the
+ * VM with the write held, as virtio-blk and IDE do under werror=enospc: the
+ * guest sees no error. query-block says the drive found no space, and cont
+ * runs the write again, which then completes.
+ */
+static void nvmetest_enospc_pauses(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    g_autofree nvme_ctrl *ctrl = g_malloc0(sizeof(*ctrl));
+    nvme_sq io_sq;
+    nvme_cq io_cq;
+    QTestState *qts;
+    g_autofree char *io_status = NULL;
+    QDict *rsp;
+    NvmeCqe cqe;
+
+    nvme_err_setup(ctrl, &io_sq, &io_cq, obj, alloc);
+    qts = ctrl->pdev->bus->qts;
+
+    if (nvme_wait_cqe_or_pause(&io_cq, qts)) {
+        cqe = nvme_handle_cqe(&io_sq);
+        g_test_message("the write completed to the guest, status 0x%x, "
+                       "and the VM runs", le16_to_cpu(cqe.status) >> 1);
+        g_assert_not_reached();
+    }
+    io_status = drv1_io_status(qts);
+    g_assert_cmpstr(io_status, ==, "nospace");
+    g_assert(!nvme_cqe_pending(&io_cq));
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'cont' }");
+    g_assert(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+
+    g_assert(nvme_wait_cqe_or_pause(&io_cq, qts));
+    cqe = nvme_handle_cqe(&io_sq);
+    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, 7);
+    g_assert_cmphex(le16_to_cpu(cqe.status) >> 1, ==, NVME_SUCCESS);
+    g_assert_cmpstr(vm_status(qts), ==, "running");
+
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+}
+
+/*
+ * A reset while the VM is paused with a write held drops the write with the
+ * controller's queues: the resume runs nothing again, and QEMU runs on.
+ */
+static void nvmetest_enospc_reset(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    g_autofree nvme_ctrl *ctrl = g_malloc0(sizeof(*ctrl));
+    nvme_sq io_sq;
+    nvme_cq io_cq;
+    QTestState *qts;
+    QDict *rsp;
+    int i;
+
+    nvme_err_setup(ctrl, &io_sq, &io_cq, obj, alloc);
+    qts = ctrl->pdev->bus->qts;
+    g_assert(!nvme_wait_cqe_or_pause(&io_cq, qts));
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'system_reset' }");
+    g_assert(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    for (i = 0; i < 5000 && !strcmp(vm_status(qts), "io-error"); i++) {
+        g_usleep(1000);
+    }
+    g_assert_cmpstr(vm_status(qts), ==, "prelaunch");
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'cont' }");
+    g_assert(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+    g_usleep(100 * 1000);
+    g_assert_cmpstr(vm_status(qts), ==, "running");
+    g_assert(!nvme_cqe_pending(&io_cq));
+}
+
+/*
+ * A write that fails otherwise (EIO) still completes to the guest with its
+ * error under werror=enospc, and the VM runs on.
+ */
+static void nvmetest_eio_reports(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree nvme_ctrl *ctrl = g_malloc0(sizeof(*ctrl));
+    nvme_sq io_sq;
+    nvme_cq io_cq;
+    QTestState *qts;
+    NvmeCqe cqe;
+
+    nvme_err_setup(ctrl, &io_sq, &io_cq, obj, alloc);
+    qts = ctrl->pdev->bus->qts;
+
+    g_assert(nvme_wait_cqe_or_pause(&io_cq, qts));
+    cqe = nvme_handle_cqe(&io_sq);
+    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, 7);
+    g_assert_cmphex(le16_to_cpu(cqe.status) >> 1, ==, NVME_WRITE_FAULT);
+    g_assert_cmpstr(vm_status(qts), ==, "running");
+
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -582,6 +808,24 @@ static void nvme_register_nodes(void)
     qos_add_test("reg-read", "nvme", nvmetest_reg_read_test, NULL);
 
     qos_add_test("migrate", "nvme", test_migrate, NULL);
+
+    qos_add_test("enospc-pauses", "nvme", nvmetest_enospc_pauses,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = ERR_DRIVE("28"),
+    });
+
+    qos_add_test("enospc-reset", "nvme", nvmetest_enospc_reset,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = ERR_DRIVE("28"),
+    });
+
+    qos_add_test("eio-reports", "nvme", nvmetest_eio_reports,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = ERR_DRIVE("5"),
+    });
 }
 
 libqos_init(nvme_register_nodes);

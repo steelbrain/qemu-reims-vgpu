@@ -208,6 +208,7 @@
 #include "system/system.h"
 #include "system/block-backend.h"
 #include "system/hostmem.h"
+#include "system/runstate.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_sriov.h"
 #include "system/spdm-socket.h"
@@ -719,6 +720,7 @@ static void nvme_req_clear(NvmeRequest *req)
     req->aiocb = NULL;
     memset(&req->cqe, 0x0, sizeof(req->cqe));
     req->status = NVME_SUCCESS;
+    req->held = false;
 }
 
 static inline void nvme_sg_init(NvmeCtrl *n, NvmeSg *sg, bool dma)
@@ -2152,6 +2154,74 @@ static inline bool nvme_is_write(NvmeRequest *req)
            rw->opcode == NVME_CMD_WRITE_ZEROES;
 }
 
+/*
+ * What a failed I/O command does, by its drive's error actions (rerror and
+ * werror: -drive's defaults report every read error and stop the VM on a
+ * write that finds no space, as virtio-blk and IDE follow them). Under
+ * BLOCK_ERROR_ACTION_STOP the command is held: it stays on its SQ's
+ * out_req_list with no completion to the guest, QEMU pauses the VM with
+ * io-error, and query-block gives the drive's io-status (nospace for ENOSPC);
+ * the VM's resume runs the command again (nvme_run_held()). Under IGNORE it
+ * completes as done, and under REPORT with its error, as every failure did
+ * before. Each action but STOP's sends QMP's BLOCK_IO_ERROR here; STOP's is
+ * sent by nvme_hold().
+ *
+ * Only a command whose second run gives the guest what one run would takes
+ * the drive's actions: Read, Write, Write Zeroes, Flush and Dataset
+ * Management, on an I/O queue of a namespace that is not zoned (a zoned
+ * write moves its zone's write pointer). Every other command, a cancelled
+ * one among them, keeps BLOCK_ERROR_ACTION_REPORT with no event.
+ */
+static BlockErrorAction nvme_error_action(NvmeRequest *req, BlockBackend *blk,
+                                          int ret)
+{
+    bool is_read = req->cmd.opcode == NVME_CMD_READ;
+    BlockErrorAction action;
+
+    switch (req->cmd.opcode) {
+    case NVME_CMD_READ:
+    case NVME_CMD_WRITE:
+    case NVME_CMD_WRITE_ZEROES:
+    case NVME_CMD_FLUSH:
+    case NVME_CMD_DSM:
+        break;
+    default:
+        return BLOCK_ERROR_ACTION_REPORT;
+    }
+
+    if (!blk || !req->sq->sqid || ret == -ECANCELED ||
+        (req->ns && req->ns->params.zoned)) {
+        return BLOCK_ERROR_ACTION_REPORT;
+    }
+
+    action = blk_get_error_action(blk, is_read, -ret);
+    if (action != BLOCK_ERROR_ACTION_STOP) {
+        blk_error_action(blk, action, is_read, -ret);
+    }
+
+    return action;
+}
+
+/*
+ * Holds the failed command `req` for the VM's resume (nvme_error_action()),
+ * then pauses the VM: its data mapping and AIO are let go, and the run at the
+ * resume maps the command's data again from its PRPs or SGLs, whose memory
+ * the guest cannot have reused, since the command has not completed.
+ */
+static void nvme_hold(NvmeRequest *req, BlockBackend *blk, int ret)
+{
+    bool is_read = req->cmd.opcode == NVME_CMD_READ;
+
+    trace_pci_nvme_err_aio(nvme_cid(req), strerror(-ret), 0);
+
+    nvme_sg_unmap(&req->sg);
+    req->aiocb = NULL;
+    req->opaque = NULL;
+    req->held = true;
+
+    blk_error_action(blk, BLOCK_ERROR_ACTION_STOP, is_read, -ret);
+}
+
 static void nvme_misc_cb(void *opaque, int ret)
 {
     NvmeRequest *req = opaque;
@@ -2160,6 +2230,19 @@ static void nvme_misc_cb(void *opaque, int ret)
     trace_pci_nvme_misc_cb(cid);
 
     if (ret) {
+        BlockBackend *blk = req->ns ? req->ns->blkconf.blk : NULL;
+
+        switch (nvme_error_action(req, blk, ret)) {
+        case BLOCK_ERROR_ACTION_STOP:
+            nvme_hold(req, blk, ret);
+            return;
+        case BLOCK_ERROR_ACTION_IGNORE:
+            req->status = NVME_SUCCESS;
+            nvme_enqueue_req_completion(nvme_cq(req), req);
+            return;
+        default:
+            break;
+        }
         if (!req->status) {
             req->status = NVME_INTERNAL_DEV_ERROR;
         }
@@ -2179,6 +2262,20 @@ void nvme_rw_complete_cb(void *opaque, int ret)
     BlockAcctStats *stats = blk_get_stats(blk);
 
     trace_pci_nvme_rw_complete_cb(nvme_cid(req), blk_name(blk));
+
+    if (ret) {
+        switch (nvme_error_action(req, blk, ret)) {
+        case BLOCK_ERROR_ACTION_STOP:
+            nvme_hold(req, blk, ret);
+            return;
+        case BLOCK_ERROR_ACTION_IGNORE:
+            req->status = NVME_SUCCESS;
+            ret = 0;
+            break;
+        default:
+            break;
+        }
+    }
 
     if (ret) {
         Error *err = NULL;
@@ -3571,6 +3668,10 @@ static void nvme_flush_ns_cb(void *opaque, int ret)
     if (ret < 0) {
         iocb->ret = ret;
         iocb->req->status = NVME_WRITE_FAULT;
+        /* the namespace whose flush failed, whose error actions apply */
+        if (ret != -ECANCELED) {
+            iocb->req->ns = nvme_ns(nvme_ctrl(iocb->req), iocb->nsid);
+        }
         goto out;
     } else if (iocb->ret < 0) {
         goto out;
@@ -4777,6 +4878,49 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
     }
 
     g_assert_not_reached();
+}
+
+/*
+ * Runs each held command again as the VM resumes (nvme_error_action()), in
+ * the order of its SQ, from the copy of its command taken as it was fetched.
+ * A command that fails again holds again, and pauses the VM again. A reset
+ * of the controller while the VM is paused drops the held commands with the
+ * rest of its queues.
+ */
+static void nvme_run_held(void *opaque, bool running, RunState state)
+{
+    NvmeCtrl *n = opaque;
+
+    if (!running) {
+        return;
+    }
+
+    for (int i = 1; i < n->num_queues; i++) {
+        NvmeSQueue *sq = n->sq[i];
+        NvmeRequest *req, *next;
+
+        if (!sq) {
+            continue;
+        }
+
+        QTAILQ_FOREACH_SAFE(req, &sq->out_req_list, entry, next) {
+            uint16_t status;
+
+            if (!req->held) {
+                continue;
+            }
+
+            nvme_req_clear(req);
+            req->cqe.sq_id = cpu_to_le16(sq->sqid);
+            req->cqe.cid = req->cmd.cid;
+
+            status = nvme_io_cmd(n, req);
+            if (status != NVME_NO_COMPLETE) {
+                req->status = status;
+                nvme_enqueue_req_completion(n->cq[sq->cqid], req);
+            }
+        }
+    }
 }
 
 static void nvme_cq_notifier(EventNotifier *e)
@@ -9716,6 +9860,9 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
     if (!nvme_set_migration_blockers(n, pci_dev, errp)) {
         return;
     }
+
+    n->held_rerun = qdev_add_vm_change_state_handler(dev, nvme_run_held,
+                                                     NULL, n);
 }
 
 static void nvme_exit(PCIDevice *pci_dev)
@@ -9723,6 +9870,11 @@ static void nvme_exit(PCIDevice *pci_dev)
     NvmeCtrl *n = NVME(pci_dev);
     NvmeNamespace *ns;
     int i;
+
+    if (n->held_rerun) {
+        qemu_del_vm_change_state_handler(n->held_rerun);
+        n->held_rerun = NULL;
+    }
 
     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
 
@@ -9777,6 +9929,7 @@ static void nvme_exit(PCIDevice *pci_dev)
 
 static const Property nvme_props[] = {
     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
+    DEFINE_BLOCK_ERROR_PROPERTIES(NvmeCtrl, namespace.blkconf),
     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
                      HostMemoryBackend *),
     DEFINE_PROP_LINK("subsys", NvmeCtrl, subsys, TYPE_NVME_SUBSYS,
@@ -10166,6 +10319,11 @@ static bool pre_save_validate_aer_req(NvmeRequest *req, Error **errp)
         return false;
     }
 
+    if (req->held) {
+        error_setg(errp, "req->held");
+        return false;
+    }
+
     if (req->sg.flags & NVME_SG_ALLOC) {
         error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
         return false;
@@ -10193,6 +10351,11 @@ static bool pre_save_validate_cq_req(NvmeRequest *req, Error **errp)
 
     if (!(req->atomic_write == false)) {
         error_setg(errp, "req->atomic_write != false");
+        return false;
+    }
+
+    if (req->held) {
+        error_setg(errp, "req->held");
         return false;
     }
 
@@ -10288,6 +10451,12 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
                                                  sq->head, sq->tail, sq->size);
 
         QTAILQ_FOREACH(req, &sq->out_req_list, entry) {
+            if (req->held) {
+                error_setg(errp, "an NVMe command waits for the VM's resume "
+                           "to run again after its drive's error: resume "
+                           "the VM first");
+                return false;
+            }
             assert(req->cmd.opcode == NVME_ADM_CMD_ASYNC_EV_REQ);
         }
     }

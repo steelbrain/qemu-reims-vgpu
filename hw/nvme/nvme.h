@@ -450,6 +450,13 @@ typedef struct NvmeRequest {
     BlockAcctCookie         acct;
     NvmeSg                  sg;
     bool                    atomic_write;
+    /*
+     * The command failed under the drive's stop action (a host disk with no
+     * space, by -drive's default werror=enospc) and waits on its SQ's
+     * out_req_list, with no completion to the guest, for the VM's resume to
+     * run it again (nvme_hold_on_error()).
+     */
+    bool                    held;
     QTAILQ_ENTRY(NvmeRequest)entry;
     /*
      * If you add a new field here, please make sure to update
@@ -684,6 +691,9 @@ typedef struct NvmeCtrl {
 
     /* Migration-related stuff */
     Error *migration_blocker;
+
+    /* Runs held commands again as the VM resumes (nvme_run_held()) */
+    VMChangeStateEntry *held_rerun;
 } NvmeCtrl;
 
 typedef enum NvmeResetType {
