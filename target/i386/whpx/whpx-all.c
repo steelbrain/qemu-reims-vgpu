@@ -1296,9 +1296,10 @@ static int whpx_handle_portio(CPUState *cpu,
 
     if (!ctx->AccessInfo.StringOp && !ctx->AccessInfo.IsWrite) {
         uint64_t val = 0;
-        WHV_REGISTER_VALUE reg;
+        WHV_REGISTER_VALUE reg = { .Reg64 = ctx->Rax };
+        uint64_t rip = exit_ctx->VpContext.Rip +
+                       exit_ctx->VpContext.InstructionLength;
 
-        whpx_get_reg(cpu, WHvX64RegisterRax, &reg);
         handle_io(cpu, ctx->PortNumber, &val, 0, ctx->AccessInfo.AccessSize, 1);
         if (ctx->AccessInfo.AccessSize == 1) {
             reg.Reg8 = val;
@@ -1311,10 +1312,19 @@ static int whpx_handle_portio(CPUState *cpu,
         }
         /* vmport calls cpu_synchronize_state on an I/O port read */
         if (!cpu->vcpu_dirty) {
-            whpx_bump_rip(cpu, exit_ctx);
-            whpx_set_reg(cpu, WHvX64RegisterRax, reg);
+            const WHV_REGISTER_NAME names[] = {
+                WHvX64RegisterRip, WHvX64RegisterRax,
+            };
+            const WHV_REGISTER_VALUE values[] = { { .Reg64 = rip }, reg };
+            HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx_global.partition, cpu->cpu_index, names,
+                ARRAY_SIZE(names), values);
+            if (FAILED(hr)) {
+                error_report("WHPX: Failed to write IN registers, hr=%08lx",
+                             hr);
+            }
         } else {
-            env->eip = exit_ctx->VpContext.Rip + exit_ctx->VpContext.InstructionLength;
+            env->eip = rip;
             env->regs[R_EAX] = reg.Reg64;
         }
         return 0;
@@ -2237,12 +2247,11 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
     X86CPU *x86_cpu = X86_CPU(cpu);
     CPUX86State *env = &x86_cpu->env;
     int irq;
-    uint8_t tpr;
     WHV_X64_PENDING_INTERRUPTION_REGISTER new_int;
     UINT32 reg_count = 0;
     WHV_REGISTER_VALUE reg_values[3];
     WHV_REGISTER_NAME reg_names[3];
-    int irr = apic_get_highest_priority_irr(x86_cpu->apic_state);
+    int irr;
 
     memset(&new_int, 0, sizeof(new_int));
     memset(reg_values, 0, sizeof(reg_values));
@@ -2299,6 +2308,7 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
         }
     }
 
+    irr = apic_get_highest_priority_irr(x86_cpu->apic_state);
     if (irr == -1) {
         if (isa_pic != NULL && pic_get_output(isa_pic)) {
             /* In case it's a PIC interrupt */
@@ -2359,13 +2369,16 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
      }
 
     /* Sync the TPR to the CR8 if was modified during the intercept */
-    tpr = cpu_get_apic_tpr(x86_cpu->apic_state);
-    if (!whpx_irqchip_in_kernel() && tpr != vcpu->tpr) {
-        vcpu->tpr = tpr;
-        reg_values[reg_count].Reg64 = tpr;
-        qatomic_set(&cpu->exit_request, true);
-        reg_names[reg_count] = WHvX64RegisterCr8;
-        reg_count += 1;
+    if (!whpx_irqchip_in_kernel()) {
+        uint8_t tpr = cpu_get_apic_tpr(x86_cpu->apic_state);
+
+        if (tpr != vcpu->tpr) {
+            vcpu->tpr = tpr;
+            reg_values[reg_count].Reg64 = tpr;
+            qatomic_set(&cpu->exit_request, true);
+            reg_names[reg_count] = WHvX64RegisterCr8;
+            reg_count += 1;
+        }
     }
 
     /* Update the state of the interrupt delivery notification */
