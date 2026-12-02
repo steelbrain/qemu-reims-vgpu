@@ -469,7 +469,15 @@ struct rate {
     uint64_t opos_inc;
     uint32_t ipos;              /* position in the input stream (integer) */
     struct st_sample ilast;          /* last sample in the input stream */
+    /* Set by st_rate_set_out_mhz(): the rate interpolates from then on. */
+    bool trimmed;
 };
+
+/* Whether @rate copies its input, its rates being equal and never trimmed. */
+static inline bool st_rate_copies(const struct rate *rate)
+{
+    return rate->opos_inc == 1ULL << 32 && !rate->trimmed;
+}
 
 /*
  * Prepare processing.
@@ -502,6 +510,21 @@ void st_rate_stop (void *opaque)
     g_free (opaque);
 }
 
+/*
+ * From now on @opaque resamples its input of @inrate Hz to @outrate_mhz
+ * millihertz of output. The interpolation goes on from where it stands, so
+ * the output has no step where the rate changes. A rate set this way
+ * interpolates from then on, even where its rates come out equal: going back
+ * to copying would drop the input frame the interpolation holds.
+ */
+void st_rate_set_out_mhz(void *opaque, int inrate, int64_t outrate_mhz)
+{
+    struct rate *rate = opaque;
+
+    rate->opos_inc = ((uint64_t)inrate << 32) * 1000 / (uint64_t)outrate_mhz;
+    rate->trimmed = true;
+}
+
 /**
  * st_rate_frames_out() - returns the number of frames the resampling code
  * generates from frames_in frames
@@ -520,7 +543,7 @@ uint32_t st_rate_frames_out(void *opaque, uint32_t frames_in)
     uint32_t ipos_end;
     uint32_t frames_out;
 
-    if (rate->opos_inc == 1ULL << 32) {
+    if (st_rate_copies(rate)) {
         return frames_in;
     }
 
@@ -559,7 +582,7 @@ uint32_t st_rate_frames_in(void *opaque, uint32_t frames_out)
     uint64_t opos_start, opos_end;
     uint32_t ipos_start, ipos_end;
 
-    if (rate->opos_inc == 1ULL << 32) {
+    if (st_rate_copies(rate)) {
         return frames_out;
     }
 

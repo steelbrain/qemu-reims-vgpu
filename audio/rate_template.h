@@ -46,7 +46,7 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
     ostart = obuf;
     oend = obuf + *osamp;
 
-    if (rate->opos_inc == (1ULL + UINT_MAX)) {
+    if (st_rate_copies(rate)) {
         int i, n = *isamp > *osamp ? *osamp : *isamp;
         for (i = 0; i < n; i++) {
             OP (obuf[i].l, ibuf[i].l);

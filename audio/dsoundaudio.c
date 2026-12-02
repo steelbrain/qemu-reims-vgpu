@@ -67,8 +67,16 @@ struct AudioDsound {
  * cursor: a guest that hands its audio over in periods, their arrivals spread
  * over some 50 ms about their pace, is played from that reserve without a
  * gap, where its frontend has the voice written as each period comes
- * (virtio-snd does). The reserve is latency. What the play cursor has passed
- * becomes silence, so a gap plays silence.
+ * (virtio-snd does). What the play cursor has passed becomes silence, so a
+ * gap plays silence.
+ *
+ * The reserve is latency, and the host's device keeps its own clock: the
+ * voice's trim (dsound-ring.h) plays out what the guest's posts show the
+ * reserve need not hold, and matches the device's rate to the guest's,
+ * through the mixing engine's resampler (audio_pcm_hw_trim_out), which
+ * changes rate with no step in the audio. DirectSound's own frequency is
+ * not used: on a Windows 11 host each IDirectSoundBuffer_SetFrequency, of any
+ * size, moved the audio by 4 to 19 us some 35 ms later, a click.
  */
 typedef struct {
     HWVoiceOut hw;
@@ -84,6 +92,8 @@ typedef struct {
     bool primed;
     /* The times the audio written ran out before the write cursor. */
     uint32_t gaps;
+    /* The trim of the voice's rate. */
+    DSoundTrim trim;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -427,6 +437,14 @@ static void dsound_clear_out(HWVoiceOut *hw, DWORD pos, size_t len)
     dsound_unlock_out(ds->dsound_buffer, p1, p2, blen1, blen2);
 }
 
+/* Play the voice's soft voices at its trim's offset. */
+static void dsound_trim_apply(HWVoiceOut *hw)
+{
+    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
+
+    audio_pcm_hw_trim_out(hw, (int64_t)ds->trim.offset_hz * 1000);
+}
+
 /*
  * Place the write position DSOUND_RESERVE_US past the write cursor @wpos, with
  * silence from the write cursor to it. Where the buffer is too short for that,
@@ -441,9 +459,13 @@ static void dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 
     if (ds->primed) {
         ds->gaps++;
+        dsound_trim_gap(&ds->trim);
+    } else {
+        dsound_trim_restart(&ds->trim);
     }
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
+    dsound_trim_apply(hw);
     dsound_clear_out(hw, wpos, reserve);
     hw->pos_emul = (wpos + reserve) % hw->size_emul;
     ds->filled = lead + reserve;
@@ -456,7 +478,7 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
     size_t bpf = hw->info.bytes_per_frame;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    size_t played;
+    size_t played, lead;
     HRESULT hr;
     DWORD ppos, wpos;
 
@@ -493,9 +515,27 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
      * cursor; once the audio written runs out before the write cursor, it
      * takes it again, a gap of silence.
      */
-    if (!ds->primed ||
-        ds->filled < audio_ring_dist(wpos, ppos, hw->size_emul)) {
+    lead = audio_ring_dist(wpos, ppos, hw->size_emul);
+    if (!ds->primed || ds->filled < lead) {
         dsound_place_out(hw, ppos, wpos);
+    } else {
+        unsigned head = ds->trim.head;
+
+        dsound_trim_read(&ds->trim, now,
+                         muldiv64((ds->filled - lead) / bpf, 1000000,
+                                  hw->info.freq));
+        /*
+         * A bucket closed: the offset may have changed, and a soft voice
+         * that joined since takes it.
+         */
+        if (ds->trim.head != head) {
+            const DSoundTrimBucket *b = dsound_trim_bucket(&ds->trim, 0);
+
+            trace_dsound_trim(hw, b->least_us, ds->trim.drift_mhz,
+                              ds->trim.keep_us, ds->trim.offset_hz,
+                              ds->trim.buckets);
+            dsound_trim_apply(hw);
+        }
     }
     trace_dsound_buffer_get_free(hw, ppos, wpos, ds->filled);
 

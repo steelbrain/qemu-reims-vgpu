@@ -34,6 +34,7 @@ dsound_wave_format(uint16_t wFormatTag, uint16_t nChannels, uint32_t nSamplesPer
 dsound_buffer_bytes(uint32_t caps_bytes, uint32_t desc_bytes) "caps_bytes=%u, desc_bytes=%u"
 dsound_buffer_get_free(void *voice, uint32_t play, uint32_t write, uint32_t filled) "voice=%p, play=%u, write=%u, filled=%u"
 dsound_place_out(void *voice, uint32_t play, uint32_t write, uint32_t filled, uint32_t reserve, bool gap, uint32_t gaps) "voice=%p, play=%u, write=%u, filled=%u, reserve=%u, gap=%d, gaps=%u"
+dsound_trim(void *voice, int64_t least_us, int64_t drift_mhz, int64_t keep_us, int offset_hz, uint32_t buckets) "voice=%p, least_us=%" PRId64 ", drift_mhz=%" PRId64 ", keep_us=%" PRId64 ", offset_hz=%d, buckets=%u"
 
 # jackaudio.c
 jack_client_recover(void) "attempting to reconnect to server"
