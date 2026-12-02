@@ -99,6 +99,8 @@ typedef struct {
     uint16_t smbios_core_count2;
     uint8_t smbios_thread_count;
     uint16_t smbios_thread_count2;
+    /* Type 16's Memory Error Correction, 0 for unchecked. */
+    uint8_t smbios_mem_error_correction;
     uint8_t *required_struct_types;
     int required_struct_types_len;
     int type4_count;
@@ -711,6 +713,17 @@ static void smbios_cpu_test(test_data *data, uint32_t addr,
     }
 }
 
+static void smbios_mem_array_test(test_data *data, uint32_t addr)
+{
+    uint8_t expected = data->smbios_mem_error_correction;
+    uint8_t error_correction = qtest_readb(data->qts,
+        addr + offsetof(struct smbios_type_16, error_correction));
+
+    if (expected) {
+        g_assert_cmpuint(error_correction, ==, expected);
+    }
+}
+
 static void smbios_type4_count_test(test_data *data, int type4_count)
 {
     int expected_type4_count = data->type4_count;
@@ -752,6 +765,10 @@ static void test_smbios_structs(test_data *data, SmbiosEntryPointType ep_type)
         if (type == 4) {
             smbios_cpu_test(data, addr, ep_type);
             type4_count++;
+        }
+
+        if (type == 16) {
+            smbios_mem_array_test(data, addr);
         }
 
         /* seek to end of unformatted string area of this struct ("\0\0") */
@@ -2560,6 +2577,27 @@ static void test_acpi_pc_smbios_options(void)
     free_test_data(&data);
 }
 
+static void test_acpi_pc_smbios_mem_error_correction(void)
+{
+    uint8_t req_type16[] = { 16 };
+    test_data data = {
+        .machine = MACHINE_PC,
+        .arch    = "x86",
+        .required_struct_types = req_type16,
+        .required_struct_types_len = ARRAY_SIZE(req_type16),
+    };
+
+    /* Without the option, multi-bit ECC, as before it. */
+    data.smbios_mem_error_correction = 0x06;
+    test_smbios(NULL, &data);
+    free_test_data(&data);
+
+    /* None. */
+    data.smbios_mem_error_correction = 0x03;
+    test_smbios("-smbios type=16,error_correction=3", &data);
+    free_test_data(&data);
+}
+
 static void test_acpi_pc_smbios_blob(void)
 {
     uint8_t req_type11[] = { 11 };
@@ -2839,6 +2877,8 @@ int main(int argc, char *argv[])
                            test_acpi_pc_smbios_blob);
             qtest_add_func("acpi/piix4/smbios-legacy",
                            test_acpi_isapc_smbios_legacy);
+            qtest_add_func("acpi/piix4/smbios-error-correction",
+                           test_acpi_pc_smbios_mem_error_correction);
         }
         if (qtest_has_machine(MACHINE_Q35)) {
             qtest_add_func("acpi/q35", test_acpi_q35_tcg);

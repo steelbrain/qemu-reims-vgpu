@@ -107,6 +107,12 @@ static struct {
 } type11;
 
 static struct {
+    uint8_t error_correction;
+} type16 = {
+    .error_correction = 0x06, /* Multi-bit ECC (for Microsoft, per SeaBIOS) */
+};
+
+static struct {
     const char *loc_pfx, *bank, *manufacturer, *serial, *asset, *part;
     uint16_t speed;
     uint8_t memory_type;
@@ -435,6 +441,20 @@ static const QemuOptDesc qemu_smbios_type11_opts[] = {
         .name = "path",
         .type = QEMU_OPT_STRING,
         .help = "OEM string data from file",
+    },
+    { /* end of list */ }
+};
+
+static const QemuOptDesc qemu_smbios_type16_opts[] = {
+    {
+        .name = "type",
+        .type = QEMU_OPT_NUMBER,
+        .help = "SMBIOS element type",
+    },{
+        .name = "error_correction",
+        .type = QEMU_OPT_NUMBER,
+        .help = "memory error correction (6, multi-bit ECC, by default; "
+                "3 is none)",
     },
     { /* end of list */ }
 };
@@ -861,7 +881,7 @@ static void smbios_build_type_16_table(unsigned dimm_cnt)
 
     t->location = 0x01; /* Other */
     t->use = 0x03; /* System memory */
-    t->error_correction = 0x06; /* Multi-bit ECC (for Microsoft, per SeaBIOS) */
+    t->error_correction = type16.error_correction;
     size_kb = QEMU_ALIGN_UP(current_machine->ram_size, KiB) / KiB;
     if (size_kb < MAX_T16_STD_SZ) {
         t->maximum_capacity = cpu_to_le32(size_kb);
@@ -1540,6 +1560,22 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
                 return;
             }
             return;
+        case 16: {
+            uint64_t error_correction;
+
+            if (!qemu_opts_validate(opts, qemu_smbios_type16_opts, errp)) {
+                return;
+            }
+            error_correction = qemu_opt_get_number(opts, "error_correction",
+                                                   0x06 /* multi-bit ECC */);
+            if (error_correction < 0x01 || error_correction > 0x07) {
+                error_setg(errp, "SMBIOS memory error correction %" PRIu64
+                           " is out of range (1 to 7)", error_correction);
+                return;
+            }
+            type16.error_correction = error_correction;
+            return;
+        }
         case 17: {
             uint64_t memory_type;
 

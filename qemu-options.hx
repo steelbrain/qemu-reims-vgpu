@@ -2875,6 +2875,8 @@ DEF("smbios", HAS_ARG, QEMU_OPTION_smbios,
     "                specify SMBIOS type 8 fields\n"
     "-smbios type=11[,value=str][,path=filename]\n"
     "                specify SMBIOS type 11 fields\n"
+    "-smbios type=16[,error_correction=%d]\n"
+    "                specify SMBIOS type 16 fields\n"
     "-smbios type=17[,loc_pfx=str][,bank=str][,manufacturer=str][,serial=str]\n"
     "               [,asset=str][,part=str][,speed=%d][,memory_type=%d]\n"
     "                specify SMBIOS type 17 fields\n"
@@ -2941,6 +2943,11 @@ SRST
               String 2: anaconda:method=http://dl.fedoraproject.org/pub/fedora/linux/releases/25/x86_64/os
               String 3: myapp:some extra data
 
+
+``-smbios type=16[,error_correction=%d]``
+    Specify SMBIOS type 16 fields. ``error_correction`` is the Memory
+    Error Correction field's value, 1 to 7 (6, multi-bit ECC, by default;
+    3 is none).
 
 ``-smbios type=17[,loc_pfx=str][,bank=str][,manufacturer=str][,serial=str][,asset=str][,part=str][,speed=%d][,memory_type=%d]``
     Specify SMBIOS type 17 fields. ``memory_type`` is the Memory Type
