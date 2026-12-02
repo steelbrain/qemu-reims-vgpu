@@ -1153,7 +1153,8 @@ static int whpx_try_mmio_write32(CPUState *cpu,
 
     if (result != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "WHPX: MMIO write at GPA 0x%" PRIx64 " returned 0x%" PRIx32 "\n",
+                      "WHPX: MMIO write at GPA 0x%" PRIx64
+                      " returned 0x%" PRIx32 "\n",
                       (uint64_t)mem->Gpa, result);
         if (result == MEMTX_ACCESS_ERROR) {
             /* Like exec_mov(), leave RIP at the denied write. */
@@ -3623,9 +3624,10 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
             WHvPartitionPropertyCodeNestedVirtualization,
             &prop,
             sizeof(WHV_PARTITION_PROPERTY));
-            if (FAILED(hr)) {
-                warn_report("WHPX: Failed to enable nested virtualization, hr=%08lx; continuing without nested virt", hr);
-                processor_features.Bank1.NestedVirtSupport = 0;
+        if (FAILED(hr)) {
+            warn_report("WHPX: Failed to enable nested virtualization,"
+                        " hr=%08lx: going on without it", hr);
+            processor_features.Bank1.NestedVirtSupport = 0;
         }
     }
 
