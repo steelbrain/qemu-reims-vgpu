@@ -998,8 +998,9 @@ static bool reims_graphics_window_wanted(void)
 
 /*
  * The vCPU calls the library itself: an access waits at most for the command
- * the control thread is taking, which waits for nothing of QEMU's, so it
- * needs no BQL. A DOORBELL write of a command queue's ring may answer the
+ * the control thread is taking, and a STATUS write of 0 also for the settle
+ * of the GPU work committed before it, neither of which waits for anything
+ * of QEMU's, so it needs no BQL. A DOORBELL write of a command queue's ring may answer the
  * queue's next command buffer on the vCPU and raise the interrupt there,
  * waiting for nothing and allocating nothing.
  */
