@@ -34,10 +34,12 @@ const ReimsGraphicsPrefaultOps *reims_graphics_kvm_prefault_ops(void);
  * imports: under KVM on an arm64 host whose VM does not answer
  * KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED. KVM takes a cacheable VM_PFNMAP
  * mapping, as a GPU driver's mapping of its own memory is, as guest memory
- * only where the CPU has stage-2 forced write-back and CACHE_DIC, and a
- * kernel that predates the capability answers none; elsewhere the pool's
- * first piece's slot is refused, and QEMU exits. A memfd's mapping, as the
- * guest's RAM's, is taken. False elsewhere.
+ * only where the CPU has stage-2 forced write-back and CACHE_DIC, which the
+ * VM answers as that capability; elsewhere the pool's first piece's slot is
+ * refused, and QEMU exits. A memfd's mapping, as the guest's RAM's, is
+ * taken. False elsewhere. Every kernel the device runs on (Linux 7.2 and
+ * later, reims_graphics_linux_floor) knows the capability, which Linux
+ * 6.18's headers already define.
  */
 bool reims_graphics_kvm_pool_host_memory(void);
 
