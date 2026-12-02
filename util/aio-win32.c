@@ -203,7 +203,8 @@ bool aio_prepare(AioContext *ctx)
         }
     }
 
-    if (select(0, &rfds, &wfds, NULL, &tv0) > 0) {
+    if ((rfds.fd_count || wfds.fd_count) &&
+        select(0, &rfds, &wfds, NULL, &tv0) > 0) {
         QLIST_FOREACH_RCU(node, &ctx->aio_handlers, node) {
             node->pfd.revents = 0;
             if (FD_ISSET(node->pfd.fd, &rfds)) {
