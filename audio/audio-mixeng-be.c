@@ -438,6 +438,18 @@ static size_t audio_pcm_hw_get_free(HWVoiceOut *hw)
         hw->info.bytes_per_frame;
 }
 
+void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz)
+{
+    SWVoiceOut *sw;
+
+    QLIST_FOREACH(sw, &hw->sw_head, entries) {
+        if (sw->rate) {
+            st_rate_set_out_mhz(sw->rate, sw->info.freq,
+                                (int64_t)hw->info.freq * 1000 - offset_mhz);
+        }
+    }
+}
+
 static void audio_pcm_hw_clip_out(HWVoiceOut *hw, void *pcm_buf, size_t len)
 {
     size_t clipped = 0;

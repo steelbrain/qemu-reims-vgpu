@@ -264,6 +264,7 @@ static int dsound_init_out(HWVoiceOut *hw, struct audsettings *as)
 #ifndef DSBTYPE_IN
     ds->buffer_ns = muldiv64(hw->samples, NANOSECONDS_PER_SECOND,
                              hw->info.freq);
+    dsound_trim_init(&ds->trim, hw->info.freq);
 #endif
 
     trace_dsound_buffer_bytes(bc.dwBufferBytes, bd.dwBufferBytes);

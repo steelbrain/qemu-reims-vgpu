@@ -241,6 +241,15 @@ void audio_pcm_info_clear_buf (struct audio_pcm_info *info, void *buf, int len);
 
 void audio_run(AudioMixengBackend *s, const char *msg);
 
+/*
+ * Plays @hw's soft voices @offset_mhz millihertz faster than @hw's rate
+ * (slower where it is negative), through each one's resampler, which goes on
+ * from where it stands: the voice's rate takes up its device's drift with no
+ * step in its audio. A soft voice that joins later plays at the voice's own
+ * rate until the next call.
+ */
+void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz);
+
 typedef struct RateCtl {
     int64_t start_ticks;
     int64_t bytes_sent;

@@ -1,7 +1,7 @@
 /*
- * The DirectSound audio driver's playback buffer arithmetic
- * (audio/dsound-ring.h), which audio/dsoundaudio.c builds with on Windows
- * alone, held on any host.
+ * The DirectSound audio driver's playback buffer arithmetic and the trim of
+ * its playback rate (audio/dsound-ring.h), which audio/dsoundaudio.c builds
+ * with on Windows alone, held on any host.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -55,6 +55,176 @@ static void test_filled_after(void)
                      ==, 0);
 }
 
+/*
+ * A voice under its trim, as a Windows host plays an x86-64 macOS guest's
+ * sound: the guest posts 4096 frames of 48 kHz (85.33 ms) at a time, each
+ * post on its 41.67 ms grid, and the voice's 44100 Hz DirectSound buffer
+ * starts 60 ms of reserve past the write cursor. The host's device takes the
+ * audio @drift_hz past the voice's frequency, and the trim's offset more.
+ * Reads come every 10 ms and at each post. Until the first post the write
+ * position keeps its place; after it, a read whose margin past the write
+ * cursor is below 0 is a gap, which places the write position 60 ms past the
+ * write cursor again. Over @secs s from a grid phase of @phase_ns, it reports
+ * the gaps, the margin's least over the run's last half, and the offset at
+ * its end.
+ */
+typedef struct {
+    unsigned gaps;
+    double least_ms;
+    int offset_hz;
+} TrimRun;
+
+static TrimRun trim_run(double drift_hz, int secs, int64_t phase_ns)
+{
+    const double period_ms = 4096 * 1000.0 / 48000, grid_ms = 1000.0 / 24;
+    const double reserve_ms = 60, freq = 44100;
+    DSoundTrim t;
+    TrimRun r = { .least_ms = 1e9 };
+    double margin = reserve_ms, now = 0, next_read = 10;
+    int64_t k = 0;
+
+    dsound_trim_init(&t, 44100);
+    dsound_trim_restart(&t);
+    while (now < secs * 1000.0) {
+        /* Post k, on the first line of the grid past its audio's place. */
+        double post = (int64_t)((k * period_ms + phase_ns / 1e6) / grid_ms + 1)
+                      * grid_ms;
+        double at = MIN(post, next_read);
+        bool is_post = post <= next_read;
+
+        margin -= (at - now) * (freq + drift_hz + t.offset_hz) / freq;
+        now = at;
+        if (!k) {
+            /* Until audio comes, the write position keeps its place. */
+            margin = reserve_ms;
+            dsound_trim_restart(&t);
+        } else if (margin < 0) {
+            r.gaps++;
+            dsound_trim_gap(&t);
+            margin = reserve_ms;
+        } else {
+            dsound_trim_read(&t, (int64_t)(now * 1e6),
+                             (int64_t)(margin * 1000));
+        }
+        if (now >= secs * 500.0) {
+            r.least_ms = MIN(r.least_ms, margin);
+        }
+        if (is_post) {
+            margin += period_ms;
+            k++;
+        } else {
+            next_read += 10;
+        }
+    }
+    r.offset_hz = t.offset_hz;
+    return r;
+}
+
+/*
+ * The reserve's rest is trimmed: from 60 ms past the write cursor, the margin
+ * comes down to about what is kept at its least, with no gap, and the offset
+ * back to the drift's alone, whatever the grid's phase at the start.
+ */
+static void test_trim_level(void)
+{
+    int64_t phase;
+
+    for (phase = 0; phase < 41666666; phase += 8333333) {
+        TrimRun r = trim_run(0, 600, phase);
+
+        g_assert_cmpuint(r.gaps, ==, 0);
+        g_assert_cmpfloat(r.least_ms, >=, DSOUND_TRIM_KEEP_US / 1000.0 - 3);
+        g_assert_cmpfloat(r.least_ms, <=, DSOUND_TRIM_KEEP_US / 1000.0 + 3);
+        g_assert_cmpint(r.offset_hz, >=, -1);
+        g_assert_cmpint(r.offset_hz, <=, 1);
+    }
+}
+
+/*
+ * A device that plays 10 Hz (227 ppm) fast or slow: no gap where it is
+ * fast, no fill that grows where it is slow, and an offset that matches it.
+ * Without the trim, a fast device eats the reserve's margin in minutes.
+ */
+static void test_trim_drift(void)
+{
+    int drift;
+
+    for (drift = -10; drift <= 10; drift += 20) {
+        TrimRun r = trim_run(drift, 1200, 20833333);
+
+        g_assert_cmpuint(r.gaps, ==, 0);
+        g_assert_cmpfloat(r.least_ms, >=, DSOUND_TRIM_KEEP_US / 1000.0 - 5);
+        g_assert_cmpfloat(r.least_ms, <=, DSOUND_TRIM_KEEP_US / 1000.0 + 5);
+        g_assert_cmpint(r.offset_hz, >=, -drift - 2);
+        g_assert_cmpint(r.offset_hz, <=, -drift + 2);
+    }
+}
+
+/*
+ * The drift is the slope of the buckets' least margins, with what the offset
+ * played out added back: margins that fall 2268 us a minute against a
+ * 44100 Hz voice are a device 0.84 Hz fast, whatever the offset was.
+ */
+static void test_trim_slope(void)
+{
+    DSoundTrim t;
+    int64_t ns;
+
+    dsound_trim_init(&t, 44100);
+    dsound_trim_restart(&t);
+    for (ns = 0; ns <= 70 * 1000000000LL; ns += 10000000) {
+        /* 37.8 us a second: the margin falls, its offset playing out none. */
+        dsound_trim_read(&t, ns, 40000 - ns / 1000 * 378 / 10000000 -
+                                 t.played_hz_ns / 44100000);
+    }
+    g_assert_cmpint(t.drift_mhz, >=, 1667 - 50);
+    g_assert_cmpint(t.drift_mhz, <=, 1667 + 50);
+}
+
+/*
+ * The offset is 1 Hz for each millisecond the level stands from the margin
+ * kept, within 1000 ppm of the voice's frequency.
+ */
+static void test_trim_clamp(void)
+{
+    DSoundTrim t;
+    int64_t ns;
+
+    dsound_trim_init(&t, 44100);
+    dsound_trim_restart(&t);
+    for (ns = 0; ns <= 10 * 1000000000LL; ns += 10000000) {
+        dsound_trim_read(&t, ns, 500000);
+    }
+    g_assert_cmpint(t.offset_hz, ==, 44);
+    dsound_trim_init(&t, 48000);
+    dsound_trim_restart(&t);
+    for (ns = 0; ns <= 10 * 1000000000LL; ns += 10000000) {
+        dsound_trim_read(&t, ns, 0);
+    }
+    g_assert_cmpint(t.offset_hz, ==, -15);
+}
+
+/*
+ * A gap keeps 10 ms more, up to 45 ms, and starts the buckets again; the
+ * drift stays, and the offset is the drift's alone until the level is known.
+ */
+static void test_trim_gap(void)
+{
+    DSoundTrim t;
+
+    dsound_trim_init(&t, 44100);
+    t.drift_mhz = 7400;
+    dsound_trim_gap(&t);
+    g_assert_cmpint(t.keep_us, ==, 25000);
+    g_assert_cmpuint(t.buckets, ==, 0);
+    g_assert_cmpint(t.offset_hz, ==, -7);
+    dsound_trim_gap(&t);
+    dsound_trim_gap(&t);
+    dsound_trim_gap(&t);
+    g_assert_cmpint(t.keep_us, ==, 45000);
+    g_assert_cmpint(t.drift_mhz, ==, 7400);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -63,5 +233,10 @@ int main(int argc, char **argv)
     g_test_add_func("/dsound-ring/reserve", test_reserve);
     g_test_add_func("/dsound-ring/cursor_frames", test_cursor_frames);
     g_test_add_func("/dsound-ring/filled_after", test_filled_after);
+    g_test_add_func("/dsound-ring/trim_level", test_trim_level);
+    g_test_add_func("/dsound-ring/trim_drift", test_trim_drift);
+    g_test_add_func("/dsound-ring/trim_slope", test_trim_slope);
+    g_test_add_func("/dsound-ring/trim_clamp", test_trim_clamp);
+    g_test_add_func("/dsound-ring/trim_gap", test_trim_gap);
     return g_test_run();
 }
