@@ -3303,62 +3303,95 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
 
 /*
  * Whether Hyper-V refuses the TSC deadline timer's register, asked as the
- * reset of each vCPU sets it (whpx_set_registers), of a vCPU made for the
- * question before any other. Hyper-V on a Ryzen 5 5600G refused it
- * (hr=c0350005) while its CPUID offered the timer, and a macOS guest, whose
- * kernel arms the TSC deadline timer where CPUID offers one, waited at boot
- * for interrupts that never came; with the CPU model's tsc-deadline dropped
- * it took the local APIC's timer and booted (measured on that host,
- * 2026-11-16). Where the register is refused, the leaf the host supports
- * offers no TSC deadline timer (whpx_get_supported_cpuid), so the CPU model's
- * tsc-deadline is filtered out as any feature the host lacks is, and with
- * "check" QEMU says so. KVM likewise offers the timer only where its own
- * capability says it has one (KVM_CAP_TSC_DEADLINE_TIMER). Where the vCPU
- * cannot be made, the timer is offered as before.
+ * reset of each vCPU sets it (whpx_set_registers), of the one vCPU of a
+ * partition made for the question at init and deleted after it. That
+ * partition has the guest's partition's processor: its local APIC's
+ * emulation, its nested virtualization and the processor feature banks it
+ * was given (@features), as whpx_accel_init set them. It is a partition of
+ * its own because Windows 10 19045, after a vCPU 0 was made and deleted on
+ * the guest's partition, refused to make vCPU 0 there again (E_INVALIDARG),
+ * so the guest's first vCPU could not be made.
+ *
+ * Hyper-V on a Ryzen 5 5600G refused the register (hr=c0350005) while its
+ * CPUID offered the timer, and a macOS guest, whose kernel arms the TSC
+ * deadline timer where CPUID offers one, waited at boot for interrupts that
+ * never came; with the CPU model's tsc-deadline dropped it took the local
+ * APIC's timer and booted (measured on that host, 2026-11-16). Where the
+ * register is refused, the leaf the host supports offers no TSC deadline
+ * timer (whpx_get_supported_cpuid), so the CPU model's tsc-deadline is
+ * filtered out as any feature the host lacks is, and with "check" QEMU says
+ * so. KVM likewise offers the timer only where its own capability says it
+ * has one (KVM_CAP_TSC_DEADLINE_TIMER). Where the probe's partition or its
+ * vCPU cannot be made, QEMU warns and the timer is offered as before.
  */
-static bool whpx_tsc_deadline_refused(void)
+static bool whpx_tsc_deadline_refused(
+    const WHV_PROCESSOR_FEATURES_BANKS *features)
 {
     WHV_REGISTER_NAME name = WHvX64RegisterTscDeadline;
     WHV_REGISTER_VALUE value = {};
     WHV_PARTITION_HANDLE probe = NULL;
     WHV_PARTITION_PROPERTY prop = {};
+    const char *step = "its creation";
     HRESULT hr;
     bool refused = false;
 
-    /*
-     * Probe on a throwaway partition: on Windows 10 (e.g. 19045), deleting
-     * vCPU 0 on the real partition causes a subsequent WHvCreateVirtualProcessor
-     * for vCPU 0 in whpx_init_vcpu() to fail with E_INVALIDARG (0x80070057).
-     */
     hr = whp_dispatch.WHvCreatePartition(&probe);
     if (FAILED(hr)) {
-        return false;
+        goto unasked;
     }
+    step = "its processor count";
     prop.ProcessorCount = 1;
     hr = whp_dispatch.WHvSetPartitionProperty(
         probe, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
     if (FAILED(hr)) {
-        goto out;
+        goto unasked;
     }
     if (whpx_irqchip_in_kernel()) {
         WHV_X64_LOCAL_APIC_EMULATION_MODE mode =
             WHvX64LocalApicEmulationModeX2Apic;
+
+        step = "its local APIC's emulation";
         hr = whp_dispatch.WHvSetPartitionProperty(
             probe, WHvPartitionPropertyCodeLocalApicEmulationMode,
             &mode, sizeof(mode));
         if (FAILED(hr)) {
-            goto out;
+            goto unasked;
         }
     }
+    /* As the guest's partition has it (whpx_accel_init). */
+    if (whpx_irqchip_in_kernel() && features->Bank1.NestedVirtSupport) {
+        step = "its nested virtualization";
+        memset(&prop, 0, sizeof(prop));
+        prop.NestedVirtualization = 1;
+        hr = whp_dispatch.WHvSetPartitionProperty(
+            probe, WHvPartitionPropertyCodeNestedVirtualization,
+            &prop, sizeof(prop));
+        if (FAILED(hr)) {
+            goto unasked;
+        }
+    }
+    /* The guest's partition takes the banks only where it is not legacy. */
+    if (!whpx_is_legacy_os()) {
+        step = "its processor feature banks";
+        hr = whp_dispatch.WHvSetPartitionProperty(
+            probe, WHvPartitionPropertyCodeProcessorFeaturesBanks,
+            features, sizeof(*features));
+        if (FAILED(hr)) {
+            goto unasked;
+        }
+    }
+    step = "its setup";
     hr = whp_dispatch.WHvSetupPartition(probe);
     if (FAILED(hr)) {
-        goto out;
+        goto unasked;
     }
+    step = "its vCPU";
     hr = whp_dispatch.WHvCreateVirtualProcessor(probe, 0, 0);
     if (FAILED(hr)) {
-        goto out;
+        goto unasked;
     }
-    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(probe, 0, &name, 1, &value);
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(probe, 0, &name, 1,
+                                                      &value);
     whp_dispatch.WHvDeleteVirtualProcessor(probe, 0);
     if (FAILED(hr)) {
         warn_report("WHPX: Hyper-V refuses the TSC deadline timer's register,"
@@ -3366,9 +3399,15 @@ static bool whpx_tsc_deadline_refused(void)
                     hr);
         refused = true;
     }
+    goto out;
 
+unasked:
+    warn_report("WHPX: the TSC deadline timer's probe partition failed at %s,"
+                " hr=%08lx: the guest is offered the timer unasked", step, hr);
 out:
-    whp_dispatch.WHvDeletePartition(probe);
+    if (probe) {
+        whp_dispatch.WHvDeletePartition(probe);
+    }
     return refused;
 }
 
@@ -3742,7 +3781,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         goto error;
     }
 
-    whpx->tsc_deadline_refused = whpx_tsc_deadline_refused();
+    whpx->tsc_deadline_refused = whpx_tsc_deadline_refused(&processor_features);
 
     whpx_memory_init();
     whpx_init_emu();
