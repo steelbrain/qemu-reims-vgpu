@@ -918,6 +918,8 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
     pfl->blk_offset = -1;
 
     if (pfl->blk && !pfl->ro) {
+        /* blk_error_action()'s stop records its error in the I/O status */
+        blk_iostatus_enable(pfl->blk);
         pfl->rewrite = qemu_add_vm_change_state_handler(pflash_rewrite_cb, pfl);
     }
 }
