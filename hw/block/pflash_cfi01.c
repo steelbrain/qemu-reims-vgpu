@@ -85,6 +85,17 @@ struct PFlashCFI01 {
     void *storage;
     VMChangeStateEntry *vmstate;
 
+    /*
+     * The bytes of storage whose write to the drive failed under the drive's
+     * stop action (a host disk with no space, by -drive's default
+     * werror=enospc), [dirty_start, dirty_end), empty where dirty_start is
+     * not below dirty_end: written again from storage as the VM resumes
+     * (pflash_rewrite_cb).
+     */
+    uint64_t dirty_start;
+    uint64_t dirty_end;
+    VMChangeStateEntry *rewrite;
+
     /* block update buffer */
     unsigned char *blk_bytes;
     uint32_t blk_offset;
@@ -401,11 +412,45 @@ static void pflash_update(PFlashCFI01 *pfl, int offset,
         offset_end = QEMU_ALIGN_UP(offset_end, BDRV_SECTOR_SIZE);
         ret = blk_pwrite(pfl->blk, offset, offset_end - offset,
                          pfl->storage + offset, 0);
-        if (ret < 0) {
+        if (ret < 0 &&
+            blk_get_error_action(pfl->blk, false, -ret) ==
+            BLOCK_ERROR_ACTION_STOP) {
+            /*
+             * storage holds the bytes, which the guest reads on; only the
+             * drive lacks them. They are written again as the VM resumes,
+             * and QEMU pauses the VM meanwhile, as the disks' devices do.
+             */
+            if (pfl->dirty_start < pfl->dirty_end) {
+                pfl->dirty_start = MIN(pfl->dirty_start, offset);
+                pfl->dirty_end = MAX(pfl->dirty_end, offset_end);
+            } else {
+                pfl->dirty_start = offset;
+                pfl->dirty_end = offset_end;
+            }
+            blk_error_action(pfl->blk, BLOCK_ERROR_ACTION_STOP, false, -ret);
+        } else if (ret < 0) {
             /* TODO set error bit in status */
             error_report("Could not update PFLASH: %s", strerror(-ret));
         }
     }
+}
+
+/*
+ * As the VM resumes, writes the bytes whose write failed under the drive's
+ * stop action again from storage (pflash_update): where it fails again so,
+ * they stay to write and QEMU pauses the VM again.
+ */
+static void pflash_rewrite_cb(void *opaque, bool running, RunState state)
+{
+    PFlashCFI01 *pfl = opaque;
+    uint64_t start = pfl->dirty_start, end = pfl->dirty_end;
+
+    if (!running || start >= end) {
+        return;
+    }
+
+    pfl->dirty_start = pfl->dirty_end = 0;
+    pflash_update(pfl, start, end - start);
 }
 
 /* copy current flash content to block update buffer */
@@ -871,6 +916,20 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
 
     pfl->blk_bytes = g_malloc(pfl->writeblock_size);
     pfl->blk_offset = -1;
+
+    if (pfl->blk && !pfl->ro) {
+        pfl->rewrite = qemu_add_vm_change_state_handler(pflash_rewrite_cb, pfl);
+    }
+}
+
+static void pflash_cfi01_unrealize(DeviceState *dev)
+{
+    PFlashCFI01 *pfl = PFLASH_CFI01(dev);
+
+    if (pfl->rewrite) {
+        qemu_del_vm_change_state_handler(pfl->rewrite);
+        pfl->rewrite = NULL;
+    }
 }
 
 static void pflash_cfi01_system_reset(DeviceState *dev)
@@ -931,6 +990,7 @@ static void pflash_cfi01_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_legacy_reset(dc, pflash_cfi01_system_reset);
     dc->realize = pflash_cfi01_realize;
+    dc->unrealize = pflash_cfi01_unrealize;
     device_class_set_props(dc, pflash_cfi01_properties);
     dc->vmsd = &vmstate_pflash;
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
