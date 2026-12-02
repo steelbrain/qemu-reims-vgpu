@@ -67,16 +67,19 @@
  * The device has the displays property's count of displays, 1 to
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
  * with a console of its own. Under -display none the library opens a window
- * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at the
- * resolution property's size, "<width>x<height>" (1920x1080 without it), then
+ * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at its size
+ * of the resolution property, "<width>x<height>" for every display or a
+ * comma-separated list of one size per display, in the displays' order
+ * (1920x1080 without it; QEMU's command line writes each comma ",,"), then
  * keeps the size the person gives it, and the guest follows it. With no
  * window (REIMS_VGPU_WINDOW "0", or another display of QEMU's), each display
- * offers the guest the resolution property's size as its mode, at 60 Hz
- * (the config's headless mode). A window's
- * input reaches the guest through its display's console. A console shows what
- * its display shows, read back from the library on a thread of the device's
- * pool at each of its updates (rvg_graphics_device_read_display_at): QEMU's
- * own displays and its screendump of the console's head read it there. A
+ * offers the guest its size of the resolution property as its mode, at 60 Hz
+ * (the config's headless mode, or with several sizes each display's own).
+ * A window's input reaches the guest through its display's console. A
+ * console shows what its display shows, read back from the library on a
+ * thread of the device's pool at each of its updates
+ * (rvg_graphics_device_read_display_at): QEMU's own displays and its
+ * screendump of the console's head read it there. A
  * read waits for its draw on the GPU; one still waiting 3 s after it started
  * is late, and a screendump is answered then with what the console shows, so
  * that the QMP monitors, which wait for the screendump's command, go on. Each
@@ -251,7 +254,7 @@ struct ReimsGraphicsPCIState {
 
     /*
      * The property: each window's first size, or each display's mode with
-     * no window; or NULL.
+     * no window, one size for every display or one for each; or NULL.
      */
     char *resolution;
     uint32_t displays; /* the property: 1 to RVG_GRAPHICS_DISPLAYS_MAX */
@@ -962,31 +965,52 @@ static void reims_graphics_cursor_move_cb(void *ctx)
 }
 
 /*
- * The window's first size, or each display's mode where the device has no
- * window, from the resolution property: NULL is 0x0, which the library takes
- * as 1920x1080, else "<width>x<height>", each 1 to 65535 pixels.
+ * Each display's window's first size, or its mode where the device has no
+ * window, from the resolution property, into sizes[0 .. displays - 1]: NULL
+ * is 0x0 for every display, which the library takes as 1920x1080; else
+ * "<width>x<height>", each 1 to 65535 pixels, for every display, or a
+ * comma-separated list of exactly one such size per display. *count is how
+ * many sizes the property gives: 1 for NULL and for one size.
  */
-static bool reims_graphics_parse_resolution(const char *str, uint16_t *width,
-                                            uint16_t *height, Error **errp)
+static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
+                                            RvgDisplayCoord *sizes,
+                                            uint32_t *count, Error **errp)
 {
+    g_auto(GStrv) parts = NULL;
     const char *endptr;
+    uint32_t i, n;
     int w, h;
 
-    *width = 0;
-    *height = 0;
+    memset(sizes, 0, displays * sizeof(*sizes));
+    *count = 1;
     if (str == NULL) {
         return true;
     }
-    if (qemu_strtoi(str, &endptr, 10, &w) || w <= 0 || w > UINT16_MAX ||
-        *endptr != 'x' ||
-        qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
-        h > UINT16_MAX || *endptr != '\0') {
-        error_setg(errp, "%s: resolution must be <width>x<height>, each 1 to "
-                   "65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI, str);
+    parts = g_strsplit(str, ",", -1);
+    n = g_strv_length(parts);
+    if (n != 1 && n != displays) {
+        error_setg(errp, "%s: resolution gives %" PRIu32 " sizes for %" PRIu32
+                   " display%s: give one size for every display, or one for "
+                   "each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n, displays,
+                   displays == 1 ? "" : "s", str);
         return false;
     }
-    *width = w;
-    *height = h;
+    for (i = 0; i < n; i++) {
+        if (qemu_strtoi(parts[i], &endptr, 10, &w) || w <= 0 ||
+            w > UINT16_MAX || *endptr != 'x' ||
+            qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
+            h > UINT16_MAX || *endptr != '\0') {
+            error_setg(errp, "%s: resolution must be <width>x<height>, each 1 "
+                       "to 65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI,
+                       parts[i]);
+            return false;
+        }
+        sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+    }
+    for (i = n; i < displays; i++) {
+        sizes[i] = sizes[0];
+    }
+    *count = n;
     return true;
 }
 
@@ -2569,8 +2593,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     };
     RvgMemoryMap memory_map;
     RvgStatus status;
-    uint16_t mode_width = 0;
-    uint16_t mode_height = 0;
+    /* Each display's size of the resolution property, and how many it gave */
+    RvgDisplayCoord sizes[RVG_GRAPHICS_DISPLAYS_MAX];
+    uint32_t size_count;
     uint8_t *base;
     uint64_t size;
     hwaddr pool_base = 0;
@@ -2586,13 +2611,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                    s->displays);
         return;
     }
-    if (!reims_graphics_parse_resolution(s->resolution, &mode_width,
-                                         &mode_height, errp)) {
+    if (!reims_graphics_parse_resolution(s->resolution, s->displays, sizes,
+                                         &size_count, errp)) {
         return;
     }
     /*
-     * Under -display none, a window per display, each at the resolution
-     * property's size: the library opens it at that mode, and ignores the
+     * Under -display none, a window per display, each at its size of the
+     * resolution property: the library opens it at that mode, and ignores the
      * flags.
      */
     for (i = 0; i < s->displays; i++) {
@@ -2607,8 +2632,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
             .callbacks = &window_callbacks[i],
-            .mode_width = mode_width,
-            .mode_height = mode_height,
+            .mode_width = sizes[i].x,
+            .mode_height = sizes[i].y,
         };
         if (i > 0) {
             display_windows[i - 1] = &window_configs[i];
@@ -2619,9 +2644,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
     } else {
-        /* With no window, each display offers the resolution as its mode. */
-        config.headless_mode_width = mode_width;
-        config.headless_mode_height = mode_height;
+        /*
+         * With no window, each display offers its size of the resolution as
+         * its mode: one size for every display, or each display's own.
+         */
+        config.headless_mode_width = sizes[0].x;
+        config.headless_mode_height = sizes[0].y;
+        config.headless_modes = size_count > 1 ? sizes : NULL;
     }
     reims_graphics_pci_check_low_ram();
 
