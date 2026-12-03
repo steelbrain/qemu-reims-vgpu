@@ -552,6 +552,52 @@ static void test_xhci_intr_mfindex_32bit(void)
     xhci_test_end(&x);
 }
 
+static void test_xhci_motion_only_mouse(void)
+{
+    const char *devices[] = {
+        "-device usb-mouse -device usb-tablet",
+        "-device usb-mouse,motion-only=on -device usb-tablet",
+    };
+    unsigned int i;
+
+    if (!xhci_test_supported("usb-mouse") ||
+        !xhci_test_supported("usb-tablet")) {
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(devices); i++) {
+        uint8_t report[4];
+        uint32_t status, control;
+        uint64_t ring, data;
+        XHCITest x;
+
+        xhci_test_start(&x, devices[i]);
+        ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 1, sizeof(report));
+        data = xhci_alloc_page(&x);
+        /* The first poll activates this mouse, initially with no report. */
+        xhci_write_trb(&x, ring, data, sizeof(report),
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        qtest_clock_step(x.qts, 1000000);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        qtest_qmp_assert_success(x.qts,
+            "{'execute': 'input-send-event', 'arguments': {'events': ["
+            "{'type': 'btn', 'data': {'down': true, 'button': 'left'}},"
+            "{'type': 'rel', 'data': {'axis': 'y', 'value': 18}}]}}");
+        qtest_clock_step(x.qts, 1000000);
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        qtest_memread(x.qts, data, report, sizeof(report));
+        /* Ordinary mice retain buttons; pressure mice report only travel. */
+        g_assert_cmpuint(report[0], ==, i ? 0 : 1);
+        g_assert_cmpuint(report[1], ==, 0);
+        g_assert_cmpuint(report[2], ==, 18);
+        g_assert_cmpuint(report[3], ==, 0);
+        xhci_test_end(&x);
+    }
+}
+
 /*
  * The endpoint type in the endpoint context is whatever the guest says. Tell
  * the controller that the interrupt endpoint of usb-kbd is isoch. The idle
@@ -1138,6 +1184,8 @@ int main(int argc, char **argv)
 
     g_test_init(&argc, &argv, NULL);
 
+    qtest_add_func("/xhci/pci/input/motion-only-mouse",
+                   test_xhci_motion_only_mouse);
     qtest_add_func("/xhci/pci/hotplug", test_xhci_hotplug);
     qtest_add_func("/xhci/pci/unplug/finalize", test_xhci_unplug_finalize);
     if (qtest_has_device("usb-uas")) {
