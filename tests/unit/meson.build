@@ -27,6 +27,7 @@ tests = {
   'test-cutils': [],
   # all code tested by test-dsound-ring is inside audio/dsound-ring.h
   'test-dsound-ring': [],
+  # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
