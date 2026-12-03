@@ -261,6 +261,9 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
+    QEMUTimer *dock_timer;
+    QemuConsole *dock_console;
+    unsigned int dock_pulses;
     int irqfd_virq;         /* the vector's MSI route while MSI-X is enabled */
     bool irqfd_unmasked;    /* the irqfd is the route's */
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
@@ -598,6 +601,40 @@ static void reims_graphics_event_free(ReimsGraphicsEvent *event)
  * The pointer of @con's window, in its display's pixels. The guest has one
  * pointing device, whose buttons every window's pointer shares.
  */
+/* A tablet stops at the bottom pixel; bounded relative travel reveals the Dock. */
+static void reims_graphics_dock_pulse(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    if (s->dock_pulses && s->dock_console && !s->input_buttons) {
+        qemu_input_queue_rel(s->dock_console, INPUT_AXIS_Y, 18);
+        qemu_input_event_sync();
+        if (--s->dock_pulses) {
+            timer_mod(s->dock_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 80);
+        }
+    }
+}
+
+static void reims_graphics_dock_pressure(ReimsGraphicsPCIState *s,
+                                         QemuConsole *con, uint16_t x,
+                                         uint16_t y, uint16_t width,
+                                         uint16_t height, uint32_t buttons)
+{
+    if (!s->dock_timer) {
+        return;
+    }
+    if (buttons || height < 2 || y < height - 1 ||
+        x < 16 || width <= 16 || x >= width - 16) {
+        timer_del(s->dock_timer);
+        s->dock_console = NULL;
+    } else if (s->dock_console != con) {
+        s->dock_console = con;
+        s->dock_pulses = 32;
+        timer_mod(s->dock_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 80);
+    }
+}
+
 static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
                                          QemuConsole *con,
                                          ReimsGraphicsEvent *event)
@@ -611,16 +648,30 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     };
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
+    uint16_t x = MIN(event->pointer.x, width - 1);
+
+    /* Preserve the outer tablet endpoint macOS uses for right-edge tiling. */
+    if (x == width - 1 && width > 1) {
+        const char *port = g_getenv("REIMS_VGPU_TABLET_RIGHT_EDGE_PORT");
+        char *end;
+
+        if (port && g_ascii_isdigit(*port) &&
+            g_ascii_strtoull(port, &end, 10) == event->head && !*end) {
+            x = width;
+        }
+    }
 
     /* QEMU's input layer does not clamp absolute axes. */
     qemu_input_queue_abs(con, INPUT_AXIS_X,
-                         MIN(event->pointer.x, width - 1), 0, width);
+                         x, 0, width);
     qemu_input_queue_abs(con, INPUT_AXIS_Y,
                          MIN(event->pointer.y, height - 1), 0, height);
     qemu_input_update_buttons(con, button_map, s->input_buttons,
                               event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
     qemu_input_event_sync();
+    reims_graphics_dock_pressure(s, con, x, event->pointer.y, width, height,
+                                 event->pointer.buttons);
 }
 
 /*
@@ -2146,6 +2197,10 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
+    timer_free(s->dock_timer);
+    s->dock_timer = NULL;
+    s->dock_console = NULL;
+
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
@@ -2810,6 +2865,10 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                                         reims_graphics_pci_read_bound, head);
         head->con = qemu_graphic_console_create(
             DEVICE(dev), i, &reims_graphics_pci_console_ops, head);
+    }
+    if (g_strcmp0(g_getenv("REIMS_VGPU_DOCK_PRESSURE"), "1") == 0) {
+        s->dock_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                      reims_graphics_dock_pulse, s);
     }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
