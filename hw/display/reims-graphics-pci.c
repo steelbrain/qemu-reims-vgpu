@@ -262,11 +262,7 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
-    bool dock_pressure;
     uint32_t tablet_right_edge_head;
-    QEMUTimer *dock_timer;
-    QemuConsole *dock_console;
-    unsigned int dock_pulses;
     int irqfd_virq;         /* the vector's MSI route while MSI-X is enabled */
     bool irqfd_unmasked;    /* the irqfd is the route's */
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
@@ -601,41 +597,6 @@ static void reims_graphics_event_free(ReimsGraphicsEvent *event)
 }
 
 /*
- * A tablet stops at the bottom pixel; bounded relative travel reveals the Dock.
- */
-static void reims_graphics_dock_pulse(void *opaque)
-{
-    ReimsGraphicsPCIState *s = opaque;
-
-    if (s->dock_pulses && s->dock_console && !s->input_buttons) {
-        qemu_input_queue_rel(s->dock_console, INPUT_AXIS_Y, 18);
-        qemu_input_event_sync();
-        if (--s->dock_pulses) {
-            timer_mod(s->dock_timer,
-                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 80);
-        }
-    }
-}
-
-static void reims_graphics_dock_pressure(ReimsGraphicsPCIState *s,
-                                         QemuConsole *con, uint16_t x,
-                                         uint16_t y, uint16_t width,
-                                         uint16_t height, uint32_t buttons)
-{
-    if (!s->dock_timer) {
-        return;
-    }
-    if (!reims_pointer_bottom(x, y, width, height, buttons)) {
-        timer_del(s->dock_timer);
-        s->dock_console = NULL;
-    } else if (s->dock_console != con) {
-        s->dock_console = con;
-        s->dock_pulses = 32;
-        timer_mod(s->dock_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 80);
-    }
-}
-
-/*
  * The pointer of @con's window, in its display's pixels. The guest has one
  * pointing device, whose buttons every window's pointer shares.
  */
@@ -664,8 +625,6 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
                               event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
     qemu_input_event_sync();
-    reims_graphics_dock_pressure(s, con, x, event->pointer.y, width, height,
-                                 event->pointer.buttons);
 }
 
 /*
@@ -2191,10 +2150,6 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
-    timer_free(s->dock_timer);
-    s->dock_timer = NULL;
-    s->dock_console = NULL;
-
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
@@ -2860,10 +2815,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         head->con = qemu_graphic_console_create(
             DEVICE(dev), i, &reims_graphics_pci_console_ops, head);
     }
-    if (s->dock_pressure) {
-        s->dock_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
-                                      reims_graphics_dock_pulse, s);
-    }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
     return;
@@ -2880,12 +2831,6 @@ static void reims_graphics_pci_exit(PCIDevice *dev)
 static void reims_graphics_pci_reset(Object *obj, ResetType type)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
-
-    if (s->dock_timer) {
-        timer_del(s->dock_timer);
-    }
-    s->dock_console = NULL;
-    s->dock_pulses = 0;
 
     /* The reset disables MSI-X without a config write. */
     if (s->irqfd_made) {
@@ -2927,8 +2872,6 @@ static void reims_graphics_pci_finalize(Object *obj)
 }
 
 static const Property reims_graphics_pci_properties[] = {
-    DEFINE_PROP_BOOL("dock-pressure", ReimsGraphicsPCIState,
-                     dock_pressure, false),
     DEFINE_PROP_UINT32("tablet-right-edge-head", ReimsGraphicsPCIState,
                        tablet_right_edge_head, UINT32_MAX),
     DEFINE_PROP_STRING("resolution", ReimsGraphicsPCIState, resolution),

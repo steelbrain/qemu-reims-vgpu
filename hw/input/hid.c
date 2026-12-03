@@ -518,21 +518,6 @@ static const QemuInputHandler hid_mouse_handler = {
     .sync  = hid_pointer_sync,
 };
 
-static const QemuInputHandler hid_motion_only_handler = {
-    .name  = "QEMU HID Motion-only Mouse",
-    .mask  = INPUT_EVENT_MASK_REL,
-    .event = hid_pointer_event,
-    .sync  = hid_pointer_sync,
-};
-
-void hid_init_motion_only_mouse(HIDState *hs, HIDEventFunc event)
-{
-    hs->kind = HID_MOUSE;
-    hs->event = event;
-    hs->s = qemu_input_handler_register((DeviceState *)hs,
-                                        &hid_motion_only_handler);
-}
-
 static const QemuInputHandler hid_tablet_handler = {
     .name  = "QEMU HID Tablet",
     .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,

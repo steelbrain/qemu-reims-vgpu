@@ -43,7 +43,6 @@ struct USBHIDState {
     uint32_t usb_version;
     char *display;
     uint32_t head;
-    bool motion_only;
 };
 
 #define TYPE_USB_HID "usb-hid"
@@ -720,11 +719,7 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
     us->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
-    if (kind == HID_MOUSE && us->motion_only) {
-        hid_init_motion_only_mouse(&us->hid, usb_hid_changed);
-    } else {
-        hid_init(&us->hid, kind, usb_hid_changed);
-    }
+    hid_init(&us->hid, kind, usb_hid_changed);
     if (us->display && us->hid.s) {
         qemu_input_handler_bind(us->hid.s, us->display, us->head, NULL);
     }
@@ -824,7 +819,6 @@ static const TypeInfo usb_tablet_info = {
 
 static const Property usb_mouse_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
-        DEFINE_PROP_BOOL("motion-only", USBHIDState, motion_only, false),
 };
 
 static void usb_mouse_class_initfn(ObjectClass *klass, const void *data)
