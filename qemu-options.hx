@@ -2879,6 +2879,7 @@ DEF("smbios", HAS_ARG, QEMU_OPTION_smbios,
     "                specify SMBIOS type 16 fields\n"
     "-smbios type=17[,loc_pfx=str][,bank=str][,manufacturer=str][,serial=str]\n"
     "               [,asset=str][,part=str][,speed=%d][,memory_type=%d]\n"
+    "               [,slots=%d][,form_factor=%d]\n"
     "                specify SMBIOS type 17 fields\n"
     "-smbios type=41[,designation=str][,kind=str][,instance=%d][,pcidev=str]\n"
     "                specify SMBIOS type 41 fields\n",
@@ -2949,9 +2950,15 @@ SRST
     Error Correction field's value, 1 to 7 (6, multi-bit ECC, by default;
     3 is none).
 
-``-smbios type=17[,loc_pfx=str][,bank=str][,manufacturer=str][,serial=str][,asset=str][,part=str][,speed=%d][,memory_type=%d]``
+``-smbios type=17[,loc_pfx=str][,bank=str][,manufacturer=str][,serial=str][,asset=str][,part=str][,speed=%d][,memory_type=%d][,slots=%d][,form_factor=%d]``
     Specify SMBIOS type 17 fields. ``memory_type`` is the Memory Type
     field's value, 1 to 255 (7, RAM, by default; 26 is DDR4).
+    ``slots`` is the memory devices of the array, at most 256: those past
+    the ones RAM fills are empty slots, of size 0, whose type and speed are
+    unknown (by default there are only the ones RAM fills). Type 16's Number
+    of Memory Devices counts them all. ``form_factor`` is every device's
+    Form Factor field's value, 1 to 255 (9, DIMM, by default; 13 is
+    SO-DIMM).
 
 ``-smbios type=41[,designation=str][,kind=str][,instance=%d][,pcidev=str]``
     Specify SMBIOS type 41 fields
