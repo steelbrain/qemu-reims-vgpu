@@ -49,6 +49,7 @@ struct HIDState {
 };
 
 void hid_init(HIDState *hs, int kind, HIDEventFunc event);
+void hid_init_motion_only_mouse(HIDState *hs, HIDEventFunc event);
 void hid_reset(HIDState *hs);
 void hid_free(HIDState *hs);
 
