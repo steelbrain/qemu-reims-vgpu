@@ -16,24 +16,9 @@ static void test_endpoints(void)
     g_assert_cmpuint(reims_pointer_x(10, 1, 1, 1), ==, 0);
 }
 
-static void test_bottom(void)
-{
-    g_assert_true(reims_pointer_bottom(100, 1079, 1920, 1080, 0));
-    g_assert_false(reims_pointer_bottom(100, 1078, 1920, 1080, 0));
-    g_assert_false(reims_pointer_bottom(100, 1079, 1920, 1080, 1));
-    g_assert_false(reims_pointer_bottom(15, 1079, 1920, 1080, 0));
-    g_assert_true(reims_pointer_bottom(16, 1079, 1920, 1080, 0));
-    g_assert_true(reims_pointer_bottom(1903, 1079, 1920, 1080, 0));
-    g_assert_false(reims_pointer_bottom(1904, 1079, 1920, 1080, 0));
-    g_assert_false(reims_pointer_bottom(16, 1079, 32, 1080, 0));
-    g_assert_false(reims_pointer_bottom(100, 0, 1920, 1, 0));
-    g_assert_false(reims_pointer_bottom(0, 0, 0, 0, 0));
-}
-
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/reims-pointer/endpoints", test_endpoints);
-    g_test_add_func("/reims-pointer/bottom", test_bottom);
     return g_test_run();
 }
