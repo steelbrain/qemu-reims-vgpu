@@ -148,6 +148,7 @@
 #include "reims-graphics-pci-kvm.h"
 #endif
 #include "reims-graphics-pci-prefault.h"
+#include "reims-pointer.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -261,6 +262,8 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
+    bool dock_pressure;
+    uint32_t tablet_right_edge_head;
     QEMUTimer *dock_timer;
     QemuConsole *dock_console;
     unsigned int dock_pulses;
@@ -598,10 +601,8 @@ static void reims_graphics_event_free(ReimsGraphicsEvent *event)
 }
 
 /*
- * The pointer of @con's window, in its display's pixels. The guest has one
- * pointing device, whose buttons every window's pointer shares.
+ * A tablet stops at the bottom pixel; bounded relative travel reveals the Dock.
  */
-/* A tablet stops at the bottom pixel; bounded relative travel reveals the Dock. */
 static void reims_graphics_dock_pulse(void *opaque)
 {
     ReimsGraphicsPCIState *s = opaque;
@@ -624,8 +625,7 @@ static void reims_graphics_dock_pressure(ReimsGraphicsPCIState *s,
     if (!s->dock_timer) {
         return;
     }
-    if (buttons || height < 2 || y < height - 1 ||
-        x < 16 || width <= 16 || x >= width - 16) {
+    if (!reims_pointer_bottom(x, y, width, height, buttons)) {
         timer_del(s->dock_timer);
         s->dock_console = NULL;
     } else if (s->dock_console != con) {
@@ -635,6 +635,10 @@ static void reims_graphics_dock_pressure(ReimsGraphicsPCIState *s,
     }
 }
 
+/*
+ * The pointer of @con's window, in its display's pixels. The guest has one
+ * pointing device, whose buttons every window's pointer shares.
+ */
 static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
                                          QemuConsole *con,
                                          ReimsGraphicsEvent *event)
@@ -648,18 +652,8 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     };
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
-    uint16_t x = MIN(event->pointer.x, width - 1);
-
-    /* Preserve the outer tablet endpoint macOS uses for right-edge tiling. */
-    if (x == width - 1 && width > 1) {
-        const char *port = g_getenv("REIMS_VGPU_TABLET_RIGHT_EDGE_PORT");
-        char *end;
-
-        if (port && g_ascii_isdigit(*port) &&
-            g_ascii_strtoull(port, &end, 10) == event->head && !*end) {
-            x = width;
-        }
-    }
+    uint16_t x = reims_pointer_x(event->pointer.x, width, event->head,
+                                 s->tablet_right_edge_head);
 
     /* QEMU's input layer does not clamp absolute axes. */
     qemu_input_queue_abs(con, INPUT_AXIS_X,
@@ -2866,7 +2860,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         head->con = qemu_graphic_console_create(
             DEVICE(dev), i, &reims_graphics_pci_console_ops, head);
     }
-    if (g_strcmp0(g_getenv("REIMS_VGPU_DOCK_PRESSURE"), "1") == 0) {
+    if (s->dock_pressure) {
         s->dock_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                       reims_graphics_dock_pulse, s);
     }
@@ -2886,6 +2880,12 @@ static void reims_graphics_pci_exit(PCIDevice *dev)
 static void reims_graphics_pci_reset(Object *obj, ResetType type)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+
+    if (s->dock_timer) {
+        timer_del(s->dock_timer);
+    }
+    s->dock_console = NULL;
+    s->dock_pulses = 0;
 
     /* The reset disables MSI-X without a config write. */
     if (s->irqfd_made) {
@@ -2927,6 +2927,10 @@ static void reims_graphics_pci_finalize(Object *obj)
 }
 
 static const Property reims_graphics_pci_properties[] = {
+    DEFINE_PROP_BOOL("dock-pressure", ReimsGraphicsPCIState,
+                     dock_pressure, false),
+    DEFINE_PROP_UINT32("tablet-right-edge-head", ReimsGraphicsPCIState,
+                       tablet_right_edge_head, UINT32_MAX),
     DEFINE_PROP_STRING("resolution", ReimsGraphicsPCIState, resolution),
     DEFINE_PROP_UINT32("displays", ReimsGraphicsPCIState, displays, 1),
 };
