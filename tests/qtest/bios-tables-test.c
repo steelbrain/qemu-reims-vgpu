@@ -101,6 +101,13 @@ typedef struct {
     uint16_t smbios_thread_count2;
     /* Type 16's Memory Error Correction, 0 for unchecked. */
     uint8_t smbios_mem_error_correction;
+    /*
+     * Type 16's Number of Memory Devices, which is the type 17s there are,
+     * all but the first empty (size 0), 0 for unchecked; and each type 17's
+     * Form Factor, 0 for unchecked.
+     */
+    uint16_t smbios_mem_devices;
+    uint8_t smbios_mem_form_factor;
     uint8_t *required_struct_types;
     int required_struct_types_len;
     int type4_count;
@@ -719,8 +726,32 @@ static void smbios_mem_array_test(test_data *data, uint32_t addr)
     uint8_t error_correction = qtest_readb(data->qts,
         addr + offsetof(struct smbios_type_16, error_correction));
 
+    uint16_t devices = qtest_readw(data->qts,
+        addr + offsetof(struct smbios_type_16, number_of_memory_devices));
+
     if (expected) {
         g_assert_cmpuint(error_correction, ==, expected);
+    }
+    if (data->smbios_mem_devices) {
+        g_assert_cmpuint(devices, ==, data->smbios_mem_devices);
+    }
+}
+
+/* A type 17's checks; counts it in *count, and in *empty where its size is 0. */
+static void smbios_mem_device_test(test_data *data, uint32_t addr, int *count,
+                                   int *empty)
+{
+    uint8_t form_factor = qtest_readb(data->qts,
+        addr + offsetof(struct smbios_type_17, form_factor));
+    uint16_t size = qtest_readw(data->qts,
+        addr + offsetof(struct smbios_type_17, size));
+
+    if (data->smbios_mem_form_factor) {
+        g_assert_cmpuint(form_factor, ==, data->smbios_mem_form_factor);
+    }
+    (*count)++;
+    if (size == 0) {
+        (*empty)++;
     }
 }
 
@@ -739,6 +770,7 @@ static void test_smbios_structs(test_data *data, SmbiosEntryPointType ep_type)
 
     SmbiosEntryPoint *ep_table = &data->smbios_ep_table;
     int i = 0, len, max_len = 0, type4_count = 0;
+    int type17_count = 0, type17_empty = 0;
     uint8_t type, prv, crt;
     uint64_t addr;
 
@@ -769,6 +801,10 @@ static void test_smbios_structs(test_data *data, SmbiosEntryPointType ep_type)
 
         if (type == 16) {
             smbios_mem_array_test(data, addr);
+        }
+
+        if (type == 17) {
+            smbios_mem_device_test(data, addr, &type17_count, &type17_empty);
         }
 
         /* seek to end of unformatted string area of this struct ("\0\0") */
@@ -814,6 +850,11 @@ static void test_smbios_structs(test_data *data, SmbiosEntryPointType ep_type)
     }
 
     smbios_type4_count_test(data, type4_count);
+
+    if (data->smbios_mem_devices) {
+        g_assert_cmpint(type17_count, ==, data->smbios_mem_devices);
+        g_assert_cmpint(type17_empty, ==, data->smbios_mem_devices - 1);
+    }
 }
 
 static void test_acpi_load_tables(test_data *data)
@@ -2598,6 +2639,29 @@ static void test_acpi_pc_smbios_mem_error_correction(void)
     free_test_data(&data);
 }
 
+static void test_acpi_pc_smbios_mem_slots(void)
+{
+    uint8_t req_type16_17[] = { 16, 17 };
+    test_data data = {
+        .machine = MACHINE_PC,
+        .arch    = "x86",
+        .required_struct_types = req_type16_17,
+        .required_struct_types_len = ARRAY_SIZE(req_type16_17),
+    };
+
+    /* Without the options, one DIMM, as before them. */
+    data.smbios_mem_devices = 1;
+    data.smbios_mem_form_factor = 0x09;
+    test_smbios(NULL, &data);
+    free_test_data(&data);
+
+    /* Four SO-DIMM slots, the RAM in the first and three empty. */
+    data.smbios_mem_devices = 4;
+    data.smbios_mem_form_factor = 0x0D;
+    test_smbios("-smbios type=17,slots=4,form_factor=13", &data);
+    free_test_data(&data);
+}
+
 static void test_acpi_pc_smbios_blob(void)
 {
     uint8_t req_type11[] = { 11 };
@@ -2879,6 +2943,8 @@ int main(int argc, char *argv[])
                            test_acpi_isapc_smbios_legacy);
             qtest_add_func("acpi/piix4/smbios-error-correction",
                            test_acpi_pc_smbios_mem_error_correction);
+            qtest_add_func("acpi/piix4/smbios-memory-slots",
+                           test_acpi_pc_smbios_mem_slots);
         }
         if (qtest_has_machine(MACHINE_Q35)) {
             qtest_add_func("acpi/q35", test_acpi_q35_tcg);

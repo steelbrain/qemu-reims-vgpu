@@ -116,8 +116,12 @@ static struct {
     const char *loc_pfx, *bank, *manufacturer, *serial, *asset, *part;
     uint16_t speed;
     uint8_t memory_type;
+    /* The array's devices, past the ones RAM fills empty; 0 for those alone. */
+    uint16_t slots;
+    uint8_t form_factor;
 } type17 = {
     .memory_type = 0x07, /* RAM */
+    .form_factor = 0x09, /* DIMM */
 };
 
 static QEnumLookup type41_kind_lookup = {
@@ -496,6 +500,15 @@ static const QemuOptDesc qemu_smbios_type17_opts[] = {
         .name = "memory_type",
         .type = QEMU_OPT_NUMBER,
         .help = "memory type (7, RAM, by default; 26 is DDR4)",
+    },{
+        .name = "slots",
+        .type = QEMU_OPT_NUMBER,
+        .help = "memory devices in the array, those RAM does not fill "
+                "empty (by default the ones RAM fills)",
+    },{
+        .name = "form_factor",
+        .type = QEMU_OPT_NUMBER,
+        .help = "memory form factor (9, DIMM, by default; 13 is SO-DIMM)",
     },
     { /* end of list */ }
 };
@@ -873,7 +886,7 @@ static void smbios_build_type_11_table(void)
 
 #define MAX_T16_STD_SZ 0x80000000 /* 2T in Kilobytes */
 
-static void smbios_build_type_16_table(unsigned dimm_cnt)
+static void smbios_build_type_16_table(unsigned dev_cnt)
 {
     uint64_t size_kb;
 
@@ -891,7 +904,7 @@ static void smbios_build_type_16_table(unsigned dimm_cnt)
         t->extended_maximum_capacity = cpu_to_le64(current_machine->ram_size);
     }
     t->memory_error_information_handle = cpu_to_le16(0xFFFE); /* Not provided */
-    t->number_of_memory_devices = cpu_to_le16(dimm_cnt);
+    t->number_of_memory_devices = cpu_to_le16(dev_cnt);
 
     SMBIOS_BUILD_TABLE_POST;
 }
@@ -919,7 +932,7 @@ static void smbios_build_type_17_table(unsigned instance, uint64_t size)
         t->size = cpu_to_le16(MAX_T17_STD_SZ);
         t->extended_size = cpu_to_le32(size_mb);
     }
-    t->form_factor = 0x09; /* DIMM */
+    t->form_factor = type17.form_factor;
     t->device_set = 0; /* Not in a set */
     snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
     SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
@@ -933,6 +946,43 @@ static void smbios_build_type_17_table(unsigned instance, uint64_t size)
     SMBIOS_TABLE_SET_STR(17, part_number_str, type17.part);
     t->attributes = 0; /* Unknown */
     t->configured_clock_speed = t->speed; /* reuse value for max speed */
+    t->minimum_voltage = cpu_to_le16(0); /* Unknown */
+    t->maximum_voltage = cpu_to_le16(0); /* Unknown */
+    t->configured_voltage = cpu_to_le16(0); /* Unknown */
+
+    SMBIOS_BUILD_TABLE_POST;
+}
+
+/*
+ * An empty slot of the array (-smbios type=17,slots=): no memory device
+ * installed (size 0), its type and speed unknown, its locators alone named.
+ */
+static void smbios_build_type_17_empty_table(unsigned instance)
+{
+    char loc_str[128];
+
+    SMBIOS_BUILD_TABLE_PRE(17, T17_BASE + instance, true); /* required */
+
+    t->physical_memory_array_handle = cpu_to_le16(0x1000); /* Type 16 above */
+    t->memory_error_information_handle = cpu_to_le16(0xFFFE); /* Not provided */
+    t->total_width = cpu_to_le16(0xFFFF); /* Unknown */
+    t->data_width = cpu_to_le16(0xFFFF); /* Unknown */
+    t->size = cpu_to_le16(0); /* No memory device installed */
+    t->extended_size = cpu_to_le32(0);
+    t->form_factor = type17.form_factor;
+    t->device_set = 0; /* Not in a set */
+    snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
+    SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
+    SMBIOS_TABLE_SET_STR(17, bank_locator_str, type17.bank);
+    t->memory_type = 0x02; /* Unknown */
+    t->type_detail = cpu_to_le16(0x04); /* Unknown */
+    t->speed = cpu_to_le16(0); /* Unknown */
+    t->manufacturer_str = 0; /* None */
+    t->serial_number_str = 0;
+    t->asset_tag_number_str = 0;
+    t->part_number_str = 0;
+    t->attributes = 0; /* Unknown */
+    t->configured_clock_speed = cpu_to_le16(0); /* Unknown */
     t->minimum_voltage = cpu_to_le16(0); /* Unknown */
     t->maximum_voltage = cpu_to_le16(0); /* Unknown */
     t->configured_voltage = cpu_to_le16(0); /* Unknown */
@@ -1128,7 +1178,7 @@ static bool smbios_get_tables_ep(MachineState *ms,
                        uint8_t **anchor, size_t *anchor_len,
                        Error **errp)
 {
-    unsigned i, dimm_cnt, offset;
+    unsigned i, dimm_cnt, dev_cnt, offset;
     MachineClass *mc = MACHINE_GET_CLASS(ms);
     ERRP_GUARD();
 
@@ -1166,6 +1216,8 @@ static bool smbios_get_tables_ep(MachineState *ms,
     dimm_cnt = QEMU_ALIGN_UP(current_machine->ram_size,
                              mc->smbios_memory_device_size) /
                mc->smbios_memory_device_size;
+    /* The array's devices: the ones RAM fills, then empty slots to slots=. */
+    dev_cnt = MAX(dimm_cnt, type17.slots);
 
     /*
      * The offset determines if we need to keep additional space between
@@ -1174,13 +1226,16 @@ static bool smbios_get_tables_ep(MachineState *ms,
      * memory and DIMM like chunks of 16 GiB, the default space between
      * the two tables (T19_BASE - T17_BASE = 512) is not enough.
      */
-    offset = (dimm_cnt > (T19_BASE - T17_BASE)) ? \
-             dimm_cnt - (T19_BASE - T17_BASE) : 0;
+    offset = (dev_cnt > (T19_BASE - T17_BASE)) ? \
+             dev_cnt - (T19_BASE - T17_BASE) : 0;
 
-    smbios_build_type_16_table(dimm_cnt);
+    smbios_build_type_16_table(dev_cnt);
 
     for (i = 0; i < dimm_cnt; i++) {
         smbios_build_type_17_table(i, GET_DIMM_SZ);
+    }
+    for (; i < dev_cnt; i++) {
+        smbios_build_type_17_empty_table(i);
     }
 
     for (i = 0; i < mem_array_size; i++) {
@@ -1577,7 +1632,7 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
             return;
         }
         case 17: {
-            uint64_t memory_type;
+            uint64_t memory_type, slots, form_factor;
 
             if (!qemu_opts_validate(opts, qemu_smbios_type17_opts, errp)) {
                 return;
@@ -1598,6 +1653,22 @@ void smbios_entry_add(QemuOpts *opts, Error **errp)
                 return;
             }
             type17.memory_type = memory_type;
+            slots = qemu_opt_get_number(opts, "slots", 0);
+            if (slots > 256) {
+                error_setg(errp, "SMBIOS memory slots %" PRIu64
+                           " are too many (at most 256)", slots);
+                return;
+            }
+            type17.slots = slots;
+            form_factor = qemu_opt_get_number(opts, "form_factor",
+                                              0x09 /* DIMM */);
+            if (form_factor == 0 || form_factor > UINT8_MAX) {
+                error_setg(errp, "SMBIOS memory form factor %" PRIu64
+                           " is out of range (1 to %d)", form_factor,
+                           UINT8_MAX);
+                return;
+            }
+            type17.form_factor = form_factor;
             return;
         }
         case 41: {
