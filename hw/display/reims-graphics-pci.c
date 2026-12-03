@@ -262,7 +262,6 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
-    uint32_t tablet_right_edge_head;
     int irqfd_virq;         /* the vector's MSI route while MSI-X is enabled */
     bool irqfd_unmasked;    /* the irqfd is the route's */
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
@@ -613,14 +612,17 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     };
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
-    uint16_t x = reims_pointer_x(event->pointer.x, width, event->head,
-                                 s->tablet_right_edge_head);
 
-    /* QEMU's input layer does not clamp absolute axes. */
+    /*
+     * QEMU's input layer does not clamp absolute axes, and the last pixel
+     * goes as the tablet's maximum (reims-pointer.h).
+     */
     qemu_input_queue_abs(con, INPUT_AXIS_X,
-                         x, 0, width);
+                         reims_pointer_axis(event->pointer.x, width),
+                         0, width);
     qemu_input_queue_abs(con, INPUT_AXIS_Y,
-                         MIN(event->pointer.y, height - 1), 0, height);
+                         reims_pointer_axis(event->pointer.y, height),
+                         0, height);
     qemu_input_update_buttons(con, button_map, s->input_buttons,
                               event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
@@ -2872,8 +2874,6 @@ static void reims_graphics_pci_finalize(Object *obj)
 }
 
 static const Property reims_graphics_pci_properties[] = {
-    DEFINE_PROP_UINT32("tablet-right-edge-head", ReimsGraphicsPCIState,
-                       tablet_right_edge_head, UINT32_MAX),
     DEFINE_PROP_STRING("resolution", ReimsGraphicsPCIState, resolution),
     DEFINE_PROP_UINT32("displays", ReimsGraphicsPCIState, displays, 1),
 };

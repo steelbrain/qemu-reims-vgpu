@@ -95,7 +95,6 @@ Emulated Devices
    devices/keyboard.rst
    devices/net.rst
    devices/nvme.rst
-   devices/reims-pointer.rst
    devices/scsi/index.rst
    devices/ufs.rst
    devices/usb-u2f.rst
