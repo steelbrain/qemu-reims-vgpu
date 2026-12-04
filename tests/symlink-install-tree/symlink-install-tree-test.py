@@ -128,5 +128,6 @@ class SymlinkInstallTree(unittest.TestCase):
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    SCRIPT = sys.argv.pop(1)
+    # Whole, as each run is in its own build directory.
+    SCRIPT = os.path.abspath(sys.argv.pop(1))
     unittest.main()
