@@ -265,17 +265,64 @@ int getpagesize(void)
     return system_info.dwPageSize;
 }
 
+typedef struct PreallocRange {
+    char *area;
+    size_t pages;
+    size_t pagesize;
+} PreallocRange;
+
+static void *prealloc_touch_pages(void *opaque)
+{
+    PreallocRange *r = opaque;
+    size_t i;
+
+    for (i = 0; i < r->pages; i++) {
+        memset(r->area + r->pagesize * i, 0, 1);
+    }
+    return NULL;
+}
+
+/*
+ * Touches each page of the area, as Linux's prealloc does, in up to
+ * max_threads threads that each take a contiguous share of the pages, so a
+ * large guest RAM is backed in a fraction of one thread's time.
+ */
 bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
                        ThreadContext *tc, bool async, Error **errp)
 {
-    int i;
     size_t pagesize = qemu_real_host_page_size();
+    size_t pages, per, done = 0;
+    int threads, i;
+    QemuThread *tids;
+    PreallocRange *ranges;
 
     sz = (sz + pagesize - 1) & -pagesize;
-    for (i = 0; i < sz / pagesize; i++) {
-        memset(area + pagesize * i, 0, 1);
+    pages = sz / pagesize;
+    threads = MAX(1, MIN(max_threads, 64));
+    if ((size_t)threads > pages) {
+        threads = MAX(1, (int)pages);
+    }
+    if (threads == 1) {
+        PreallocRange whole = { area, pages, pagesize };
+        prealloc_touch_pages(&whole);
+        return true;
     }
 
+    tids = g_new0(QemuThread, threads);
+    ranges = g_new0(PreallocRange, threads);
+    per = pages / threads;
+    for (i = 0; i < threads; i++) {
+        size_t n = per + ((size_t)i < pages % threads ? 1 : 0);
+        ranges[i] = (PreallocRange) { area + done * pagesize, n, pagesize };
+        done += n;
+        qemu_thread_create(&tids[i], "touch_pages", prealloc_touch_pages,
+                           &ranges[i], QEMU_THREAD_JOINABLE);
+    }
+    for (i = 0; i < threads; i++) {
+        qemu_thread_join(&tids[i]);
+    }
+    g_free(tids);
+    g_free(ranges);
     return true;
 }
 
