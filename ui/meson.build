@@ -68,6 +68,11 @@ if dbus_display
   system_ss.add(files('dbus-module.c'))
 endif
 system_ss.add(when: spice_protocol, if_true: files('vdagent.c'))
+if host_os == 'windows'
+  system_ss.add(files('win32-clipboard.c'),
+                cc.find_library('ole32'), cc.find_library('windowscodecs'),
+                cc.find_library('uuid'))
+endif
 
 if host_os == 'linux'
   system_ss.add(files('input-linux.c', 'udmabuf.c'))

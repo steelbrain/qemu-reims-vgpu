@@ -20,7 +20,8 @@
 
 #include "spice/vd_agent.h"
 
-#define VDAGENT_BUFFER_LIMIT (1 * MiB)
+/* Room for images on the clipboard (screenshots), not only text. */
+#define VDAGENT_BUFFER_LIMIT (64 * MiB)
 #define VDAGENT_MOUSE_DEFAULT true
 #define VDAGENT_CLIPBOARD_DEFAULT false
 
@@ -315,8 +316,27 @@ static uint32_t type_qemu_to_vdagent(enum QemuClipboardType type)
     switch (type) {
     case QEMU_CLIPBOARD_TYPE_TEXT:
         return VD_AGENT_CLIPBOARD_UTF8_TEXT;
+    case QEMU_CLIPBOARD_TYPE_PNG:
+        return VD_AGENT_CLIPBOARD_IMAGE_PNG;
+    case QEMU_CLIPBOARD_TYPE_TIFF:
+        return VD_AGENT_CLIPBOARD_IMAGE_TIFF;
     default:
         return VD_AGENT_CLIPBOARD_NONE;
+    }
+}
+
+/* QEMU_CLIPBOARD_TYPE__COUNT for a type QEMU's clipboard does not carry. */
+static QemuClipboardType type_vdagent_to_qemu(uint32_t type)
+{
+    switch (type) {
+    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
+        return QEMU_CLIPBOARD_TYPE_TEXT;
+    case VD_AGENT_CLIPBOARD_IMAGE_PNG:
+        return QEMU_CLIPBOARD_TYPE_PNG;
+    case VD_AGENT_CLIPBOARD_IMAGE_TIFF:
+        return QEMU_CLIPBOARD_TYPE_TIFF;
+    default:
+        return QEMU_CLIPBOARD_TYPE__COUNT;
     }
 }
 
@@ -542,13 +562,11 @@ static void vdagent_clipboard_recv_grab(VDAgentChardev *vd, uint8_t s, uint32_t 
         return;
     }
     while (size >= sizeof(uint32_t)) {
+        QemuClipboardType qtype = type_vdagent_to_qemu(*(uint32_t *)data);
+
         trace_vdagent_cb_grab_type(GET_NAME(type_name, *(uint32_t *)data));
-        switch (*(uint32_t *)data) {
-        case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-            info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
-            break;
-        default:
-            break;
+        if (qtype != QEMU_CLIPBOARD_TYPE__COUNT) {
+            info->types[qtype].available = true;
         }
         data += sizeof(uint32_t);
         size -= sizeof(uint32_t);
@@ -564,11 +582,8 @@ static void vdagent_clipboard_recv_request(VDAgentChardev *vd, uint8_t s, uint32
     if (size < sizeof(uint32_t)) {
         return;
     }
-    switch (*(uint32_t *)data) {
-    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-        type = QEMU_CLIPBOARD_TYPE_TEXT;
-        break;
-    default:
+    type = type_vdagent_to_qemu(*(uint32_t *)data);
+    if (type == QEMU_CLIPBOARD_TYPE__COUNT) {
         return;
     }
 
@@ -592,11 +607,8 @@ static void vdagent_clipboard_recv_data(VDAgentChardev *vd, uint8_t s, uint32_t 
     if (size < sizeof(uint32_t)) {
         return;
     }
-    switch (*(uint32_t *)data) {
-    case VD_AGENT_CLIPBOARD_UTF8_TEXT:
-        type = QEMU_CLIPBOARD_TYPE_TEXT;
-        break;
-    default:
+    type = type_vdagent_to_qemu(*(uint32_t *)data);
+    if (type == QEMU_CLIPBOARD_TYPE__COUNT) {
         return;
     }
     data += 4;
@@ -728,7 +740,15 @@ static void vdagent_chr_recv_caps(VDAgentChardev *vd, VDAgentMessage *msg)
     memset(vd->last_serial, 0, sizeof(vd->last_serial));
 
     if (have_clipboard(vd)) {
-        qemu_clipboard_reset_serial();
+        /*
+         * spice-vdagentd announces twice (its answer to our request and its
+         * own announcement).  Resetting the serial while our peer is already
+         * registered closes the port to make the guest reopen it, which the
+         * macOS agent never does: the clipboard then stays dead.
+         */
+        if (!vd->cbpeer.notifier.notify) {
+            qemu_clipboard_reset_serial();
+        }
         vdagent_clipboard_peer_register(vd);
     }
 }
