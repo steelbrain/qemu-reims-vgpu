@@ -3756,11 +3756,32 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         }
     }
 
-    hr = whp_dispatch.WHvSetPartitionProperty(
-        whpx->partition,
-        WHvPartitionPropertyCodeCpuidExitList,
-        cpuidExitList,
-        RTL_NUMBER_OF(cpuidExitList) * sizeof(UINT32));
+    /*
+     * When Hyper-V enlightenments are enabled, WHvRunVpExitReasonX64Cpuid
+     * returns DefaultResult* unchanged for leaves 0x40000000, 0x40000001 and
+     * 0x40000010. Omit them from CpuidExitList so Hyper-V answers directly
+     * without a userspace VMEXIT round-trip.
+     */
+    {
+        UINT32 filtered_cpuid_exit_list[RTL_NUMBER_OF(cpuidExitList)];
+        UINT32 cpuid_exit_count = 0;
+
+        for (size_t i = 0; i < RTL_NUMBER_OF(cpuidExitList); i++) {
+            UINT32 leaf = cpuidExitList[i];
+            if (whpx->hyperv_enlightenments_enabled &&
+                (leaf == 0x40000000 || leaf == 0x40000001 ||
+                 leaf == 0x40000010)) {
+                continue;
+            }
+            filtered_cpuid_exit_list[cpuid_exit_count++] = leaf;
+        }
+
+        hr = whp_dispatch.WHvSetPartitionProperty(
+            whpx->partition,
+            WHvPartitionPropertyCodeCpuidExitList,
+            filtered_cpuid_exit_list,
+            cpuid_exit_count * sizeof(UINT32));
+    }
 
     if (FAILED(hr)) {
         error_report("WHPX: Failed to set partition CpuidExitList hr=%08lx",
