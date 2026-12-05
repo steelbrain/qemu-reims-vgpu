@@ -51,6 +51,7 @@ typedef struct RawWin32AIOData {
     size_t aio_nbytes;
     int64_t aio_offset;
     int aio_type;
+    bool overlapped;
 } RawWin32AIOData;
 
 typedef struct BDRVRawState {
@@ -58,6 +59,7 @@ typedef struct BDRVRawState {
     int type;
     char drive_path[16]; /* format: "d:\" */
     QEMUWin32AIOState *aio;
+    bool overlapped_threads;
     bool needs_alignment;
     uint32_t probed_req_align;
     uint32_t probed_mem_align;
@@ -69,6 +71,68 @@ typedef struct BDRVRawReopenState {
     uint32_t probed_req_align;
     uint32_t probed_mem_align;
 } BDRVRawReopenState;
+
+#define WIN32_BOUNCE_MAX_BYTES (2 * 1024 * 1024)
+#define WIN32_BOUNCE_ALIGN     4096
+
+typedef struct Win32WorkerState {
+    HANDLE io_event;
+    void *bounce_buf;
+    size_t bounce_cap;
+} Win32WorkerState;
+
+static void win32_worker_state_destroy(gpointer data)
+{
+    Win32WorkerState *st = data;
+    if (!st) {
+        return;
+    }
+    if (st->io_event) {
+        CloseHandle(st->io_event);
+    }
+    qemu_vfree(st->bounce_buf);
+    g_free(st);
+}
+
+static GPrivate worker_io_state = G_PRIVATE_INIT(win32_worker_state_destroy);
+
+static Win32WorkerState *get_worker_io_state(bool need_event)
+{
+    Win32WorkerState *st = g_private_get(&worker_io_state);
+    if (!st) {
+        st = g_new0(Win32WorkerState, 1);
+        g_private_set(&worker_io_state, st);
+    }
+    if (need_event && !st->io_event) {
+        st->io_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (!st->io_event) {
+            return NULL;
+        }
+    }
+    return st;
+}
+
+static void *get_worker_bounce_buf(Win32WorkerState *st, size_t needed)
+{
+    size_t target;
+    void *buf;
+
+    if (st->bounce_cap >= needed) {
+        return st->bounce_buf;
+    }
+    target = QEMU_ALIGN_UP(needed, 64 * 1024);
+    if (target > WIN32_BOUNCE_MAX_BYTES) {
+        target = WIN32_BOUNCE_MAX_BYTES;
+    }
+    buf = qemu_try_memalign(WIN32_BOUNCE_ALIGN, target);
+    if (!buf) {
+        return NULL;
+    }
+    qemu_vfree(st->bounce_buf);
+    st->bounce_buf = buf;
+    st->bounce_cap = target;
+    return buf;
+}
 
 static int win32_error_to_errno(DWORD err)
 {
@@ -90,6 +154,62 @@ static int win32_error_to_errno(DWORD err)
     }
 }
 
+static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
+                          HANDLE ev, uint64_t file_offset, void *buf,
+                          DWORD len, DWORD *count_out)
+{
+    OVERLAPPED ov = {
+        .Offset = (DWORD)file_offset,
+        .OffsetHigh = (DWORD)(file_offset >> 32),
+        .hEvent = ev,
+    };
+    DWORD count = 0;
+    BOOL ok;
+
+    if (is_read) {
+        ok = ReadFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+    } else {
+        ok = WriteFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+    }
+
+    if (overlapped) {
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                if (is_read && err == ERROR_HANDLE_EOF) {
+                    *count_out = 0;
+                    return 0;
+                }
+                return win32_error_to_errno(err);
+            }
+        }
+        if (!GetOverlappedResult(hfile, &ov, &count, TRUE)) {
+            DWORD err = GetLastError();
+            if (is_read && err == ERROR_HANDLE_EOF) {
+                if (count > len) {
+                    return -EIO;
+                }
+                *count_out = count;
+                return 0;
+            }
+            return win32_error_to_errno(err);
+        }
+    } else if (!ok) {
+        DWORD err = GetLastError();
+        if (is_read && err == ERROR_HANDLE_EOF) {
+            *count_out = 0;
+            return 0;
+        }
+        return win32_error_to_errno(err);
+    }
+
+    if (count > len) {
+        return -EIO;
+    }
+    *count_out = count;
+    return 0;
+}
+
 static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
 {
     QEMUIOVector *qiov = aiocb->qiov;
@@ -100,36 +220,75 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
     const struct iovec *iov = aiocb->bounce_buf ? &bounce_iov : qiov->iov;
     int niov = aiocb->bounce_buf ? 1 : qiov->niov;
     bool is_read = (aiocb->aio_type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_READ;
+    Win32WorkerState *st;
+    HANDLE ev = NULL;
 
     *transferred = 0;
+    if (niov <= 0 || aiocb->aio_nbytes == 0) {
+        return 0;
+    }
+
+    st = get_worker_io_state(aiocb->overlapped);
+    if (aiocb->overlapped) {
+        if (!st) {
+            return -ENOMEM;
+        }
+        ev = st->io_event;
+    }
+
+    /*
+     * Windows has no preadv/pwritev. Coalesce multi-segment guest
+     * scatter-gather requests (such as NVMe 4 KiB PRP lists) into a per-worker
+     * linear bounce buffer so each large guest transfer becomes one
+     * ReadFile/WriteFile instead of dozens or hundreds of serial 4 KiB
+     * syscalls.
+     */
+    if (!aiocb->bounce_buf && niov > 1 && st) {
+        size_t need = MIN(aiocb->aio_nbytes, (size_t)WIN32_BOUNCE_MAX_BYTES);
+        void *bounce = get_worker_bounce_buf(st, need);
+        if (bounce) {
+            while (*transferred < aiocb->aio_nbytes) {
+                DWORD chunk = (DWORD)MIN(aiocb->aio_nbytes - *transferred,
+                                         st->bounce_cap);
+                DWORD count = 0;
+                int ret;
+
+                if (!is_read) {
+                    iov_to_buf(qiov->iov, qiov->niov, *transferred,
+                               bounce, chunk);
+                }
+                ret = win32_rw_chunk(aiocb->hfile, is_read, aiocb->overlapped,
+                                     ev, aiocb->aio_offset + *transferred,
+                                     bounce, chunk, &count);
+                if (ret < 0) {
+                    return ret;
+                }
+                if (is_read && count > 0) {
+                    iov_from_buf(qiov->iov, qiov->niov, *transferred,
+                                 bounce, count);
+                }
+                *transferred += count;
+                if (count < chunk) {
+                    break;
+                }
+            }
+            return 0;
+        }
+    }
+
     for (int i = 0; i < niov; i++) {
         uint64_t offset = aiocb->aio_offset + *transferred;
-        OVERLAPPED ov = {
-            .Offset = (DWORD)offset,
-            .OffsetHigh = (DWORD)(offset >> 32),
-        };
         DWORD len = (DWORD)iov[i].iov_len;
-        DWORD count;
-        BOOL ok;
+        DWORD count = 0;
+        int ret;
 
         if (len == 0) {
             continue;
         }
-        if (is_read) {
-            ok = ReadFile(aiocb->hfile, iov[i].iov_base, len, &count, &ov);
-        } else {
-            ok = WriteFile(aiocb->hfile, iov[i].iov_base, len, &count, &ov);
-        }
-        if (!ok) {
-            DWORD err = GetLastError();
-
-            if (is_read && err == ERROR_HANDLE_EOF) {
-                return 0;
-            }
-            return win32_error_to_errno(err);
-        }
-        if (count > len) {
-            return -EIO;
+        ret = win32_rw_chunk(aiocb->hfile, is_read, aiocb->overlapped, ev,
+                             offset, iov[i].iov_base, len, &count);
+        if (ret < 0) {
+            return ret;
         }
         *transferred += count;
         if (count < len) {
@@ -183,11 +342,13 @@ static int aio_worker(void *arg)
 static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
         int64_t offset, QEMUIOVector *qiov, int64_t bytes, int type)
 {
+    BDRVRawState *s = bs->opaque;
     RawWin32AIOData acb = {
         .hfile = hfile,
         .aio_type = type,
         .aio_offset = offset,
         .qiov = qiov,
+        .overlapped = s->overlapped_threads,
     };
     int ret;
 
@@ -546,7 +707,9 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
         goto fail;
     }
 
-    raw_parse_flags(flags, use_aio, &access_flags, &overlapped);
+    s->overlapped_threads = !use_aio;
+    raw_parse_flags(flags, use_aio || s->overlapped_threads,
+                    &access_flags, &overlapped);
 
     s->hfile = CreateFile(filename, access_flags,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -820,7 +983,8 @@ static int raw_reopen_prepare(BDRVReopenState *state,
      * that their values did not change.
      */
 
-    raw_parse_flags(state->flags, s->aio != NULL, &access_flags, &overlapped);
+    raw_parse_flags(state->flags, s->aio != NULL || s->overlapped_threads,
+                    &access_flags, &overlapped);
     rs->hfile = CreateFile(state->bs->filename, access_flags,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, overlapped, NULL);
