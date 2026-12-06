@@ -384,6 +384,13 @@ static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
     };
     int ret;
 
+    /*
+     * win32_rw_chunk picks its overlapped or synchronous branch by
+     * acb.overlapped, which matches the handle only because reads and writes
+     * of a handle on native AIO never come here: only its flushes do.
+     */
+    assert(!s->aio || (type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_FLUSH);
+
     if (bytes < 0 || bytes > BDRV_REQUEST_MAX_BYTES ||
         (qiov && qiov->size != (uint64_t)bytes)) {
         return -EINVAL;
