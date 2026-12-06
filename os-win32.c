@@ -47,12 +47,54 @@ static void os_undo_timer_resolution(void)
     timeEndPeriod(mm_tc.wPeriodMin);
 }
 
+static void win32_disable_power_throttling(void)
+{
+    typedef struct {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } QEMU_PROCESS_POWER_THROTTLING_STATE;
+    typedef BOOL WINAPI SetProcessInformationFn(HANDLE, INT, LPVOID, DWORD);
+    const INT process_power_throttling = 4;
+    const ULONG current_version = 1;
+    const ULONG execution_speed = 0x1;
+    const ULONG ignore_timer_res = 0x4;
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    SetProcessInformationFn *set_info;
+    HANDLE proc = GetCurrentProcess();
+    QEMU_PROCESS_POWER_THROTTLING_STATE state;
+
+    if (!kernel32) {
+        return;
+    }
+    set_info = (SetProcessInformationFn *)(void *)
+        GetProcAddress(kernel32, "SetProcessInformation");
+    if (!set_info) {
+        return;
+    }
+
+    /*
+     * Apply the two flags in separate calls: Windows 10 1709+ supports
+     * EXECUTION_SPEED, whereas IGNORE_TIMER_RESOLUTION was added in Win11 and
+     * causes ERROR_INVALID_PARAMETER on Windows 10 if combined.
+     */
+    state.Version = current_version;
+    state.ControlMask = execution_speed;
+    state.StateMask = 0;
+    set_info(proc, process_power_throttling, &state, sizeof(state));
+
+    state.ControlMask = ignore_timer_res;
+    state.StateMask = 0;
+    set_info(proc, process_power_throttling, &state, sizeof(state));
+}
+
 void os_setup_early_signal_handling(void)
 {
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
     atexit(os_undo_timer_resolution);
+    win32_disable_power_throttling();
 }
 
 void os_set_line_buffering(void)
