@@ -352,7 +352,7 @@ static void usb_host_timer_kick(void)
     int64_t delay_ns;
 
     delay_ns = request_count
-        ? (NANOSECONDS_PER_SECOND / 100)  /* 10 ms interval with active req */
+        ? (NANOSECONDS_PER_SECOND / 1000) /* 1 ms interval with active req */
         : (NANOSECONDS_PER_SECOND);       /* 1 sec interval otherwise */
     timer_mod(poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
 }
@@ -406,6 +406,11 @@ static int usb_host_init(void)
     libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, loglevel);
 #else
     libusb_set_debug(ctx, loglevel);
+#endif
+#if defined(CONFIG_WIN32) && defined(LIBUSB_API_VERSION) && \
+    LIBUSB_API_VERSION >= 0x01000106
+    /* Prefer UsbDk on Windows when installed; falls back to WinUSB. */
+    (void)libusb_set_option(ctx, LIBUSB_OPTION_USE_USBDK);
 #endif
 #ifdef CONFIG_WIN32
     poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_host_timer, NULL);
@@ -1274,6 +1279,7 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
 
         rc = libusb_open(dev, &s->dh);
         if (rc != 0) {
+            usb_host_libusb_error("libusb_open", rc);
             goto fail;
         }
     } else {
@@ -1644,6 +1650,9 @@ static void usb_host_detach_kernel(USBHostDevice *s)
     }
     for (i = 0; i < USB_MAX_INTERFACES; i++) {
         rc = libusb_kernel_driver_active(s->dh, i);
+        if (rc == LIBUSB_ERROR_NOT_SUPPORTED) {
+            break;
+        }
         usb_host_libusb_error("libusb_kernel_driver_active", rc);
         if (rc != 1) {
             if (rc == 0) {
