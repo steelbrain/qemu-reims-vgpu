@@ -146,12 +146,12 @@ struct QIOChannelClass {
     ssize_t (*io_pwritev)(QIOChannel *ioc,
                           const struct iovec *iov,
                           size_t niov,
-                          off_t offset,
+                          int64_t offset,
                           Error **errp);
     ssize_t (*io_preadv)(QIOChannel *ioc,
                          const struct iovec *iov,
                          size_t niov,
-                         off_t offset,
+                         int64_t offset,
                          Error **errp);
     int (*io_shutdown)(QIOChannel *ioc,
                        QIOChannelShutdown how,
@@ -160,8 +160,8 @@ struct QIOChannelClass {
                         bool enabled);
     void (*io_set_delay)(QIOChannel *ioc,
                          bool enabled);
-    off_t (*io_seek)(QIOChannel *ioc,
-                     off_t offset,
+    int64_t (*io_seek)(QIOChannel *ioc,
+                     int64_t offset,
                      int whence,
                      Error **errp);
     void (*io_set_aio_fd_handler)(QIOChannel *ioc,
@@ -579,7 +579,7 @@ int qio_channel_close(QIOChannel *ioc,
  *
  */
 ssize_t qio_channel_pwritev(QIOChannel *ioc, const struct iovec *iov,
-                            size_t niov, off_t offset, Error **errp);
+                            size_t niov, int64_t offset, Error **errp);
 
 /**
  * qio_channel_pwrite
@@ -595,7 +595,7 @@ ssize_t qio_channel_pwritev(QIOChannel *ioc, const struct iovec *iov,
  *
  */
 ssize_t qio_channel_pwrite(QIOChannel *ioc, void *buf, size_t buflen,
-                           off_t offset, Error **errp);
+                           int64_t offset, Error **errp);
 
 /**
  * qio_channel_pwritev_all:
@@ -614,7 +614,7 @@ ssize_t qio_channel_pwrite(QIOChannel *ioc, void *buf, size_t buflen,
 int coroutine_mixed_fn qio_channel_pwritev_all(QIOChannel *ioc,
                                                const struct iovec *iov,
                                                size_t niov,
-                                               off_t offset,
+                                               int64_t offset,
                                                Error **errp);
 
 /**
@@ -635,7 +635,7 @@ int coroutine_mixed_fn qio_channel_pwritev_all(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pwrite_all(QIOChannel *ioc,
                                               const void *buf,
                                               size_t buflen,
-                                              off_t offset,
+                                              int64_t offset,
                                               Error **errp);
 
 /**
@@ -656,7 +656,7 @@ int coroutine_mixed_fn qio_channel_pwrite_all(QIOChannel *ioc,
  *
  */
 ssize_t qio_channel_preadv(QIOChannel *ioc, const struct iovec *iov,
-                           size_t niov, off_t offset, Error **errp);
+                           size_t niov, int64_t offset, Error **errp);
 
 /**
  * qio_channel_pread
@@ -672,7 +672,7 @@ ssize_t qio_channel_preadv(QIOChannel *ioc, const struct iovec *iov,
  *
  */
 ssize_t qio_channel_pread(QIOChannel *ioc, void *buf, size_t buflen,
-                          off_t offset, Error **errp);
+                          int64_t offset, Error **errp);
 
 /**
  * qio_channel_preadv_all_eof:
@@ -695,7 +695,7 @@ ssize_t qio_channel_pread(QIOChannel *ioc, void *buf, size_t buflen,
 int coroutine_mixed_fn qio_channel_preadv_all_eof(QIOChannel *ioc,
                                                   const struct iovec *iov,
                                                   size_t niov,
-                                                  off_t offset,
+                                                  int64_t offset,
                                                   Error **errp);
 
 /**
@@ -717,7 +717,7 @@ int coroutine_mixed_fn qio_channel_preadv_all_eof(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_preadv_all(QIOChannel *ioc,
                                               const struct iovec *iov,
                                               size_t niov,
-                                              off_t offset,
+                                              int64_t offset,
                                               Error **errp);
 
 /**
@@ -741,7 +741,7 @@ int coroutine_mixed_fn qio_channel_preadv_all(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pread_all_eof(QIOChannel *ioc,
                                                  void *buf,
                                                  size_t buflen,
-                                                 off_t offset,
+                                                 int64_t offset,
                                                  Error **errp);
 
 /**
@@ -763,7 +763,7 @@ int coroutine_mixed_fn qio_channel_pread_all_eof(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pread_all(QIOChannel *ioc,
                                              void *buf,
                                              size_t buflen,
-                                             off_t offset,
+                                             int64_t offset,
                                              Error **errp);
 
 /**
@@ -861,10 +861,10 @@ void qio_channel_set_cork(QIOChannel *ioc,
  * Not all implementations will support this facility,
  * so may report an error.
  *
- * Returns: the new position on success, (off_t)-1 on failure
+ * Returns: the new position on success, (int64_t)-1 on failure
  */
-off_t qio_channel_io_seek(QIOChannel *ioc,
-                          off_t offset,
+int64_t qio_channel_io_seek(QIOChannel *ioc,
+                          int64_t offset,
                           int whence,
                           Error **errp);
 

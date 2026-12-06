@@ -450,7 +450,7 @@ GSource *qio_channel_add_watch_source(QIOChannel *ioc,
 
 
 ssize_t qio_channel_pwritev(QIOChannel *ioc, const struct iovec *iov,
-                            size_t niov, off_t offset, Error **errp)
+                            size_t niov, int64_t offset, Error **errp)
 {
     QIOChannelClass *klass = QIO_CHANNEL_GET_CLASS(ioc);
 
@@ -468,7 +468,7 @@ ssize_t qio_channel_pwritev(QIOChannel *ioc, const struct iovec *iov,
 }
 
 ssize_t qio_channel_pwrite(QIOChannel *ioc, void *buf, size_t buflen,
-                           off_t offset, Error **errp)
+                           int64_t offset, Error **errp)
 {
     struct iovec iov = {
         .iov_base = buf,
@@ -481,7 +481,7 @@ ssize_t qio_channel_pwrite(QIOChannel *ioc, void *buf, size_t buflen,
 int coroutine_mixed_fn qio_channel_pwritev_all(QIOChannel *ioc,
                                                const struct iovec *iov,
                                                size_t niov,
-                                               off_t offset,
+                                               int64_t offset,
                                                Error **errp)
 {
     int ret = -1;
@@ -519,7 +519,7 @@ int coroutine_mixed_fn qio_channel_pwritev_all(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pwrite_all(QIOChannel *ioc,
                                               const void *buf,
                                               size_t buflen,
-                                              off_t offset,
+                                              int64_t offset,
                                               Error **errp)
 {
     struct iovec iov = { .iov_base = (char *)buf, .iov_len = buflen };
@@ -527,7 +527,7 @@ int coroutine_mixed_fn qio_channel_pwrite_all(QIOChannel *ioc,
 }
 
 ssize_t qio_channel_preadv(QIOChannel *ioc, const struct iovec *iov,
-                           size_t niov, off_t offset, Error **errp)
+                           size_t niov, int64_t offset, Error **errp)
 {
     QIOChannelClass *klass = QIO_CHANNEL_GET_CLASS(ioc);
 
@@ -545,7 +545,7 @@ ssize_t qio_channel_preadv(QIOChannel *ioc, const struct iovec *iov,
 }
 
 ssize_t qio_channel_pread(QIOChannel *ioc, void *buf, size_t buflen,
-                          off_t offset, Error **errp)
+                          int64_t offset, Error **errp)
 {
     struct iovec iov = {
         .iov_base = buf,
@@ -558,7 +558,7 @@ ssize_t qio_channel_pread(QIOChannel *ioc, void *buf, size_t buflen,
 int coroutine_mixed_fn qio_channel_preadv_all_eof(QIOChannel *ioc,
                                                   const struct iovec *iov,
                                                   size_t niov,
-                                                  off_t offset,
+                                                  int64_t offset,
                                                   Error **errp)
 {
     int ret = -1;
@@ -609,7 +609,7 @@ int coroutine_mixed_fn qio_channel_preadv_all_eof(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_preadv_all(QIOChannel *ioc,
                                               const struct iovec *iov,
                                               size_t niov,
-                                              off_t offset,
+                                              int64_t offset,
                                               Error **errp)
 {
     int ret = qio_channel_preadv_all_eof(ioc, iov, niov, offset, errp);
@@ -629,7 +629,7 @@ int coroutine_mixed_fn qio_channel_preadv_all(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pread_all_eof(QIOChannel *ioc,
                                                  void *buf,
                                                  size_t buflen,
-                                                 off_t offset,
+                                                 int64_t offset,
                                                  Error **errp)
 {
     struct iovec iov = { .iov_base = buf, .iov_len = buflen };
@@ -639,7 +639,7 @@ int coroutine_mixed_fn qio_channel_pread_all_eof(QIOChannel *ioc,
 int coroutine_mixed_fn qio_channel_pread_all(QIOChannel *ioc,
                                              void *buf,
                                              size_t buflen,
-                                             off_t offset,
+                                             int64_t offset,
                                              Error **errp)
 {
     struct iovec iov = { .iov_base = buf, .iov_len = buflen };
@@ -696,8 +696,8 @@ int qio_channel_get_peerpid(QIOChannel *ioc,
     return 0;
 }
 
-off_t qio_channel_io_seek(QIOChannel *ioc,
-                          off_t offset,
+int64_t qio_channel_io_seek(QIOChannel *ioc,
+                          int64_t offset,
                           int whence,
                           Error **errp)
 {

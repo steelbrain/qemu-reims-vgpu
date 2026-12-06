@@ -44,6 +44,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(QIOChannelFile, QIO_CHANNEL_FILE)
 struct QIOChannelFile {
     QIOChannel parent;
     int fd;
+#ifdef WIN32
+    bool direct_io;
+#endif
 };
 
 
@@ -110,5 +113,11 @@ qio_channel_file_new_path(const char *path,
                           int flags,
                           mode_t mode,
                           Error **errp);
+
+QIOChannelFile *
+qio_channel_file_new_path_direct(const char *path,
+                                 int flags,
+                                 mode_t mode,
+                                 Error **errp);
 
 #endif /* QIO_CHANNEL_FILE_H */
