@@ -25,6 +25,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/cutils.h"
+#include "qemu/error-report.h"
 #include "qemu/host-utils.h"
 #include "qemu/memalign.h"
 #include "block/block-io.h"
@@ -199,6 +200,12 @@ static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
         Sleep(wait_ms);
         waited_ms += wait_ms;
         wait_ms = MIN(wait_ms * 2, 100);
+    }
+    if (win32_refused_for_now(err)) {
+        error_report_once("file-win32: Windows still refused a %s of %lu bytes "
+                          "after %lu ms (Win32 error %lu); it fails",
+                          is_read ? "read" : "write", (unsigned long)len,
+                          (unsigned long)waited_ms, (unsigned long)err);
     }
 
     if (overlapped) {
