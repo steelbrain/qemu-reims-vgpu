@@ -282,6 +282,29 @@ static void *prealloc_touch_pages(void *opaque)
     return NULL;
 }
 
+static void win32_ensure_normal_memory_priority(void)
+{
+    typedef struct {
+        ULONG MemoryPriority;
+    } QEMU_MEMORY_PRIORITY_INFO;
+    typedef BOOL WINAPI SetProcessInformationFn(HANDLE, INT, LPVOID, DWORD);
+    const INT process_memory_priority = 0;
+    const ULONG memory_priority_normal = 5;
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    SetProcessInformationFn *set_info;
+    QEMU_MEMORY_PRIORITY_INFO info = { memory_priority_normal };
+
+    if (!kernel32) {
+        return;
+    }
+    set_info = (SetProcessInformationFn *)(void *)
+        GetProcAddress(kernel32, "SetProcessInformation");
+    if (set_info) {
+        set_info(GetCurrentProcess(), process_memory_priority,
+                 &info, sizeof(info));
+    }
+}
+
 /*
  * Touches each page of the area, as Linux's prealloc does, in up to
  * max_threads threads that each take a contiguous share of the pages, so a
@@ -295,6 +318,8 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
     int threads, i;
     QemuThread *tids;
     PreallocRange *ranges;
+
+    win32_ensure_normal_memory_priority();
 
     sz = (sz + pagesize - 1) & -pagesize;
     pages = sz / pagesize;
