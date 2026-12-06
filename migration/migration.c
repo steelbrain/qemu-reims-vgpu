@@ -63,6 +63,7 @@
 #include "system/dirtylimit.h"
 #include "qemu/sockets.h"
 #include "system/kvm.h"
+#include "system/whpx.h"
 #include "math.h"
 
 #define NOTIFIER_ELEM_INIT(array, elem)    \
@@ -2172,6 +2173,37 @@ void qmp_migrate(const char *uri, bool has_channels,
     /* transport mechanism not suitable for migration? */
     if (!migration_transport_compatible(main_ch->addr, errp)) {
         return;
+    }
+
+    if (whpx_enabled()) {
+        if (has_resume && resume) {
+            error_setg(errp, "WHPX: migration resume is not supported");
+            return;
+        }
+        if (migrate_mode() != MIG_MODE_NORMAL) {
+            error_setg(errp, "WHPX: only normal migration mode is supported");
+            return;
+        }
+        if (runstate_is_running()) {
+            error_setg(errp,
+                       "WHPX: live migration is not supported while the VM is "
+                       "running; stop the VM first");
+            return;
+        }
+        if (main_ch->addr->transport != MIGRATION_ADDRESS_TYPE_FILE) {
+            error_setg(errp,
+                       "WHPX: only stopped-VM file suspend (file: URI) is "
+                       "supported");
+            return;
+        }
+        if (migrate_postcopy() || migrate_background_snapshot() ||
+            migrate_colo() || migrate_dirty_bitmaps() ||
+            migrate_return_path()) {
+            error_setg(errp,
+                       "WHPX: unsupported migration capability for stopped-VM "
+                       "file suspend");
+            return;
+        }
     }
 
     if (!migrate_prepare(s, has_resume && resume, errp)) {

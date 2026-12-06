@@ -33,6 +33,7 @@
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "migration/blocker.h"
+#include "migration/misc.h"
 #include "host-cpu.h"
 #include "accel/accel-cpu-target.h"
 #include <winerror.h>
@@ -57,6 +58,24 @@
 #define HV_X64_MSR_APIC_FREQUENCY       0x40000023
 #define HV_X64_MSR_VP_ASSIST_PAGE       0x40000073
 #define HV_X64_MSR_GUEST_IDLE           0x400000f0
+
+#define WHPX_MP_STATE_RUNNABLE      0
+#define WHPX_MP_STATE_UNINITIALIZED 1
+#define WHPX_MP_STATE_HALTED        3
+
+static void whpx_set_reg_optional(CPUState *cpu, WHV_REGISTER_NAME reg,
+                                  WHV_REGISTER_VALUE val)
+{
+    whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &reg, 1, &val);
+}
+
+static bool whpx_get_reg_optional(CPUState *cpu, WHV_REGISTER_NAME reg,
+                                  WHV_REGISTER_VALUE *val)
+{
+    return SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &reg, 1, val));
+}
 
 static bool is_modern_os = true;
 static bool whpx_msr_exits_available = true;
@@ -643,18 +662,8 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
             whpx_set_reg(cpu, WHvX64RegisterCr8, cr8);
         }
 
-        /* 8 Debug Registers - Skipped */
-
-        /*
-         * Extended control registers needs to be handled separately depending
-         * on whether xsave is supported/enabled or not.
-         */
-        whpx_set_xcrs(cpu);
-
-        if (whpx_is_xsave_enabled(cpu)) {
-            whpx_set_xsave_state(cpu);
-        }
-        whpx_set_legacy_fp_registers(cpu, level);
+        /* 8 Debug Registers - restored below for FULL_STATE */
+        /* XCR0/XSAVE/FP restored AFTER CR0/CR4/EFER are committed to WHPX */
 
         /* MSRs */
         assert(whpx_register_names[idx] == WHvX64RegisterEfer);
@@ -701,10 +710,77 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
                      hr);
     }
 
+    if (level > WHPX_LEVEL_FAST_RUNTIME_STATE) {
+        whpx_set_xcrs(cpu);
+        if (!whpx_is_xsave_enabled(cpu) || whpx_set_xsave_state(cpu) != 0) {
+            whpx_set_legacy_fp_registers(cpu, level);
+        }
+    }
+
     if (level >= WHPX_LEVEL_FULL_STATE) {
-        WHV_REGISTER_VALUE apic_base = {};
-        apic_base.Reg64 = cpu_get_apic_base(X86_CPU(cpu)->apic_state);
-        whpx_set_reg(cpu, WHvX64RegisterApicBase, apic_base);
+        static const WHV_REGISTER_NAME dr_names[6] = {
+            WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2,
+            WHvX64RegisterDr3, WHvX64RegisterDr6, WHvX64RegisterDr7,
+        };
+        WHV_REGISTER_VALUE dr_vals[6] = {
+            { .Reg64 = env->dr[0] }, { .Reg64 = env->dr[1] },
+            { .Reg64 = env->dr[2] }, { .Reg64 = env->dr[3] },
+            { .Reg64 = env->dr[6] }, { .Reg64 = env->dr[7] },
+        };
+        whp_dispatch.WHvSetVirtualProcessorRegisters(
+            whpx->partition, cpu->cpu_index, dr_names, 6, dr_vals);
+
+        WHV_REGISTER_VALUE v = {};
+        v.Reg64 = env->tsc_aux;
+        whpx_set_reg_optional(cpu, WHvX64RegisterTscAux, v);
+
+        /* Do not write WHvX64RegisterTscAdjust after WHvX64RegisterTsc,
+         * as MSR_IA32_TSC_ADJUST shifts the vCPU TSC offset in Hyper-V. */
+        if (env->spec_ctrl) {
+            v.Reg64 = env->spec_ctrl;
+            whpx_set_reg_optional(cpu, WHvX64RegisterSpecCtrl, v);
+        }
+        if (env->mtrr_deftype) {
+            v.Reg64 = env->mtrr_deftype;
+            whpx_set_reg_optional(cpu, WHvX64RegisterMsrMtrrDefType, v);
+            for (i = 0; i < MSR_MTRRcap_VCNT; i++) {
+                v.Reg64 = env->mtrr_var[i].base;
+                whpx_set_reg_optional(cpu, WHvX64RegisterMsrMtrrPhysBase0 + i, v);
+                v.Reg64 = env->mtrr_var[i].mask;
+                whpx_set_reg_optional(cpu, WHvX64RegisterMsrMtrrPhysMask0 + i, v);
+            }
+            for (i = 0; i < 11; i++) {
+                v.Reg64 = env->mtrr_fixed[i];
+                whpx_set_reg_optional(cpu, WHvX64RegisterMsrMtrrFix64k00000 + i, v);
+            }
+        }
+
+        if (!whpx_irqchip_in_kernel()) {
+            WHV_REGISTER_VALUE apic_base = {};
+            apic_base.Reg64 = cpu_get_apic_base(X86_CPU(cpu)->apic_state);
+            whpx_set_reg(cpu, WHvX64RegisterApicBase, apic_base);
+        }
+
+        if (!whpx->tsc_deadline_refused) {
+            WHV_REGISTER_VALUE tsc_deadline = { .Reg64 = env->tsc_deadline };
+            whpx_set_reg(cpu, WHvX64RegisterTscDeadline, tsc_deadline);
+        }
+
+        if (whpx_irqchip_in_kernel()) {
+            WHV_REGISTER_VALUE activity = {};
+            whpx_get_reg_optional(cpu, WHvRegisterInternalActivityState, &activity);
+            activity.InternalActivity.StartupSuspend =
+                (env->mp_state == WHPX_MP_STATE_UNINITIALIZED);
+            activity.InternalActivity.HaltSuspend = 0;
+            whpx_set_reg(cpu, WHvRegisterInternalActivityState, activity);
+        }
+
+        {
+            WHV_REGISTER_VALUE intr_state = {};
+            intr_state.InterruptState.InterruptShadow =
+                !!(env->hflags & HF_INHIBIT_IRQ_MASK);
+            whpx_set_reg_optional(cpu, WHvRegisterInterruptState, intr_state);
+        }
     }
 }
 
@@ -947,6 +1023,9 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
     }
 
     if (!env->tsc_valid) {
+        if (!runstate_is_running() && whp_dispatch.WHvSuspendPartitionTime) {
+            whp_dispatch.WHvSuspendPartitionTime(whpx->partition);
+        }
         whpx_get_tsc(cpu);
         env->tsc_valid = !runstate_is_running();
     }
@@ -1023,10 +1102,9 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
      */
     whpx_get_xcrs(cpu);
 
-    if (whpx_is_xsave_enabled(cpu)) {
-        whpx_get_xsave_state(cpu);
+    if (!whpx_is_xsave_enabled(cpu) || whpx_get_xsave_state(cpu) != 0) {
+        whpx_get_legacy_fp_registers(cpu, level);
     }
-    whpx_get_legacy_fp_registers(cpu, level);
 
     /* MSRs */
     assert(whpx_register_names[idx] == WHvX64RegisterEfer);
@@ -1058,11 +1136,83 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
 
     assert(idx == RTL_NUMBER_OF(whpx_register_names));
 
+    if (level >= WHPX_LEVEL_FULL_STATE) {
+        static const WHV_REGISTER_NAME dr_names[6] = {
+            WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2,
+            WHvX64RegisterDr3, WHvX64RegisterDr6, WHvX64RegisterDr7,
+        };
+        WHV_REGISTER_VALUE dr_vals[6] = {};
+        if (SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorRegisters(
+                whpx->partition, cpu->cpu_index, dr_names, 6, dr_vals))) {
+            env->dr[0] = dr_vals[0].Reg64;
+            env->dr[1] = dr_vals[1].Reg64;
+            env->dr[2] = dr_vals[2].Reg64;
+            env->dr[3] = dr_vals[3].Reg64;
+            env->dr[6] = dr_vals[4].Reg64;
+            env->dr[7] = dr_vals[5].Reg64;
+        }
+
+        WHV_REGISTER_VALUE v = {};
+        if (whpx_get_reg_optional(cpu, WHvX64RegisterTscAux, &v)) {
+            env->tsc_aux = v.Reg64;
+        }
+        if (whpx_get_reg_optional(cpu, WHvX64RegisterTscAdjust, &v)) {
+            env->tsc_adjust = v.Reg64;
+        }
+        if (whpx_get_reg_optional(cpu, WHvX64RegisterSpecCtrl, &v)) {
+            env->spec_ctrl = v.Reg64;
+        }
+        if (whpx_get_reg_optional(cpu, WHvX64RegisterMsrMtrrDefType, &v)) {
+            env->mtrr_deftype = v.Reg64;
+            for (i = 0; i < MSR_MTRRcap_VCNT; i++) {
+                if (whpx_get_reg_optional(cpu, WHvX64RegisterMsrMtrrPhysBase0 + i, &v)) {
+                    env->mtrr_var[i].base = v.Reg64;
+                }
+                if (whpx_get_reg_optional(cpu, WHvX64RegisterMsrMtrrPhysMask0 + i, &v)) {
+                    env->mtrr_var[i].mask = v.Reg64;
+                }
+            }
+            for (i = 0; i < 11; i++) {
+                if (whpx_get_reg_optional(cpu, WHvX64RegisterMsrMtrrFix64k00000 + i, &v)) {
+                    env->mtrr_fixed[i] = v.Reg64;
+                }
+            }
+        }
+        if (!whpx->tsc_deadline_refused &&
+            whpx_get_reg_optional(cpu, WHvX64RegisterTscDeadline, &v)) {
+            env->tsc_deadline = v.Reg64;
+        }
+        if (whpx_irqchip_in_kernel() &&
+            whpx_get_reg_optional(cpu, WHvRegisterInternalActivityState, &v)) {
+            if (v.InternalActivity.StartupSuspend) {
+                env->mp_state = WHPX_MP_STATE_UNINITIALIZED;
+            } else if (v.InternalActivity.HaltSuspend) {
+                env->mp_state = WHPX_MP_STATE_HALTED;
+            } else {
+                env->mp_state = WHPX_MP_STATE_RUNNABLE;
+            }
+        }
+        if (whpx_get_reg_optional(cpu, WHvRegisterPendingInterruption, &v) &&
+            v.PendingInterruption.InterruptionPending) {
+            warn_report("WHPX: vCPU %d saved with PendingInterruption type=%u vec=%u",
+                        cpu->cpu_index,
+                        (unsigned)v.PendingInterruption.InterruptionType,
+                        (unsigned)v.PendingInterruption.InterruptionVector);
+        }
+    }
+
     if (whpx_irqchip_in_kernel()) {
         whpx_apic_get(x86_cpu->apic_state);
     }
 
     x86_update_hflags(env);
+    if (level >= WHPX_LEVEL_FULL_STATE) {
+        WHV_REGISTER_VALUE intr_state = {};
+        if (whpx_get_reg_optional(cpu, WHvRegisterInterruptState, &intr_state) &&
+            intr_state.InterruptState.InterruptShadow) {
+            env->hflags |= HF_INHIBIT_IRQ_MASK;
+        }
+    }
 }
 
 static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
@@ -2580,8 +2730,12 @@ int whpx_vcpu_run(CPUState *cpu)
 
     do {
         if (cpu->vcpu_dirty) {
-            whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
+            WHPXStateLevel level = vcpu->loadvm_pending
+                ? WHPX_LEVEL_FULL_STATE
+                : WHPX_LEVEL_RUNTIME_STATE;
+            whpx_set_registers(cpu, level);
             cpu->vcpu_dirty = false;
+            vcpu->loadvm_pending = false;
         }
 
         if (exclusive_step_mode == WHPX_STEP_NONE) {
@@ -3040,6 +3194,29 @@ int whpx_vcpu_run(CPUState *cpu)
  */
 
 static Error *whpx_migration_blocker;
+static NotifierWithReturn whpx_migration_notifier;
+static bool whpx_migration_notifier_added;
+
+static int whpx_migration_setup_notifier(NotifierWithReturn *notify,
+                                         MigrationEvent *e, Error **errp)
+{
+    if (e->type != MIG_EVENT_SETUP) {
+        return 0;
+    }
+    if (runstate_is_running()) {
+        error_setg(errp,
+                   "WHPX: live migration is not supported while the VM is running; "
+                   "stop the VM first");
+        return -1;
+    }
+    if (migrate_mode() != MIG_MODE_NORMAL ||
+        migrate_postcopy_ram() || migrate_background_snapshot()) {
+        error_setg(errp,
+                   "WHPX: only stopped-VM normal file suspend is supported");
+        return -1;
+    }
+    return 0;
+}
 
 static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 {
@@ -3064,19 +3241,29 @@ int whpx_init_vcpu(CPUState *cpu)
     UINT64 freq = 0;
     int ret;
 
-    /* Add migration blockers for all unsupported features of the
-     * Windows Hypervisor Platform
+    /*
+     * WHPX lacks dirty-page tracking, so live migration and non-normal modes
+     * remain blocked. Only stopped-VM normal file suspend (stop -> migrate ->
+     * quit) is permitted and enforced both at migration entry and on setup.
      */
-    if (whpx_migration_blocker == NULL) {
+    if (!whpx_migration_blocker) {
+        unsigned non_normal_modes = (BIT(MIG_MODE__MAX) - 1) &
+                                    ~BIT(MIG_MODE_NORMAL);
         error_setg(&whpx_migration_blocker,
-               "State blocked due to missing dirty memory tracking support,"
-               "And some system register/state save-restore ");
+                   "WHPX: migration mode is not supported "
+                   "(only stopped-VM normal file suspend)");
 
-        if (migrate_add_blocker(&whpx_migration_blocker, &local_error) < 0) {
+        if (migrate_add_blocker_modes(&whpx_migration_blocker,
+                                      non_normal_modes, &local_error) < 0) {
             error_report_err(local_error);
             ret = -EINVAL;
             goto error;
         }
+    }
+    if (!whpx_migration_notifier_added) {
+        migration_add_notifier(&whpx_migration_notifier,
+                               whpx_migration_setup_notifier);
+        whpx_migration_notifier_added = true;
     }
 
     vcpu = g_new0(AccelCPUState, 1);
