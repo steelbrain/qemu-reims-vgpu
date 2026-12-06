@@ -3237,7 +3237,7 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
     device_class_set_props(dc, reims_graphics_pci_properties);
     object_class_property_add(klass, "connected", "uint32",
-                              reims_graphics_connected_get,
+                              &uint32_type_info, reims_graphics_connected_get,
                               reims_graphics_connected_set, NULL, NULL);
     object_class_property_add(klass, "x-pool-grow", "uint64",
                               &uint64_type_info, NULL,
