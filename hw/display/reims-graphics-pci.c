@@ -2763,7 +2763,21 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
     switch (e->type) {
     case MIG_EVENT_SETUP:
         if (!s->mig_quiesced) {
-            RvgStatus status = rvg_graphics_device_quiesce(s->device);
+            /*
+             * A save the library would refuse is refused here, before the
+             * quiesce stops the device for the whole migration and before any
+             * RAM is sent: a setup notifier's error fails the migration at
+             * once, and the guest runs on with its device. The device's save
+             * asks every refusal again.
+             */
+            RvgStatus status = rvg_graphics_device_snapshot_check(s->device);
+            if (status != RVG_OK) {
+                error_setg(errp, "%s: the device cannot be saved now: %s (the "
+                           "library's \"snapshot refused\" line says why)",
+                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+                return -1;
+            }
+            status = rvg_graphics_device_quiesce(s->device);
             if (status != RVG_OK) {
                 error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
                            TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
