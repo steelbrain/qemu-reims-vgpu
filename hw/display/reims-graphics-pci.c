@@ -123,7 +123,9 @@
 #endif
 #include "qapi/error.h"
 #include "qapi/qapi-commands-ui.h"
-#include "migration/blocker.h"
+#include "migration/misc.h"
+#include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msix.h"
@@ -242,6 +244,10 @@ struct ReimsGraphicsPCIState {
     bool irqfd_made;     /* the notifier is initialised */
     RvgGraphicsDevice *device;
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
+    NotifierWithReturn mig_notifier;
+    bool mig_notifier_added;
+    bool mig_quiesced;
+    bool region_registered;
     /* The displays, display i head i: the first `displays` of them. */
     ReimsGraphicsHead heads[RVG_GRAPHICS_DISPLAYS_MAX];
     ThreadPool *pool; /* where the consoles' reads of the displays run */
@@ -296,8 +302,6 @@ struct ReimsGraphicsPCIState {
 };
 
 QEMU_BUILD_BUG_ON(RVG_GRAPHICS_MSIX_VECTORS != 1);
-
-static Error *reims_graphics_mig_blocker;
 
 /* ------ Interrupts ------ */
 
@@ -1436,6 +1440,7 @@ static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
     memory_region_init_ram_device_ptr(&piece->mr, OBJECT(piece),
                                       "reims-graphics-pci.pool-piece",
                                       ask->size, ask->host);
+    qemu_ram_unset_migratable(piece->mr.ram_block);
     /*
      * Inside the add's transaction: on its own, set_unmergeable commits
      * (and renders every flat view) for a region that is in none yet.
@@ -2192,6 +2197,14 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
+    if (s->mig_notifier_added) {
+        migration_remove_notifier(&s->mig_notifier);
+        s->mig_notifier_added = false;
+    }
+    if (s->region_registered) {
+        vmstate_unregister_ram(&s->region, DEVICE(dev));
+        s->region_registered = false;
+    }
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
@@ -2591,6 +2604,157 @@ static bool reims_graphics_linux_floor(Error **errp)
     return true;
 }
 
+static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
+                                         MigrationEvent *e, Error **errp)
+{
+    ReimsGraphicsPCIState *s =
+        container_of(notify, ReimsGraphicsPCIState, mig_notifier);
+
+    if (!s->device) {
+        return 0;
+    }
+    switch (e->type) {
+    case MIG_EVENT_SETUP:
+        if (!s->mig_quiesced) {
+            RvgStatus status = rvg_graphics_device_quiesce(s->device);
+            if (status != RVG_OK) {
+                error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
+                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+                return -1;
+            }
+            reims_graphics_pool_bh(s);
+            s->mig_quiesced = true;
+        }
+        break;
+    case MIG_EVENT_DONE:
+    case MIG_EVENT_FAILED:
+        if (s->mig_quiesced) {
+            rvg_graphics_device_unquiesce(s->device);
+            s->mig_quiesced = false;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int reims_graphics_vgpu_snapshot_put(QEMUFile *f, void *pv, size_t size,
+                                            const VMStateField *field,
+                                            JSONWriter *vmdesc)
+{
+    ReimsGraphicsPCIState *s = pv;
+    uint8_t *data = NULL;
+    uintptr_t len = 0;
+    uintptr_t off = 0;
+    RvgStatus status;
+
+    if (!s->device) {
+        qemu_put_be64(f, 0);
+        return 0;
+    }
+    status = rvg_graphics_device_snapshot_save(s->device, &data, &len);
+    if (status != RVG_OK) {
+        error_report("%s: rvg_graphics_device_snapshot_save failed: %s",
+                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+        return -EIO;
+    }
+    qemu_put_be64(f, (uint64_t)len);
+    while (off < len) {
+        size_t chunk = (size_t)MIN(len - off, (uintptr_t)(1 * MiB));
+        qemu_put_buffer(f, data + off, chunk);
+        off += chunk;
+    }
+    rvg_graphics_snapshot_free(data, len);
+    return qemu_file_get_error(f);
+}
+
+static int reims_graphics_vgpu_snapshot_get(QEMUFile *f, void *pv, size_t size,
+                                            const VMStateField *field)
+{
+    ReimsGraphicsPCIState *s = pv;
+    uint64_t len = qemu_get_be64(f);
+    uint8_t *buf = NULL;
+    uint64_t off = 0;
+    RvgStatus status;
+
+    if (qemu_file_get_error(f)) {
+        return qemu_file_get_error(f);
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (len > (uint64_t)8 * GiB || !s->device) {
+        error_report("%s: invalid vgpu snapshot length %" PRIu64,
+                     TYPE_REIMS_GRAPHICS_PCI, len);
+        return -EINVAL;
+    }
+    buf = g_try_malloc(len);
+    if (!buf) {
+        return -ENOMEM;
+    }
+    while (off < len) {
+        size_t chunk = (size_t)MIN(len - off, (uint64_t)(1 * MiB));
+        size_t got = qemu_get_buffer(f, buf + off, chunk);
+        if (got != chunk) {
+            g_free(buf);
+            return -EIO;
+        }
+        off += got;
+    }
+    status = rvg_graphics_device_snapshot_load(s->device, buf, (size_t)len);
+    g_free(buf);
+    if (status != RVG_OK) {
+        error_report("%s: rvg_graphics_device_snapshot_load failed: %s",
+                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+        return -EIO;
+    }
+    return 0;
+}
+
+static const VMStateInfo vmstate_info_reims_vgpu_snapshot = {
+    .name = "reims-vgpu-snapshot",
+    .get = reims_graphics_vgpu_snapshot_get,
+    .put = reims_graphics_vgpu_snapshot_put,
+};
+
+static int reims_graphics_pci_post_load(void *opaque, int version_id)
+{
+    ReimsGraphicsPCIState *s = opaque;
+    PCIDevice *dev = PCI_DEVICE(s);
+
+    /* Synchronously map all restored Shared Pool pieces into guest GPA before cont. */
+    reims_graphics_pool_bh(s);
+
+    if (msix_enabled(dev)) {
+        if (s->irqfd_made) {
+            reims_graphics_pci_irqfd_enable(s);
+        } else if (s->msi_direct_made) {
+            reims_graphics_pci_direct_enable(s);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_reims_graphics_pci = {
+    .name = TYPE_REIMS_GRAPHICS_PCI,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = reims_graphics_pci_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, ReimsGraphicsPCIState),
+        VMSTATE_MSIX(parent_obj, ReimsGraphicsPCIState),
+        {
+            .name   = "reims_vgpu_snapshot",
+            .info   = &vmstate_info_reims_vgpu_snapshot,
+            .flags  = VMS_SINGLE,
+            .size   = sizeof(ReimsGraphicsPCIState),
+            .offset = 0,
+        },
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
@@ -2699,14 +2863,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         config.headless_modes = size_count > 1 ? sizes : NULL;
     }
     reims_graphics_pci_check_low_ram();
-
-    if (reims_graphics_mig_blocker == NULL) {
-        error_setg(&reims_graphics_mig_blocker,
-                   "Migration state blocked by reims-graphics-pci");
-        if (migrate_add_blocker(&reims_graphics_mig_blocker, errp) < 0) {
-            return;
-        }
-    }
 
     /*
      * The guest's RAM, through which the GPU uses an IOSurface's own pages in
@@ -2838,6 +2994,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     base = rvg_graphics_device_region(s->device, &size);
     memory_region_init_ram_ptr(&s->region, OBJECT(dev),
                                "reims-graphics-pci.region", size, base);
+    vmstate_register_ram(&s->region, DEVICE(dev));
+    s->region_registered = true;
     pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_REGION,
                      PCI_BASE_ADDRESS_SPACE_MEMORY |
                      PCI_BASE_ADDRESS_MEM_TYPE_64 |
@@ -2859,6 +3017,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
+    migration_add_notifier(&s->mig_notifier, reims_graphics_pci_mig_notify);
+    s->mig_notifier_added = true;
     return;
 
 fail:
@@ -2926,6 +3086,7 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
 
     rc->phases.hold = reims_graphics_pci_reset;
     dc->desc = "reims-graphics GPU";
+    dc->vmsd = &vmstate_reims_graphics_pci;
     dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
     device_class_set_props(dc, reims_graphics_pci_properties);
