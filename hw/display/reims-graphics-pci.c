@@ -1907,12 +1907,32 @@ static void reims_graphics_connected_get(Object *obj, Visitor *v,
 }
 
 /*
+ * The `display-changes` property's get: whether the guest has taken the
+ * wire's DISPLAY_CONNECT, so a display plugged in reaches it
+ * (rvg_graphics_device_scanouts_open): false before its driver starts, with a
+ * driver that does not take it, and on a device without a connected state.
+ * reims-ctl's `displays` reads it before a plug.
+ */
+static void reims_graphics_display_changes_get(Object *obj, Visitor *v,
+                                               const char *name, void *opaque,
+                                               Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    bool taken = s->device && s->connected &&
+                 rvg_graphics_device_scanouts_open(s->device) != 0;
+
+    visit_type_bool(v, name, &taken, errp);
+}
+
+/*
  * The `connected` property's set. Before realize it gives the device a
  * connected state, a window opening only for a display plugged in (an x86-64
  * guest, two displays or more, display 0 always in). After it, on a device
  * made with one, it plugs each display whose bit changed in or out
  * (rvg_graphics_device_set_display_connected), which tells the guest and opens
- * or closes the display's window: reims-ctl's `displays` sets it over QMP.
+ * or closes the display's window: reims-ctl's `displays` sets it over QMP. A
+ * set that plugs a display in while the guest has not taken display changes
+ * (`display-changes`) changes nothing: the guest would not see the display.
  */
 static void reims_graphics_connected_set(Object *obj, Visitor *v,
                                          const char *name, void *opaque,
@@ -1939,6 +1959,14 @@ static void reims_graphics_connected_set(Object *obj, Visitor *v,
         error_setg(errp, "%s: connected must hold display 0 and none past "
                    "display %" PRIu32 ", not 0x%" PRIx32,
                    TYPE_REIMS_GRAPHICS_PCI, s->displays - 1, value);
+        return;
+    }
+    if ((value & ~s->connected) &&
+        !rvg_graphics_device_scanouts_open(s->device)) {
+        error_setg(errp, "%s: no display plugged in: the guest has not taken "
+                   "display changes (display-changes is false): its driver "
+                   "has not started, or does not take them",
+                   TYPE_REIMS_GRAPHICS_PCI);
         return;
     }
     for (i = 1; i < s->displays; i++) {
@@ -3239,6 +3267,10 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
     object_class_property_add(klass, "connected", "uint32",
                               &uint32_type_info, reims_graphics_connected_get,
                               reims_graphics_connected_set, NULL, NULL);
+    object_class_property_add(klass, "display-changes", "bool",
+                              &bool_type_info,
+                              reims_graphics_display_changes_get, NULL, NULL,
+                              NULL);
     object_class_property_add(klass, "x-pool-grow", "uint64",
                               &uint64_type_info, NULL,
                               reims_graphics_pool_grow_set, NULL, NULL);
