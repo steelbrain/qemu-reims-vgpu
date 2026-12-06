@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include "system/runstate.h"
+#include "qemu/error-report.h"
 
 static BOOL WINAPI qemu_ctrl_handler(DWORD type)
 {
@@ -63,6 +64,7 @@ static void win32_disable_power_throttling(void)
     SetProcessInformationFn *set_info;
     HANDLE proc = GetCurrentProcess();
     QEMU_PROCESS_POWER_THROTTLING_STATE state;
+    DWORD err;
 
     if (!kernel32) {
         return;
@@ -74,18 +76,30 @@ static void win32_disable_power_throttling(void)
     }
 
     /*
-     * Apply the two flags in separate calls: Windows 10 1709+ supports
-     * EXECUTION_SPEED, whereas IGNORE_TIMER_RESOLUTION was added in Win11 and
-     * causes ERROR_INVALID_PARAMETER on Windows 10 if combined.
+     * Both flags in one call: each call replaces the process's ControlMask,
+     * so a second call with IGNORE_TIMER_RESOLUTION alone would drop
+     * EXECUTION_SPEED again. Windows 10 (1709 and later) knows only
+     * EXECUTION_SPEED and refuses the pair with ERROR_INVALID_PARAMETER;
+     * there the call is made again with EXECUTION_SPEED alone.
      */
     state.Version = current_version;
+    state.ControlMask = execution_speed | ignore_timer_res;
+    state.StateMask = 0;
+    if (set_info(proc, process_power_throttling, &state, sizeof(state))) {
+        return;
+    }
+    err = GetLastError();
     state.ControlMask = execution_speed;
     state.StateMask = 0;
-    set_info(proc, process_power_throttling, &state, sizeof(state));
-
-    state.ControlMask = ignore_timer_res;
-    state.StateMask = 0;
-    set_info(proc, process_power_throttling, &state, sizeof(state));
+    if (set_info(proc, process_power_throttling, &state, sizeof(state))) {
+        warn_report("Windows refused to exempt QEMU from timer-resolution "
+                    "throttling (error %lu); it is exempt from execution-speed "
+                    "throttling alone", (unsigned long)err);
+    } else {
+        warn_report("Windows refused to exempt QEMU from power throttling "
+                    "(error %lu, then %lu)", (unsigned long)err,
+                    (unsigned long)GetLastError());
+    }
 }
 
 void os_setup_early_signal_handling(void)
