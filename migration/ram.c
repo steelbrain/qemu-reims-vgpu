@@ -1010,7 +1010,7 @@ static uint64_t physical_memory_sync_dirty_bitmap(RAMBlock *rb,
     unsigned long *dest = rb->bmap;
 
     /* start address and length is aligned at the start of a word? */
-    if (((word * BITS_PER_LONG) << TARGET_PAGE_BITS) ==
+    if ((((ram_addr_t)word * BITS_PER_LONG) << TARGET_PAGE_BITS) ==
          (start + rb->offset) &&
         !(length & ((BITS_PER_LONG << TARGET_PAGE_BITS) - 1))) {
         int k;
@@ -4137,8 +4137,8 @@ static bool handle_zero_mapped_ram(RAMBlock *block, unsigned long from_bit_idx,
         return true;
     }
 
-    size = TARGET_PAGE_SIZE * (to_bit_idx - from_bit_idx);
-    offset = from_bit_idx << TARGET_PAGE_BITS;
+    size = (size_t)TARGET_PAGE_SIZE * (to_bit_idx - from_bit_idx);
+    offset = ((ram_addr_t)from_bit_idx) << TARGET_PAGE_BITS;
     host = host_from_ram_block_offset(block, offset);
     if (!host) {
         error_setg(errp, "zero page outside of ramblock %s range",
@@ -4172,8 +4172,8 @@ static bool read_ramblock_mapped_ram(QEMUFile *f, RAMBlock *block,
         /* Non-zero pages */
         clear_bit_idx = find_next_zero_bit(bitmap, num_pages, set_bit_idx + 1);
 
-        unread = TARGET_PAGE_SIZE * (clear_bit_idx - set_bit_idx);
-        offset = set_bit_idx << TARGET_PAGE_BITS;
+        unread = (size_t)TARGET_PAGE_SIZE * (clear_bit_idx - set_bit_idx);
+        offset = ((ram_addr_t)set_bit_idx) << TARGET_PAGE_BITS;
 
         while (unread > 0) {
             host = host_from_ram_block_offset(block, offset);
