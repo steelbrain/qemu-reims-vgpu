@@ -711,6 +711,7 @@ static void whpx_accel_instance_init(Object *obj)
     whpx->ignore_unknown_msr = true;
     whpx->intercept_msr_gp = false;
     whpx->separate_security_domain = true;
+    whpx->nested_virt_allowed = true;
 }
 
 static const TypeInfo whpx_accel_type = {
