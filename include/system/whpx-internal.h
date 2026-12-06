@@ -48,6 +48,7 @@ struct whpx_state {
     bool hyperv_enlightenments_enabled;
 
     bool separate_security_domain;
+    bool nested_virt_allowed;
 
     bool ignore_unknown_msr;
     bool intercept_msr_gp;

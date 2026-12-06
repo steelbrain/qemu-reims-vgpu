@@ -3290,6 +3290,23 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
 }
 
 
+static void whpx_set_nested_virt(Object *obj, int value, Error **errp)
+{
+    struct whpx_state *whpx = &whpx_global;
+
+    switch (value) {
+    case ON_OFF_AUTO_ON:
+    case ON_OFF_AUTO_AUTO:
+        whpx->nested_virt_allowed = true;
+        break;
+    case ON_OFF_AUTO_OFF:
+        whpx->nested_virt_allowed = false;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 void whpx_arch_accel_class_init(ObjectClass *oc)
 {
     object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
@@ -3306,6 +3323,11 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
                                    &OnOffAuto_type_info, NULL, whpx_set_ssd);
     object_class_property_set_description(oc, "ssd",
         "Separate security domain");
+    object_class_property_add_enum(oc, "nested-virt", "OnOffAuto",
+                                   &OnOffAuto_type_info, NULL,
+                                   whpx_set_nested_virt);
+    object_class_property_set_description(oc, "nested-virt",
+        "Enable nested virtualization in WHPX partition");
 }
 
 /*
@@ -3622,7 +3644,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
     whpx_rdtsc_cap = processor_features.Bank0.RdtscpSupport;
     whpx_invpcid_cap = processor_features.Bank0.InvpcidSupport;
 
-    if (whpx_irqchip_in_kernel() && processor_features.Bank1.NestedVirtSupport) {
+    if (whpx->nested_virt_allowed && whpx_irqchip_in_kernel() &&
+        processor_features.Bank1.NestedVirtSupport) {
         memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
         prop.NestedVirtualization = 1;
         hr = whp_dispatch.WHvSetPartitionProperty(
@@ -3635,6 +3658,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
                         " hr=%08lx: going on without it", hr);
             processor_features.Bank1.NestedVirtSupport = 0;
         }
+    } else if (!whpx->nested_virt_allowed) {
+        processor_features.Bank1.NestedVirtSupport = 0;
     }
 
     /*
