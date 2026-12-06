@@ -269,6 +269,12 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         waited_ns += wait_ns;
         wait_ns = MIN(wait_ns * 2, 100 * SCALE_MS);
     }
+    if (win32_aio_refused_for_now(win32_err)) {
+        error_report_once("win32-aio: Windows still refused a %s of %" PRIu64
+                          " bytes after %" PRId64 " ms (Win32 error %lu); it "
+                          "fails", is_read ? "read" : "write", bytes,
+                          waited_ns / SCALE_MS, (unsigned long)win32_err);
+    }
     if (win32_err == ERROR_IO_PENDING || (ok && !aio->skip_iocp_on_success)) {
         qemu_coroutine_yield();
         win32_err = req.win32_err;
