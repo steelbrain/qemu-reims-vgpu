@@ -75,6 +75,12 @@ typedef struct BDRVRawReopenState {
 
 #define WIN32_BOUNCE_MAX_BYTES (2 * 1024 * 1024)
 #define WIN32_BOUNCE_ALIGN     4096
+/*
+ * What a worker keeps between requests: a buffer a larger request grew is
+ * freed after it, so up to the pool's 64 idle workers don't each hold
+ * WIN32_BOUNCE_MAX_BYTES until they exit.
+ */
+#define WIN32_BOUNCE_KEEP_BYTES (256 * 1024)
 
 typedef struct Win32WorkerState {
     HANDLE io_event;
@@ -133,6 +139,15 @@ static void *get_worker_bounce_buf(Win32WorkerState *st, size_t needed)
     st->bounce_buf = buf;
     st->bounce_cap = target;
     return buf;
+}
+
+static void put_worker_bounce_buf(Win32WorkerState *st)
+{
+    if (st->bounce_cap > WIN32_BOUNCE_KEEP_BYTES) {
+        qemu_vfree(st->bounce_buf);
+        st->bounce_buf = NULL;
+        st->bounce_cap = 0;
+    }
 }
 
 static int win32_error_to_errno(DWORD err)
@@ -293,6 +308,7 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
                                      ev, aiocb->aio_offset + *transferred,
                                      bounce, chunk, &count);
                 if (ret < 0) {
+                    put_worker_bounce_buf(st);
                     return ret;
                 }
                 if (is_read && count > 0) {
@@ -304,6 +320,7 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
                     break;
                 }
             }
+            put_worker_bounce_buf(st);
             return 0;
         }
     }
