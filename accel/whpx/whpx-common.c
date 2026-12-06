@@ -50,8 +50,14 @@ struct WHPDispatch whp_dispatch;
 void whpx_flush_cpu_state(CPUState *cpu)
 {
     if (cpu->vcpu_dirty) {
-        whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
+        WHPXStateLevel level = (cpu->accel && cpu->accel->loadvm_pending)
+            ? WHPX_LEVEL_FULL_STATE
+            : WHPX_LEVEL_RUNTIME_STATE;
+        whpx_set_registers(cpu, level);
         cpu->vcpu_dirty = false;
+        if (cpu->accel) {
+            cpu->accel->loadvm_pending = false;
+        }
     }
 }
 
@@ -207,6 +213,19 @@ static void do_whpx_cpu_synchronize_pre_loadvm(CPUState *cpu,
                                                run_on_cpu_data arg)
 {
     cpu->vcpu_dirty = true;
+    if (cpu->accel) {
+        cpu->accel->loadvm_pending = true;
+    }
+}
+
+static void do_whpx_cpu_synchronize_post_loadvm(CPUState *cpu,
+                                                run_on_cpu_data arg)
+{
+    if (cpu->accel && cpu->accel->loadvm_pending) {
+        whpx_set_registers(cpu, WHPX_LEVEL_FULL_STATE);
+        cpu->vcpu_dirty = false;
+        cpu->accel->loadvm_pending = false;
+    }
 }
 
 /*
@@ -237,7 +256,36 @@ void whpx_cpu_synchronize_pre_loadvm(CPUState *cpu)
 
 static void whpx_pre_resume_vm(AccelState *as, bool step_pending)
 {
+    CPUState *cpu;
+    bool any_loadvm = false;
+
     whpx_global.step_pending = step_pending;
+
+    CPU_FOREACH(cpu) {
+        if (cpu->accel && cpu->accel->loadvm_pending) {
+            any_loadvm = true;
+            break;
+        }
+    }
+    if (any_loadvm) {
+        uint64_t max_tsc = 0;
+        CPU_FOREACH(cpu) {
+            uint64_t t = cpu_env(cpu)->tsc;
+            if (t > max_tsc) {
+                max_tsc = t;
+            }
+        }
+        if (whp_dispatch.WHvSuspendPartitionTime) {
+            whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
+        }
+        CPU_FOREACH(cpu) {
+            if (cpu->accel && cpu->accel->loadvm_pending) {
+                cpu_env(cpu)->tsc = max_tsc;
+                run_on_cpu(cpu, do_whpx_cpu_synchronize_post_loadvm,
+                           RUN_ON_CPU_NULL);
+            }
+        }
+    }
 }
 
 /*
@@ -525,7 +573,7 @@ static void whpx_log_sync(MemoryListener *listener,
 {
     MemoryRegion *mr = section->mr;
 
-    if (!memory_region_is_ram(mr)) {
+    if (!memory_region_is_ram(mr) || !runstate_is_running()) {
         return;
     }
 
