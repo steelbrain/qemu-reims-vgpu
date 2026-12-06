@@ -1886,6 +1886,39 @@ static void reims_graphics_write_counts_set(Object *obj, Visitor *v,
     }
 }
 
+/*
+ * The x-stop-request property: a set to true asks the guest to shut down
+ * (rvg_graphics_device_request_stop), where the guest's driver took the
+ * wire's STOP_REQUEST, which the x86-64 kext does; the set fails where it did
+ * not (the option ROM, an older kext, the arm64e kext), so its caller knows
+ * the guest was not asked. reims-ctl's stop sets it beside the power button,
+ * a third of its timeout in. It runs under the BQL and waits for nothing;
+ * false does nothing.
+ */
+static void reims_graphics_stop_request_set(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    bool value;
+
+    if (!visit_type_bool(v, name, &value, errp)) {
+        return;
+    }
+    if (!value) {
+        return;
+    }
+    if (!s->device) {
+        error_setg(errp, "%s: the device is not realized",
+                   TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    if (!rvg_graphics_device_request_stop(s->device)) {
+        error_setg(errp, "%s: the guest's driver takes no stop request",
+                   TYPE_REIMS_GRAPHICS_PCI);
+    }
+}
+
 /* ------ Initialisation and startup ------ */
 
 /* ------ The consoles: what each display shows, read back ------ */
@@ -2902,6 +2935,9 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_graphics_write_counts_set, NULL, NULL);
+    object_class_property_add(klass, "x-stop-request", "bool",
+                              &bool_type_info, NULL,
+                              reims_graphics_stop_request_set, NULL, NULL);
 
     pci->vendor_id = RVG_GRAPHICS_PCI_VENDOR_ID;
     pci->device_id = RVG_GRAPHICS_PCI_DEVICE_ID;
