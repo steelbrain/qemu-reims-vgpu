@@ -154,37 +154,63 @@ static int win32_error_to_errno(DWORD err)
     }
 }
 
+/*
+ * ReadFile and WriteFile on an overlapped handle may refuse a request "whenever
+ * there are too many outstanding asynchronous I/O requests"
+ * (ERROR_INVALID_USER_BUFFER, ERROR_NOT_ENOUGH_MEMORY), and when "the calling
+ * process's buffer could not be page-locked" (ERROR_NOT_ENOUGH_QUOTA), as
+ * their Remarks say. Such a refusal is a shortage of the moment, and the
+ * request never started: a worker submits it again after a wait, doubling
+ * from 1 ms to at most 100 ms, until WIN32_RETRY_MS have passed, and only then
+ * fails it.
+ */
+#define WIN32_RETRY_MS 10000
+
+static bool win32_refused_for_now(DWORD err)
+{
+    return err == ERROR_INVALID_USER_BUFFER || err == ERROR_NOT_ENOUGH_MEMORY ||
+           err == ERROR_NOT_ENOUGH_QUOTA;
+}
+
 static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
                           HANDLE ev, uint64_t file_offset, void *buf,
                           DWORD len, DWORD *count_out)
 {
-    OVERLAPPED ov = {
-        .Offset = (DWORD)file_offset,
-        .OffsetHigh = (DWORD)(file_offset >> 32),
-        .hEvent = ev,
-    };
-    DWORD count = 0;
+    OVERLAPPED ov;
+    DWORD count, err, wait_ms = 1, waited_ms = 0;
     BOOL ok;
 
-    if (is_read) {
-        ok = ReadFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
-    } else {
-        ok = WriteFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+    for (;;) {
+        ov = (OVERLAPPED) {
+            .Offset = (DWORD)file_offset,
+            .OffsetHigh = (DWORD)(file_offset >> 32),
+            .hEvent = ev,
+        };
+        count = 0;
+        if (is_read) {
+            ok = ReadFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+        } else {
+            ok = WriteFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+        }
+        err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!win32_refused_for_now(err) || waited_ms >= WIN32_RETRY_MS) {
+            break;
+        }
+        Sleep(wait_ms);
+        waited_ms += wait_ms;
+        wait_ms = MIN(wait_ms * 2, 100);
     }
 
     if (overlapped) {
-        if (!ok) {
-            DWORD err = GetLastError();
-            if (err != ERROR_IO_PENDING) {
-                if (is_read && err == ERROR_HANDLE_EOF) {
-                    *count_out = 0;
-                    return 0;
-                }
-                return win32_error_to_errno(err);
+        if (!ok && err != ERROR_IO_PENDING) {
+            if (is_read && err == ERROR_HANDLE_EOF) {
+                *count_out = 0;
+                return 0;
             }
+            return win32_error_to_errno(err);
         }
         if (!GetOverlappedResult(hfile, &ov, &count, TRUE)) {
-            DWORD err = GetLastError();
+            err = GetLastError();
             if (is_read && err == ERROR_HANDLE_EOF) {
                 if (count > len) {
                     return -EIO;
@@ -195,7 +221,6 @@ static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
             return win32_error_to_errno(err);
         }
     } else if (!ok) {
-        DWORD err = GetLastError();
         if (is_read && err == ERROR_HANDLE_EOF) {
             *count_out = 0;
             return 0;
