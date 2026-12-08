@@ -38,7 +38,6 @@
 
 #include <windows.h>
 #include <mmsystem.h>
-#include <objbase.h>
 #include <dsound.h>
 
 #include "trace.h"
@@ -47,14 +46,39 @@
 #define TYPE_AUDIO_DSOUND "audio-dsound"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioDsound, AUDIO_DSOUND)
 
+#ifndef AUDCLNT_E_DEVICE_INVALIDATED
+#define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004)
+#endif
+
+#define DSOUND_RETRY_NS NANOSECONDS_PER_SECOND
+
 static AudioBackendClass *audio_dsound_parent_class;
+
+typedef struct {
+    uint64_t generation;
+    int64_t retry_at;
+    HRESULT error;
+} DSoundEndpoint;
+
+typedef struct {
+    WAVEFORMATEX format;
+    DWORD buffer_bytes;
+    uint64_t generation;
+    int64_t retry_at;
+    bool active;
+    bool failed;
+} DSoundVoice;
 
 struct AudioDsound {
     AudioMixengBackend parent_obj;
 
     LPDIRECTSOUND dsound;
     LPDIRECTSOUNDCAPTURE dsound_capture;
-    struct audsettings settings;
+    DSoundEndpoint playback;
+    DSoundEndpoint capture;
+    HMODULE library;
+    typeof(DirectSoundCreate) *create_out;
+    typeof(DirectSoundCaptureCreate) *create_in;
 };
 
 /*
@@ -78,9 +102,27 @@ struct AudioDsound {
  * not used: on a Windows 11 host each IDirectSoundBuffer_SetFrequency, of any
  * size, moved the audio by 4 to 19 us some 35 ms later, a click.
  */
+
+/*
+ * While its endpoint is unavailable, a playback voice drops its audio at its
+ * rate by the virtual clock, as if into a buffer of hw.samples frames that the
+ * clock empties: credit is the frames free in it, and rem what the clock has
+ * emptied of the next frame, in frame nanoseconds, none once it is all free.
+ * The calls made at one time share the frames free, a long wait frees no more
+ * than the buffer, and the frames dropped are never owed to the clock.
+ */
+typedef struct {
+    int64_t last_ns;
+    uint64_t credit;
+    uint32_t rem;
+} DSoundDiscard;
+
 typedef struct {
     HWVoiceOut hw;
+    DSoundVoice voice;
+    LPDIRECTSOUND device;
     LPDIRECTSOUNDBUFFER dsound_buffer;
+    DSoundDiscard discard;
     bool first_time;
     /* The bytes from the play cursor, at play_pos, to the write position. */
     size_t filled;
@@ -98,6 +140,8 @@ typedef struct {
 
 typedef struct {
     HWVoiceIn hw;
+    DSoundVoice voice;
+    LPDIRECTSOUNDCAPTURE device;
     LPDIRECTSOUNDCAPTUREBUFFER dsound_capture_buffer;
     bool first_time;
 } DSoundVoiceIn;
@@ -105,6 +149,8 @@ typedef struct {
 static const char *dserror(HRESULT hr)
 {
     switch (hr) {
+    case AUDCLNT_E_DEVICE_INVALIDATED:
+        return "The audio endpoint was invalidated";
     case DS_OK:
         return "The method succeeded";
 #ifdef DS_NO_VIRTUALIZATION
@@ -230,65 +276,62 @@ static const char *dserror(HRESULT hr)
 
 }
 
-static void dserror_set(Error **errp, HRESULT hr, const char *msg)
+static bool dsound_endpoint_error(HRESULT hr)
 {
-    const char *str = dserror(hr);
-
-    if (str) {
-        error_setg(errp, "%s: %s", msg, str);
-    } else {
-        error_setg(errp, "%s: Unknown (HRESULT: 0x%lx)", msg, hr);
+    switch (hr) {
+    case AUDCLNT_E_DEVICE_INVALIDATED:
+    case DSERR_BUFFERLOST:
+    case DSERR_NODRIVER:
+    case DSERR_INVALIDCALL:
+    case DSERR_PRIOLEVELNEEDED:
+    case DSERR_UNINITIALIZED:
+    case DSERR_GENERIC:
+    case DSERR_OBJECTNOTFOUND:
+        return true;
+    default:
+        return false;
     }
 }
 
-static void dsound_log_hresult(HRESULT hr)
+static HRESULT dsound_open_device_out(AudioDsound *s)
 {
-    const char *str = dserror(hr);
+    LPDIRECTSOUND device;
+    HRESULT hr = s->create_out(NULL, &device, NULL);
 
-    if (str) {
-        error_printf(" Reason: %s", str);
-    } else {
-        error_printf(" Reason: Unknown (HRESULT: 0x%lx)", hr);
+    if (FAILED(hr)) {
+        return hr;
     }
-}
-
-static void G_GNUC_PRINTF(2, 3) dsound_logerr(HRESULT hr, const char *fmt, ...)
-{
-    va_list ap;
-
-    error_printf("dsound: ");
-    va_start(ap, fmt);
-    error_vprintf(fmt, ap);
-    va_end(ap);
-    dsound_log_hresult(hr);
-    error_printf("\n");
-}
-
-static void G_GNUC_PRINTF(3, 4) dsound_logerr2(HRESULT hr, const char *typ,
-                                               const char *fmt, ...)
-{
-    va_list ap;
-
-    error_printf("dsound: Could not initialize %s: ", typ);
-    va_start(ap, fmt);
-    error_vprintf(fmt, ap);
-    va_end(ap);
-    dsound_log_hresult(hr);
-    error_printf("\n");
-}
-
-
-static int dsound_restore_out (LPDIRECTSOUNDBUFFER dsb, AudioDsound *s)
-{
-    HRESULT hr;
-
-    hr = IDirectSoundBuffer_Restore (dsb);
-
-    if (hr != DS_OK) {
-        dsound_logerr(hr, "Could not restore playback buffer");
-        return -1;
+    hr = IDirectSound_SetCooperativeLevel(device, GetDesktopWindow(),
+                                          DSSCL_PRIORITY);
+    if (FAILED(hr)) {
+        IDirectSound_Release(device);
+        return hr;
     }
-    return 0;
+    s->dsound = device;
+    return DS_OK;
+}
+
+static HRESULT dsound_open_device_in(AudioDsound *s)
+{
+    LPDIRECTSOUNDCAPTURE device;
+    HRESULT hr = s->create_in(NULL, &device, NULL);
+
+    if (FAILED(hr)) {
+        return hr;
+    }
+    s->dsound_capture = device;
+    return DS_OK;
+}
+
+static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost);
+static HRESULT dsound_resume_in(DSoundVoiceIn *ds, bool *buffer_lost);
+
+/* Start dropping with the buffer full, from the virtual clock's time now. */
+static void dsound_discard_start(DSoundVoiceOut *ds)
+{
+    ds->discard.last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    ds->discard.credit = 0;
+    ds->discard.rem = 0;
 }
 
 #include "dsound_template.h"
@@ -296,145 +339,62 @@ static int dsound_restore_out (LPDIRECTSOUNDBUFFER dsb, AudioDsound *s)
 #include "dsound_template.h"
 #undef DSBTYPE_IN
 
-static int dsound_get_status_out (LPDIRECTSOUNDBUFFER dsb, DWORD *statusp,
-                                  AudioDsound *s)
-{
-    HRESULT hr;
-
-    hr = IDirectSoundBuffer_GetStatus (dsb, statusp);
-    if (FAILED (hr)) {
-        dsound_logerr(hr, "Could not get playback buffer status");
-        return -1;
-    }
-
-    if (*statusp & DSBSTATUS_BUFFERLOST) {
-        dsound_restore_out(dsb, s);
-        return -1;
-    }
-
-    return 0;
-}
-
-static int dsound_get_status_in (LPDIRECTSOUNDCAPTUREBUFFER dscb,
-                                 DWORD *statusp)
-{
-    HRESULT hr;
-
-    hr = IDirectSoundCaptureBuffer_GetStatus (dscb, statusp);
-    if (FAILED (hr)) {
-        dsound_logerr(hr, "Could not get capture buffer status");
-        return -1;
-    }
-
-    return 0;
-}
-
-static void dsound_clear_sample (HWVoiceOut *hw, LPDIRECTSOUNDBUFFER dsb,
-                                 AudioDsound *s)
-{
-    int err;
-    LPVOID p1, p2;
-    DWORD blen1, blen2, len1, len2;
-
-    err = dsound_lock_out (
-        dsb,
-        &hw->info,
-        0,
-        hw->size_emul,
-        &p1, &p2,
-        &blen1, &blen2,
-        1,
-        s
-        );
-    if (err) {
-        return;
-    }
-
-    len1 = blen1 / hw->info.bytes_per_frame;
-    len2 = blen2 / hw->info.bytes_per_frame;
-
-    trace_dsound_clear_sample(p1, blen1, len1, p2, blen2, len2);
-
-    if (p1 && len1) {
-        audio_pcm_info_clear_buf (&hw->info, p1, len1);
-    }
-
-    if (p2 && len2) {
-        audio_pcm_info_clear_buf (&hw->info, p2, len2);
-    }
-
-    dsound_unlock_out (dsb, p1, p2, blen1, blen2);
-}
-
-static void dsound_enable_out(HWVoiceOut *hw, bool enable)
-{
-    HRESULT hr;
-    DWORD status;
-    AudioDsound *s = AUDIO_DSOUND(hw->s);
-    DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
-    LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
-
-    if (!dsb) {
-        error_report("dsound: Attempt to control voice without a buffer");
-        return;
-    }
-
-    if (enable) {
-        if (dsound_get_status_out(dsb, &status, s)) {
-            return;
-        }
-
-        if (status & DSBSTATUS_PLAYING) {
-            warn_report("dsound: Voice is already playing");
-            return;
-        }
-
-        dsound_clear_sample(hw, dsb, s);
-        /* The next read of the cursors places the write position. */
-        ds->first_time = true;
-
-        hr = IDirectSoundBuffer_Play(dsb, 0, 0, DSBPLAY_LOOPING);
-        if (FAILED(hr)) {
-            dsound_logerr(hr, "Could not start playing buffer");
-            return;
-        }
-    } else {
-        if (dsound_get_status_out(dsb, &status, s)) {
-            return;
-        }
-
-        if (status & DSBSTATUS_PLAYING) {
-            hr = IDirectSoundBuffer_Stop(dsb);
-            if (FAILED(hr)) {
-                dsound_logerr(hr, "Could not stop playing buffer");
-                return;
-            }
-        } else {
-            warn_report("dsound: Voice is not playing");
-        }
-    }
-}
-
 /* Fill @len bytes of the buffer from @pos with silence. */
-static void dsound_clear_out(HWVoiceOut *hw, DWORD pos, size_t len)
+static HRESULT dsound_clear_out(DSoundVoiceOut *ds, DWORD pos, size_t len,
+                                bool entire)
 {
-    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
+    HWVoiceOut *hw = &ds->hw;
     size_t bpf = hw->info.bytes_per_frame;
     LPVOID p1, p2;
     DWORD blen1, blen2;
+    HRESULT hr;
 
-    if (!len ||
-        dsound_lock_out(ds->dsound_buffer, &hw->info, pos, len, &p1, &p2,
-                        &blen1, &blen2, 0, AUDIO_DSOUND(hw->s))) {
-        return;
+    if (!len) {
+        return DS_OK;
     }
-    if (p1 && blen1) {
+    hr = dsound_lock_out(ds, pos, len, &p1, &p2, &blen1, &blen2,
+                         entire ? DSBLOCK_ENTIREBUFFER : 0);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    if (entire) {
+        trace_dsound_clear_sample(p1, blen1, blen1 / bpf, p2, blen2,
+                                  blen2 / bpf);
+    }
+    if (blen1) {
         audio_pcm_info_clear_buf(&hw->info, p1, blen1 / bpf);
     }
-    if (p2 && blen2) {
+    if (blen2) {
         audio_pcm_info_clear_buf(&hw->info, p2, blen2 / bpf);
     }
-    dsound_unlock_out(ds->dsound_buffer, p1, p2, blen1, blen2);
+    return IDirectSoundBuffer_Unlock(ds->dsound_buffer, p1, blen1, p2, blen2);
+}
+
+static HRESULT dsound_start_out(DSoundVoiceOut *ds)
+{
+    HRESULT hr = dsound_clear_out(ds, 0, ds->hw.size_emul, true);
+
+    if (FAILED(hr)) {
+        return hr;
+    }
+    ds->first_time = true;
+    ds->filled = ds->hw.size_emul;
+    return IDirectSoundBuffer_Play(ds->dsound_buffer, 0, 0, DSBPLAY_LOOPING);
+}
+
+static HRESULT dsound_restore_out(DSoundVoiceOut *ds)
+{
+    HRESULT hr = IDirectSoundBuffer_Restore(ds->dsound_buffer);
+
+    return FAILED(hr) ? hr : dsound_start_out(ds);
+}
+
+static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost)
+{
+    HRESULT hr = dsound_start_out(ds);
+
+    *buffer_lost = hr == DSERR_BUFFERLOST;
+    return *buffer_lost ? dsound_restore_out(ds) : hr;
 }
 
 /* Play the voice's soft voices at its trim's offset. */
@@ -450,7 +410,7 @@ static void dsound_trim_apply(HWVoiceOut *hw)
  * silence from the write cursor to it. Where the buffer is too short for that,
  * the write position goes as far as the play cursor.
  */
-static void dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
+static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
     size_t bpf = hw->info.bytes_per_frame;
@@ -466,26 +426,24 @@ static void dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
     dsound_trim_apply(hw);
-    dsound_clear_out(hw, wpos, reserve);
     hw->pos_emul = (wpos + reserve) % hw->size_emul;
     ds->filled = lead + reserve;
     ds->primed = false;
+    return dsound_clear_out(ds, wpos, reserve, false);
 }
 
-static size_t dsound_buffer_get_free(HWVoiceOut *hw)
+static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
     size_t bpf = hw->info.bytes_per_frame;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     size_t played, lead;
     HRESULT hr;
     DWORD ppos, wpos;
 
     hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
-        dsound_logerr(hr, "Could not get playback buffer position");
-        return 0;
+        return hr;
     }
     /* Whole frames: the play cursor's frame, and the first past the write's. */
     ppos = dsound_play_frame(ppos, bpf);
@@ -503,7 +461,10 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
         ds->first_time = false;
         ds->primed = false;
     } else {
-        dsound_clear_out(hw, ds->play_pos, played);
+        hr = dsound_clear_out(ds, ds->play_pos, played, false);
+        if (FAILED(hr)) {
+            return hr;
+        }
         ds->filled = dsound_filled_after(ds->filled, played,
                                          now - ds->play_ns, ds->buffer_ns);
     }
@@ -517,7 +478,10 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
      */
     lead = audio_ring_dist(wpos, ppos, hw->size_emul);
     if (!ds->primed || ds->filled < lead) {
-        dsound_place_out(hw, ppos, wpos);
+        hr = dsound_place_out(hw, ppos, wpos);
+        if (FAILED(hr)) {
+            return hr;
+        }
     } else {
         unsigned head = ds->trim.head;
 
@@ -539,46 +503,150 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
     }
     trace_dsound_buffer_get_free(hw, ppos, wpos, ds->filled);
 
-    return hw->size_emul - ds->filled;
+    return DS_OK;
+}
+
+/* The bytes the voice can drop now: the frames the clock has freed. */
+static size_t dsound_discard_free(DSoundVoiceOut *ds)
+{
+    DSoundDiscard *d = &ds->discard;
+    uint64_t frames = ds->hw.samples;
+    uint64_t freq = ds->hw.info.freq;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (now > d->last_ns && d->credit < frames) {
+        uint64_t elapsed = (uint64_t)now - (uint64_t)d->last_ns;
+        /* What frees the rest of the buffer, in frame nanoseconds. */
+        uint64_t rest = (frames - d->credit) * NANOSECONDS_PER_SECOND - d->rem;
+
+        if (elapsed >= DIV_ROUND_UP(rest, freq)) {
+            d->credit = frames;
+            d->rem = 0;
+        } else {
+            uint64_t sum = elapsed * freq + d->rem;
+
+            d->credit += sum / NANOSECONDS_PER_SECOND;
+            d->rem = sum % NANOSECONDS_PER_SECOND;
+        }
+    }
+    /* After a clock that went back, the time is counted from its new place. */
+    d->last_ns = now;
+    return d->credit * ds->hw.info.bytes_per_frame;
+}
+
+/* Drop what whole frames of @len bytes are free, and return their bytes. */
+static size_t dsound_discard_out(DSoundVoiceOut *ds, size_t len)
+{
+    size_t bpf = ds->hw.info.bytes_per_frame;
+    size_t frames = MIN(len, dsound_discard_free(ds)) / bpf;
+
+    ds->discard.credit -= frames;
+    return frames * bpf;
+}
+
+static size_t dsound_buffer_get_free(HWVoiceOut *hw)
+{
+    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    HRESULT hr;
+
+    if (!ds->voice.active) {
+        return 0;
+    }
+    if (dsound_prepare_out(ds, now)) {
+        bool buffer_lost;
+
+        hr = dsound_update_out(hw, now);
+        buffer_lost = hr == DSERR_BUFFERLOST;
+
+        if (buffer_lost) {
+            hr = dsound_restore_out(ds);
+            if (SUCCEEDED(hr)) {
+                hr = dsound_update_out(hw, now);
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            dsound_recovered_out(ds);
+            return hw->size_emul - ds->filled;
+        }
+        dsound_fail_out(ds, hr, now, buffer_lost);
+    }
+    return dsound_discard_free(ds);
+}
+
+static HRESULT dsound_get_playback_buffer(DSoundVoiceOut *ds, size_t size,
+                                          void **buf, DWORD *len)
+{
+    HWVoiceOut *hw = &ds->hw;
+
+    /* Never over audio not yet played. */
+    size = MIN(size, hw->size_emul - hw->pos_emul);
+    size = MIN(size, hw->size_emul - ds->filled);
+    size -= size % hw->info.bytes_per_frame;
+    if (!size) {
+        *len = 0;
+        *buf = NULL;
+        return DS_OK;
+    }
+    return dsound_lock_out(ds, hw->pos_emul, size, buf, NULL, len, NULL, 0);
 }
 
 static void *dsound_get_buffer_out(HWVoiceOut *hw, size_t *size)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
-    LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
-    DWORD act_size;
-    size_t req_size;
-    int err;
-    void *ret;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    DWORD len;
+    void *buf;
+    HRESULT hr;
 
-    /* Never over audio not yet played. */
-    req_size = MIN(*size, hw->size_emul - hw->pos_emul);
-    req_size = MIN(req_size, hw->size_emul - ds->filled);
-    if (!req_size) {
+    if (!ds->voice.active) {
         *size = 0;
         return NULL;
     }
+    if (!ds->dsound_buffer || !dsound_current_out(ds)) {
+        dsound_buffer_get_free(hw);
+    }
+    if (ds->dsound_buffer) {
+        bool buffer_lost;
 
-    err = dsound_lock_out(dsb, &hw->info, hw->pos_emul, req_size, &ret, NULL,
-                          &act_size, NULL, false, AUDIO_DSOUND(hw->s));
-    if (err) {
-        error_report("dsound: Failed to lock buffer");
-        *size = 0;
-        return NULL;
+        hr = dsound_get_playback_buffer(ds, *size, &buf, &len);
+        buffer_lost = hr == DSERR_BUFFERLOST;
+
+        if (buffer_lost) {
+            hr = dsound_restore_out(ds);
+            if (SUCCEEDED(hr)) {
+                hr = dsound_update_out(hw, now);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = dsound_get_playback_buffer(ds, *size, &buf, &len);
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            *size = len;
+            return buf;
+        }
+        dsound_fail_out(ds, hr, now, buffer_lost);
     }
 
-    *size = act_size;
-    return ret;
+    /* The mix engine and generic writer skip copying to a NULL buffer. */
+    *size = MIN(*size, dsound_discard_free(ds));
+    *size -= *size % hw->info.bytes_per_frame;
+    return NULL;
 }
 
 static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
 {
-    DSoundVoiceOut *ds = (DSoundVoiceOut *) hw;
-    LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
-    int err = dsound_unlock_out(dsb, buf, NULL, len, 0);
+    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
+    HRESULT hr;
 
-    if (err) {
-        error_report("dsound: Failed to unlock buffer");
+    if (!buf) {
+        return dsound_discard_out(ds, len);
+    }
+    hr = IDirectSoundBuffer_Unlock(ds->dsound_buffer, buf, len, NULL, 0);
+    if (FAILED(hr)) {
+        /* A restore would discard the data written through this lock. */
+        dsound_fail_out(ds, hr, qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+                        false);
         return 0;
     }
     hw->pos_emul = (hw->pos_emul + len) % hw->size_emul;
@@ -586,106 +654,108 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
     if (len) {
         ds->primed = true;
     }
-
     return len;
 }
 
-static void dsound_enable_in(HWVoiceIn *hw, bool enable)
+static HRESULT dsound_start_in(DSoundVoiceIn *ds)
 {
-    HRESULT hr;
-    DWORD status;
-    DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
-    LPDIRECTSOUNDCAPTUREBUFFER dscb = ds->dsound_capture_buffer;
-
-    if (!dscb) {
-        error_report("dsound: Attempt to control capture voice without a buffer");
-        return;
-    }
-
-    if (enable) {
-        if (dsound_get_status_in(dscb, &status)) {
-            return;
-        }
-
-        if (status & DSCBSTATUS_CAPTURING) {
-            warn_report("dsound: Voice is already capturing");
-            return;
-        }
-
-        /* clear ?? */
-
-        hr = IDirectSoundCaptureBuffer_Start(dscb, DSCBSTART_LOOPING);
-        if (FAILED(hr)) {
-            dsound_logerr(hr, "Could not start capturing");
-            return;
-        }
-    } else {
-        if (dsound_get_status_in(dscb, &status)) {
-            return;
-        }
-
-        if (status & DSCBSTATUS_CAPTURING) {
-            hr = IDirectSoundCaptureBuffer_Stop(dscb);
-            if (FAILED(hr)) {
-                dsound_logerr(hr, "Could not stop capturing");
-                return;
-            }
-        } else {
-            warn_report("dsound: Voice is not capturing");
-        }
-    }
+    ds->first_time = true;
+    return IDirectSoundCaptureBuffer_Start(ds->dsound_capture_buffer,
+                                           DSCBSTART_LOOPING);
 }
 
-static void *dsound_get_buffer_in(HWVoiceIn *hw, size_t *size)
+static HRESULT dsound_restore_in(DSoundVoiceIn *ds)
 {
-    DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
-    LPDIRECTSOUNDCAPTUREBUFFER dscb = ds->dsound_capture_buffer;
     HRESULT hr;
-    DWORD rpos, act_size;
-    size_t req_size;
-    int err;
-    void *ret;
 
-    hr = IDirectSoundCaptureBuffer_GetCurrentPosition(dscb, NULL, &rpos);
+    /* Capture buffers have no Restore method. */
+    dsound_close_in(ds);
+    hr = dsound_open_buffer_in(ds, false);
+    return FAILED(hr) ? hr : dsound_start_in(ds);
+}
+
+static HRESULT dsound_resume_in(DSoundVoiceIn *ds, bool *buffer_lost)
+{
+    HRESULT hr = dsound_start_in(ds);
+
+    *buffer_lost = hr == DSERR_BUFFERLOST;
+    return *buffer_lost ? dsound_restore_in(ds) : hr;
+}
+
+static HRESULT dsound_read_in(DSoundVoiceIn *ds, size_t size, void **buf,
+                              DWORD *len)
+{
+    HWVoiceIn *hw = &ds->hw;
+    DWORD rpos;
+    HRESULT hr = IDirectSoundCaptureBuffer_GetCurrentPosition(
+        ds->dsound_capture_buffer, NULL, &rpos);
+
     if (FAILED(hr)) {
-        dsound_logerr(hr, "Could not get capture buffer position");
-        *size = 0;
-        return NULL;
+        return hr;
     }
-
+    rpos -= rpos % hw->info.bytes_per_frame;
     if (ds->first_time) {
         hw->pos_emul = rpos;
         ds->first_time = false;
     }
+    size = MIN(size, audio_ring_dist(rpos, hw->pos_emul, hw->size_emul));
+    size = MIN(size, hw->size_emul - hw->pos_emul);
+    size -= size % hw->info.bytes_per_frame;
+    if (!size) {
+        *len = 0;
+        *buf = NULL;
+        return DS_OK;
+    }
+    return dsound_lock_in(ds, hw->pos_emul, size, buf, NULL, len, NULL, 0);
+}
 
-    req_size = audio_ring_dist(rpos, hw->pos_emul, hw->size_emul);
-    req_size = MIN(*size, MIN(req_size, hw->size_emul - hw->pos_emul));
+static void *dsound_get_buffer_in(HWVoiceIn *hw, size_t *size)
+{
+    DSoundVoiceIn *ds = (DSoundVoiceIn *)hw;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    DWORD len;
+    void *buf;
+    HRESULT hr;
+    bool buffer_lost;
 
-    if (req_size == 0) {
+    if (!ds->voice.active || !dsound_prepare_in(ds, now)) {
         *size = 0;
         return NULL;
     }
-
-    err = dsound_lock_in(dscb, &hw->info, hw->pos_emul, req_size, &ret, NULL,
-                         &act_size, NULL, false, AUDIO_DSOUND(hw->s));
-    if (err) {
-        error_report("dsound: Failed to lock buffer");
+    hr = dsound_read_in(ds, *size, &buf, &len);
+    buffer_lost = hr == DSERR_BUFFERLOST;
+    if (buffer_lost) {
+        hr = dsound_restore_in(ds);
+        if (SUCCEEDED(hr)) {
+            hr = dsound_read_in(ds, *size, &buf, &len);
+        }
+    }
+    if (FAILED(hr)) {
+        dsound_fail_in(ds, hr, now, buffer_lost);
         *size = 0;
         return NULL;
     }
-
-    *size = act_size;
-    return ret;
+    dsound_recovered_in(ds);
+    *size = len;
+    return buf;
 }
 
 static void dsound_put_buffer_in(HWVoiceIn *hw, void *buf, size_t len)
 {
-    DSoundVoiceIn *ds = (DSoundVoiceIn *) hw;
-    LPDIRECTSOUNDCAPTUREBUFFER dscb = ds->dsound_capture_buffer;
-    int err = dsound_unlock_in(dscb, buf, NULL, len, 0);
+    DSoundVoiceIn *ds = (DSoundVoiceIn *)hw;
+    HRESULT hr = IDirectSoundCaptureBuffer_Unlock(ds->dsound_capture_buffer,
+                                                  buf, len, NULL, 0);
 
-    if (err) {
-        error_report("dsound: Failed to unlock buffer");
+    if (FAILED(hr)) {
+        bool buffer_lost = hr == DSERR_BUFFERLOST;
+
+        if (buffer_lost) {
+            hr = dsound_restore_in(ds);
+        }
+        if (FAILED(hr)) {
+            dsound_fail_in(ds, hr, qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+                           buffer_lost);
+        }
         return;
     }
     hw->pos_emul = (hw->pos_emul + len) % hw->size_emul;
@@ -694,109 +764,59 @@ static void dsound_put_buffer_in(HWVoiceIn *hw, void *buf, size_t len)
 static void audio_dsound_finalize(Object *obj)
 {
     AudioDsound *s = AUDIO_DSOUND(obj);
-    HRESULT hr;
+    HWVoiceOut *out;
+    HWVoiceIn *in;
 
-    if (!s->dsound) {
-        return;
+    /* QOM finalizes this object before the mixer's voice cleanup. */
+    QLIST_FOREACH(out, &s->parent_obj.hw_head_out, entries) {
+        dsound_fini_out(out);
     }
-
-    hr = IDirectSound_Release (s->dsound);
-    if (FAILED (hr)) {
-        dsound_logerr(hr, "Could not release DirectSound");
+    QLIST_FOREACH(in, &s->parent_obj.hw_head_in, entries) {
+        dsound_fini_in(in);
     }
-    s->dsound = NULL;
-
-    if (!s->dsound_capture) {
-        return;
+    if (s->dsound) {
+        IDirectSound_Release(s->dsound);
     }
-
-    hr = IDirectSoundCapture_Release (s->dsound_capture);
-    if (FAILED (hr)) {
-        dsound_logerr(hr, "Could not release DirectSoundCapture");
+    if (s->dsound_capture) {
+        IDirectSoundCapture_Release(s->dsound_capture);
     }
-    s->dsound_capture = NULL;
+    if (s->library) {
+        FreeLibrary(s->library);
+    }
 }
 
 static bool
 audio_dsound_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
 {
     AudioDsound *s = AUDIO_DSOUND(abe);
-    HRESULT hr;
-    AudiodevDsoundOptions *dso;
+    AudiodevDsoundOptions *dso = &dev->u.dsound;
 
     assert(dev->driver == AUDIODEV_DRIVER_DSOUND);
 
     if (!audio_dsound_parent_class->realize(abe, dev, errp)) {
         return false;
     }
-
-    dso = &dev->u.dsound;
-
     if (!dso->has_latency) {
         dso->has_latency = true;
         dso->latency = 10000; /* 10 ms */
     }
 
-    hr = CoInitialize (NULL);
-    if (FAILED (hr)) {
-        dserror_set(errp, hr, "Could not initialize COM");
+    /* Voice callbacks can reconnect from a thread other than this one. */
+    s->library = LoadLibraryExW(L"dsound.dll", NULL,
+                                LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s->library) {
+        error_setg_win32(errp, GetLastError(), "Could not load dsound.dll");
         return false;
     }
-
-    hr = CoCreateInstance (
-        &CLSID_DirectSound,
-        NULL,
-        CLSCTX_ALL,
-        &IID_IDirectSound,
-        (void **) &s->dsound
-        );
-    if (FAILED (hr)) {
-        dserror_set(errp, hr, "Could not create DirectSound instance");
+    s->create_out = (typeof(s->create_out))GetProcAddress(s->library,
+                                                        "DirectSoundCreate");
+    s->create_in = (typeof(s->create_in))GetProcAddress(
+        s->library, "DirectSoundCaptureCreate");
+    if (!s->create_out || !s->create_in) {
+        error_setg(errp, "Could not find the device creation functions in "
+                   "dsound.dll");
         return false;
     }
-
-    hr = IDirectSound_Initialize (s->dsound, NULL);
-    if (FAILED (hr)) {
-        dserror_set(errp, hr, "Could not initialize DirectSound");
-        return false;
-    }
-
-    /*
-     * Capture is optional: a host with no recording device (no microphone)
-     * still plays sound. Without the capture object, an input voice fails to
-     * initialize (dsound_init_in).
-     */
-    hr = CoCreateInstance (
-        &CLSID_DirectSoundCapture,
-        NULL,
-        CLSCTX_ALL,
-        &IID_IDirectSoundCapture,
-        (void **) &s->dsound_capture
-        );
-    if (FAILED (hr)) {
-        dsound_logerr(hr, "Could not create DirectSoundCapture instance, "
-                      "no recording");
-        s->dsound_capture = NULL;
-    } else {
-        hr = IDirectSoundCapture_Initialize (s->dsound_capture, NULL);
-        if (FAILED(hr)) {
-            dsound_logerr(hr, "Could not initialize DirectSoundCapture, "
-                          "no recording");
-            IDirectSoundCapture_Release (s->dsound_capture);
-            s->dsound_capture = NULL;
-        }
-    }
-
-    hr = IDirectSound_SetCooperativeLevel (
-        s->dsound,
-        GetDesktopWindow(),
-        DSSCL_PRIORITY
-    );
-    if (FAILED(hr)) {
-        dserror_set(errp, hr, "Could not set cooperative level");
-        return false;
-    }
-
     return true;
 }
 
