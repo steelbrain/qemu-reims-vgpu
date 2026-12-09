@@ -68,13 +68,19 @@
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
  * with a console of its own. Under -display none the library opens a window
  * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at its size
- * of the resolution property, "<width>x<height>" for every display or a
- * comma-separated list of one size per display, in the displays' order
- * (1920x1080 without it; QEMU's command line writes each comma ",,"), then
- * keeps the size the person gives it, and the guest follows it. With no
- * window (REIMS_VGPU_WINDOW "0", or another display of QEMU's), each display
- * offers the guest its size of the resolution property as its mode, at 60 Hz
- * (the config's headless mode, or with several sizes each display's own).
+ * of the resolution property, "<width>x<height>", or keeps its shape of it,
+ * "<width>:<height>", for every display or a comma-separated list of one per
+ * display, in the displays' order (1920x1080 without it; QEMU's command line
+ * writes each comma ",,"), then keeps the size the person gives it, and the
+ * guest follows it. A window that keeps a shape takes sizes in whole steps of
+ * it alone, the least size of its ratio a multiple of 16 pixels wide and an
+ * even number high (16:9's 32x18), opening at the largest size of whole steps
+ * at most 1080 pixels high (16:9 at 1920x1080); a shape whose step is more
+ * than RVG_WINDOW_RATIO_STEP_MAX pixels either way is refused (43:18 steps by
+ * 688x288). With no window (REIMS_VGPU_WINDOW "0", or another display of
+ * QEMU's), each display offers the guest its size of the resolution property
+ * as its mode, or its shape's opening size, at 60 Hz (the config's headless
+ * mode, or with several sizes each display's own).
  * A window's input reaches the guest through its display's console. A
  * console shows what its display shows, read back from the library on a
  * thread of the device's pool at each of its updates
@@ -989,16 +995,51 @@ static void reims_graphics_cursor_move_cb(void *ctx)
     reims_graphics_cursor_move_at_cb(ctx, 0);
 }
 
+/* The greatest common divisor of a and b. */
+static uint32_t reims_graphics_gcd(uint32_t a, uint32_t b)
+{
+    while (b != 0) {
+        uint32_t r = a % b;
+
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+/*
+ * The step of shape a:b, reduced, into *w x *h: the least size of its ratio
+ * that is a multiple of 16 pixels wide and an even number high, as the
+ * library takes it (RvgWindowConfig's ratio_width). 16:9 steps by 32x18,
+ * 16:10 by 16x10, 4:3 by 16x12, 64:27 by 128x54.
+ */
+static void reims_graphics_shape_step(uint32_t a, uint32_t b, uint32_t *w,
+                                      uint32_t *h)
+{
+    uint32_t x = 16 / reims_graphics_gcd(a, 16);
+    uint32_t y = 2 / reims_graphics_gcd(b, 2);
+    uint32_t k = x / reims_graphics_gcd(x, y) * y;
+
+    *w = k * a;
+    *h = k * b;
+}
+
 /*
  * Each display's window's first size, or its mode where the device has no
- * window, from the resolution property, into sizes[0 .. displays - 1]: NULL
- * is 0x0 for every display, which the library takes as 1920x1080; else
- * "<width>x<height>", each 1 to 65535 pixels, for every display, or a
- * comma-separated list of exactly one such size per display. *count is how
- * many sizes the property gives: 1 for NULL and for one size.
+ * window, from the resolution property, into sizes[0 .. displays - 1], and
+ * the shape each window keeps, into shapes (0:0 for none): NULL is 0x0 for
+ * every display, which the library takes as 1920x1080; else for every
+ * display, or as a comma-separated list of exactly one per display, a size,
+ * "<width>x<height>", each 1 to 65535 pixels, or a shape, "<width>:<height>",
+ * each 1 to 65535, reduced. A shape's size is its mode where the device has
+ * no window, the size its window opens at: the largest of whole steps at
+ * most 1080 pixels high (and 65535 wide), one step at least. A shape whose
+ * step is more than RVG_WINDOW_RATIO_STEP_MAX pixels either way is refused.
+ * *count is how many sizes the property gives: 1 for NULL and for one size.
  */
 static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
                                             RvgDisplayCoord *sizes,
+                                            RvgDisplayCoord *shapes,
                                             uint32_t *count, Error **errp)
 {
     g_auto(GStrv) parts = NULL;
@@ -1007,6 +1048,7 @@ static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
     int w, h;
 
     memset(sizes, 0, displays * sizeof(*sizes));
+    memset(shapes, 0, displays * sizeof(*shapes));
     *count = 1;
     if (str == NULL) {
         return true;
@@ -1015,28 +1057,57 @@ static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
     n = g_strv_length(parts);
     if (n != 1 && n != displays) {
         error_setg(errp, "%s: resolution gives %" PRIu32 " sizes for %" PRIu32
-                   " display%s: give one size for every display, or one for "
-                   "each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n, displays,
-                   displays == 1 ? "" : "s", str);
+                   " display%s: give one size or shape for every display, "
+                   "or one for each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n,
+                   displays, displays == 1 ? "" : "s", str);
         return false;
     }
     for (i = 0; i < n; i++) {
+        uint32_t a, b, step_w, step_h, steps;
+        char sep;
+
         if (qemu_strtoi(parts[i], &endptr, 10, &w) || w <= 0 ||
-            w > UINT16_MAX || *endptr != 'x' ||
-            qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
+            w > UINT16_MAX || (*endptr != 'x' && *endptr != ':')) {
+            goto bad;
+        }
+        sep = *endptr;
+        if (qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
             h > UINT16_MAX || *endptr != '\0') {
-            error_setg(errp, "%s: resolution must be <width>x<height>, each 1 "
-                       "to 65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI,
-                       parts[i]);
+            goto bad;
+        }
+        if (sep == 'x') {
+            sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+            continue;
+        }
+        a = w / reims_graphics_gcd(w, h);
+        b = h / reims_graphics_gcd(w, h);
+        reims_graphics_shape_step(a, b, &step_w, &step_h);
+        if (step_w > RVG_WINDOW_RATIO_STEP_MAX ||
+            step_h > RVG_WINDOW_RATIO_STEP_MAX) {
+            error_setg(errp, "%s: resolution's shape %" PRIu32 ":%" PRIu32
+                       " keeps its window in steps of %" PRIu32 "x%" PRIu32
+                       " pixels, more than %d either way, not '%s'",
+                       TYPE_REIMS_GRAPHICS_PCI, a, b, step_w, step_h,
+                       RVG_WINDOW_RATIO_STEP_MAX, parts[i]);
             return false;
         }
-        sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+        steps = MIN(MAX(1080 / step_h, 1), UINT16_MAX / step_w);
+        shapes[i] = (RvgDisplayCoord) { .x = a, .y = b };
+        sizes[i] = (RvgDisplayCoord) { .x = step_w * steps,
+                                       .y = step_h * steps };
     }
     for (i = n; i < displays; i++) {
         sizes[i] = sizes[0];
+        shapes[i] = shapes[0];
     }
     *count = n;
     return true;
+
+bad:
+    error_setg(errp, "%s: resolution must be <width>x<height> or a shape, "
+               "<width>:<height>, each 1 to 65535, not '%s'",
+               TYPE_REIMS_GRAPHICS_PCI, parts[i]);
+    return false;
 }
 
 /*
@@ -2964,8 +3035,12 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     };
     RvgMemoryMap memory_map;
     RvgStatus status;
-    /* Each display's size of the resolution property, and how many it gave */
+    /*
+     * Each display's size of the resolution property, the shape its window
+     * keeps (0:0 for none), and how many it gave
+     */
     RvgDisplayCoord sizes[RVG_GRAPHICS_DISPLAYS_MAX];
+    RvgDisplayCoord shapes[RVG_GRAPHICS_DISPLAYS_MAX];
     uint32_t size_count;
     uint8_t *base;
     uint64_t size;
@@ -2983,13 +3058,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         return;
     }
     if (!reims_graphics_parse_resolution(s->resolution, s->displays, sizes,
-                                         &size_count, errp)) {
+                                         shapes, &size_count, errp)) {
         return;
     }
     /*
      * Under -display none, a window per display, each at its size of the
-     * resolution property: the library opens it at that mode, and ignores the
-     * flags.
+     * resolution property, or keeping its shape: the library opens it at
+     * that mode, and ignores the flags.
      */
     for (i = 0; i < s->displays; i++) {
         window_callbacks[i] = (RvgWindowCallbacks) {
@@ -3003,8 +3078,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
             .callbacks = &window_callbacks[i],
-            .mode_width = sizes[i].x,
-            .mode_height = sizes[i].y,
+            /* A shape's window opens at the library's size of it. */
+            .mode_width = shapes[i].x ? 0 : sizes[i].x,
+            .mode_height = shapes[i].x ? 0 : sizes[i].y,
+            .ratio_width = shapes[i].x,
+            .ratio_height = shapes[i].y,
         };
         if (i > 0) {
             display_windows[i - 1] = &window_configs[i];
