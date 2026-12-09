@@ -117,7 +117,6 @@
 
 #include "qemu/osdep.h"
 #include "chardev/char.h"
-#include "exec/target_page.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/event_notifier.h"
@@ -143,7 +142,6 @@
 #include "system/address-spaces.h"
 #include "system/kvm.h"
 #include "system/memory.h"
-#include "system/physmem.h"
 #include "system/ramblock.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
@@ -241,7 +239,6 @@ typedef struct ReimsGraphicsWatchLog {
     int64_t since; /* QEMU_CLOCK_REALTIME ns, at the log's start */
     uint64_t looks;
     uint64_t written; /* host pages a look found written in its range */
-    uint64_t start, end; /* the last look's range, in the BAR */
 } ReimsGraphicsWatchLog;
 
 /*
@@ -1893,43 +1890,32 @@ static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
  */
 
 /*
- * Stops @mr's log (@log) and says what it cost since its start: the looks,
- * the host pages they found written in their ranges, and the host pages the
- * log marks elsewhere in the BAR at the stop, read from the bitmap as the
- * last look left it, with no clear (a clear of the whole BAR would
- * write-protect all of it under KVM just before the stop). Under HVF each
- * of those pages cost the guest one exit: the log's start write-protects
- * all of the BAR, a page's first write faults once, and only a look's clear
- * protects its range again. Under KVM, whose log starts with every page
- * marked (KVM_DIRTY_LOG_INITIALLY_SET), the pages elsewhere are all of the
- * BAR's, and only the pages a look clears are write-protected.
+ * Stops @mr's log (@log) and says what it cost since its start: how long it
+ * ran, its looks and the host pages they found written in their ranges,
+ * which the looks count as they go, so the stop reads nothing of the log: a
+ * walk of the BAR's bitmap here would run on the main loop, under the BQL,
+ * as the desktop's first presented surface shows, and grow with the BAR. It
+ * states the BAR's page count, which bounds what the log's start costs under
+ * HVF: the start write-protects all of the BAR, and the first write to each
+ * page exits once; after that only the pages a look clears are protected
+ * again, and each page found written there cost one exit more. Under KVM
+ * only the pages a look clears are write-protected, and the guest's next
+ * write to one faults once in the kernel.
  */
 static void reims_graphics_watch_log_stop(MemoryRegion *mr,
                                           ReimsGraphicsWatchLog *log,
                                           uint32_t bar)
 {
     uint64_t page = qemu_real_host_page_size();
-    uint64_t step = qemu_target_page_size();
-    uint64_t size = QEMU_ALIGN_DOWN(memory_region_size(mr), page);
-    uint64_t elsewhere = 0, counted = UINT64_MAX, at;
-    ram_addr_t ram = memory_region_get_ram_addr(mr);
 
-    for (at = 0; at < size; at += step) {
-        if ((at < log->start || at >= log->end) &&
-            QEMU_ALIGN_DOWN(at, page) != counted &&
-            physical_memory_get_dirty_flag(ram + at, DIRTY_MEMORY_VGA)) {
-            counted = QEMU_ALIGN_DOWN(at, page);
-            elsewhere++;
-        }
-    }
     memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
     info_report("%s: BAR %u's dirty log for the scanouts' watch ran %.3f s: "
                 "%" PRIu64 " looks found %" PRIu64 " pages of %" PRIu64
-                " bytes written in their ranges, and %" PRIu64 " pages "
-                "elsewhere in the BAR were logged at its stop",
+                " bytes written in their ranges, of the BAR's %" PRIu64,
                 TYPE_REIMS_GRAPHICS_PCI, bar,
                 (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - log->since) / 1e9,
-                log->looks, log->written, page, elsewhere);
+                log->looks, log->written, page,
+                memory_region_size(mr) / page);
     *log = (ReimsGraphicsWatchLog) { .addr = log->addr };
 }
 
@@ -1986,8 +1972,6 @@ static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
     snap = memory_region_snapshot_and_clear_dirty(mr, start, end - start,
                                                   DIRTY_MEMORY_VGA);
     log->looks++;
-    log->start = start;
-    log->end = end;
     for (first = start; first < end; first += page) {
         log->written += memory_region_snapshot_get_dirty(mr, snap, first, page);
     }
