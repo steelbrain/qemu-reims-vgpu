@@ -1954,6 +1954,7 @@ static void reims_graphics_watch_bh(void *opaque)
     ReimsGraphicsWatch *watch;
     uint32_t i;
 
+    assert(bql_locked());
     WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
         if (s->watch_closed) {
             return;
@@ -1991,6 +1992,8 @@ static bool reims_graphics_pci_scanout_written_cb(void *ctx, uint32_t display,
     ReimsGraphicsWatch *watch;
     bool written = true;
 
+    /* The display's VBLANK waits on this call: it never holds the BQL. */
+    assert(!bql_locked());
     if (display >= s->displays ||
         (bar != RVG_GRAPHICS_PCI_BAR_REGION &&
          bar != RVG_GRAPHICS_PCI_BAR_SCANOUTS && length)) {
