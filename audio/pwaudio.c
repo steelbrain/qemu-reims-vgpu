@@ -45,6 +45,21 @@
  */
 #define PW_UNRUN_GRACE_NS (2 * NANOSECONDS_PER_SECOND)
 
+/*
+ * How long, in real time, the backend's realize waits for the daemon to
+ * answer its first sync (wait_resync): 2 s, as PW_UNRUN_GRACE_NS. QEMU's
+ * whole start against a working daemon measured 40 to 46 ms in
+ * tests/qtest/audio-pipewire-test.c, so the bound is at least 40 times that,
+ * and short enough that a VM's start does not wait on audio. A daemon
+ * answers nothing to a client still waiting for its permissions: one that
+ * libpipewire-module-access leaves to a session manager that has not granted
+ * them yet, or one no access module grants. Past it the backend is kept: its
+ * streams wait in the client's queue and run if the daemon answers later,
+ * and until then each voice plays and records at its rate once its grace has
+ * passed (qpw_voice_unrun).
+ */
+#define PW_SYNC_WAIT_NS (2 * NANOSECONDS_PER_SECOND)
+
 #define TYPE_AUDIO_PW "audio-pipewire"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioPw, AUDIO_PW)
 
@@ -982,11 +997,19 @@ qpw_volume_in(HWVoiceIn *hw, Volume *vol)
 
 static int wait_resync(AudioPw *pw)
 {
+    struct timespec deadline;
     int res;
     pw->pending_seq = pw_core_sync(pw->core, PW_ID_CORE, pw->pending_seq);
+    pw_thread_loop_get_time(pw->thread_loop, &deadline, PW_SYNC_WAIT_NS);
 
     while (true) {
-        pw_thread_loop_wait(pw->thread_loop);
+        if (pw_thread_loop_timed_wait_full(pw->thread_loop, &deadline) ==
+            -ETIMEDOUT) {
+            warn_report("pipewire: the server answered nothing in %d ms: "
+                        "its streams run once it does",
+                        (int)(PW_SYNC_WAIT_NS / SCALE_MS));
+            return -ETIMEDOUT;
+        }
 
         res = pw->error;
         if (res < 0) {
@@ -1087,7 +1110,8 @@ audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
     }
 
     /*
-     * A core error in place of the sync's done (on_core_error says it) keeps
+     * A sync that fails, a core error in place of its done (on_core_error
+     * says it) or no answer by PW_SYNC_WAIT_NS (wait_resync says it), keeps
      * the backend: a voice whose stream PipeWire then never runs plays and
      * records at its rate once its grace has passed (qpw_voice_unrun). An
      * -audiodev named on the command line has no other backend to fall back
