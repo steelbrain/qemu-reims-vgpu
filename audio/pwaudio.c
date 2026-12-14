@@ -12,6 +12,8 @@
 #include "qemu/module.h"
 #include "qemu/audio.h"
 #include "qemu/error-report.h"
+#include "qemu/atomic.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qom/object.h"
 #include <spa/param/audio/format-utils.h>
@@ -26,6 +28,22 @@
 
 #define RINGBUFFER_SIZE    (1u << 22)
 #define RINGBUFFER_MASK    (RINGBUFFER_SIZE - 1)
+
+/*
+ * How long, in virtual time, an enabled stream may go unrun by PipeWire
+ * before its voice stops waiting for it. PipeWire runs a stream only once a
+ * session manager has linked it to a device and the device runs, and the
+ * stream starts inactive at each enable: a suspended sink resumes in tens of
+ * milliseconds, a Bluetooth one in up to about 2 s, the slowest resume this
+ * allows for. Until then the voice takes no playback and gives no capture,
+ * as before, so that nothing is lost on a host that runs the stream late.
+ * Past it the voice plays to nothing and records silence at the stream's own
+ * rate, as the none backend does: a host whose PipeWire never runs the stream
+ * (a daemon with no session manager) would otherwise leave the guest's
+ * device waiting for ever, and a guest that waits for a sound to end, or for
+ * audio to record, hung.
+ */
+#define PW_UNRUN_GRACE_NS (2 * NANOSECONDS_PER_SECOND)
 
 #define TYPE_AUDIO_PW "audio-pipewire"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioPw, AUDIO_PW)
@@ -72,6 +90,36 @@ typedef struct PWVoice {
      * Written by the reader, read once the stream is gone.
      */
     uint64_t skipped_bytes;
+
+    /* The voice plays (an output's) rather than records (an input's). */
+    bool playback;
+    /*
+     * The voice's wait for PipeWire to run its stream (PW_UNRUN_GRACE_NS),
+     * kept on QEMU's side under the thread loop's lock: the virtual time
+     * the enabled stream has gone unrun since it last ran (unrun_ns, and
+     * the current stretch's start, unrun_since, -1 where none is counted),
+     * and whether the voice now drops its audio, or records silence, at
+     * the stream's rate (dropping, paced by rate).
+     */
+    int64_t unrun_ns, unrun_since;
+    bool dropping;
+    RateCtl rate;
+    /*
+     * The voice's enables, those in which it dropped, and the bytes it
+     * dropped or recorded as silence.
+     */
+    uint64_t enables, dropping_enables, dropped_bytes;
+    /*
+     * Playback: the ring's write index when the voice began to drop, which
+     * playback_on_process moves its read index up to at its next run (where
+     * drop_pending is set), so that the audio the ring held when PipeWire
+     * stopped running the stream is not played late; and the bytes it
+     * skipped so, written on PipeWire's data thread and read once the
+     * stream is gone.
+     */
+    uint32_t drop_to;
+    bool drop_pending;
+    uint64_t stale_bytes;
 } PWVoice;
 
 typedef struct PWVoiceOut {
@@ -107,6 +155,23 @@ playback_on_process(void *data)
     int32_t avail;
 
     assert(v->stream);
+
+    if (qatomic_load_acquire(&v->drop_pending)) {
+        /*
+         * The voice dropped its audio while PipeWire did not run the stream
+         * (qpw_voice_unrun), writing nothing into the ring: what the ring
+         * holds up to drop_to was written before that, and is skipped
+         * rather than played late. What was written since is kept.
+         */
+        uint32_t to = v->drop_to;
+
+        qatomic_set(&v->drop_pending, false);
+        spa_ringbuffer_get_read_index(&v->ring, &index);
+        if ((int32_t)(to - index) > 0) {
+            v->stale_bytes += to - index;
+            spa_ringbuffer_read_update(&v->ring, to);
+        }
+    }
 
     /* obtain a buffer to read from */
     b = pw_stream_dequeue_buffer(v->stream);
@@ -251,6 +316,96 @@ static const struct pw_stream_events playback_stream_events = {
     .process = playback_on_process
 };
 
+/*
+ * Whether the enabled voice drops its audio (playback) or records silence
+ * (capture) at the stream's rate now, PipeWire running its stream or not
+ * (streaming). Called by the voice's free space, write and read, under the
+ * thread loop's lock.
+ *
+ * The voice counts the virtual time its stream goes unrun while enabled,
+ * across enables, until PipeWire runs it again: past PW_UNRUN_GRACE_NS it
+ * drops, and an enable that begins with the grace already spent drops at
+ * once, so a host that never runs the stream costs the grace once, not at
+ * each sound. Once PipeWire runs the stream the count starts again from
+ * nothing. A paused VM's virtual time stands still, so a pause neither
+ * spends the grace nor lets the voice drop. Each start of a drop and each
+ * return to the ring is said once, never per period.
+ */
+static bool
+qpw_voice_unrun(PWVoice *v, bool streaming)
+{
+    const char *dir = v->playback ? "playback" : "capture";
+    int64_t now, unrun;
+
+    if (streaming) {
+        if (v->dropping) {
+            v->dropping = false;
+            info_report("pipewire: %s stream %s: run by PipeWire again in "
+                        "enable %" PRIu64 ", after %" PRIu64 " bytes %s",
+                        dir, pw_stream_get_name(v->stream), v->enables,
+                        v->dropped_bytes,
+                        v->playback ? "dropped" : "recorded as silence");
+            if (!v->playback) {
+                uint32_t index;
+
+                /*
+                 * The ring holds what PipeWire captured before it stopped
+                 * running the stream: stale, as qpw_enable_in has it.
+                 */
+                spa_ringbuffer_get_write_index(&v->ring, &index);
+                spa_ringbuffer_read_update(&v->ring, index);
+            }
+        }
+        v->unrun_ns = 0;
+        v->unrun_since = -1;
+        return false;
+    }
+    if (v->dropping) {
+        return true;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (v->unrun_since < 0) {
+        v->unrun_since = now;
+    }
+    unrun = v->unrun_ns + (now - v->unrun_since);
+    if (unrun < PW_UNRUN_GRACE_NS) {
+        return false;
+    }
+    v->dropping = true;
+    v->dropping_enables++;
+    audio_rate_start(&v->rate);
+    if (v->playback) {
+        spa_ringbuffer_get_write_index(&v->ring, &v->drop_to);
+        qatomic_store_release(&v->drop_pending, true);
+    }
+    info_report("pipewire: %s stream %s: not run by PipeWire %" PRId64
+                " ms into enable %" PRIu64 " (%" PRId64 " ms enabled since it "
+                "last ran): %s at its rate until PipeWire runs it",
+                dir, pw_stream_get_name(v->stream),
+                (now - v->unrun_since) / SCALE_MS, v->enables,
+                unrun / SCALE_MS,
+                v->playback ? "its audio is dropped"
+                            : "the guest records silence");
+    return true;
+}
+
+/*
+ * The voice's enable or disable, for its wait for PipeWire to run its
+ * stream (qpw_voice_unrun), under the thread loop's lock: a disable ends the
+ * stretch counted, keeping what it counted.
+ */
+static void
+qpw_voice_unrun_enable(PWVoice *v, bool enable)
+{
+    if (enable) {
+        v->enables++;
+    } else if (v->unrun_since >= 0) {
+        v->unrun_ns += qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - v->unrun_since;
+    }
+    v->unrun_since = -1;
+    v->dropping = false;
+}
+
 static size_t
 qpw_read(HWVoiceIn *hw, void *data, size_t len)
 {
@@ -261,9 +416,19 @@ qpw_read(HWVoiceIn *hw, void *data, size_t len)
     size_t l;
     int32_t avail;
     uint32_t index;
+    bool streaming;
 
     pw_thread_loop_lock(c->thread_loop);
-    if (pw_stream_get_state(v->stream, &error) != PW_STREAM_STATE_STREAMING) {
+    streaming = pw_stream_get_state(v->stream, &error) ==
+        PW_STREAM_STATE_STREAMING;
+    if (qpw_voice_unrun(v, streaming)) {
+        /* Silence, at the stream's rate, as none's input gives. */
+        l = audio_rate_get_bytes(&v->rate, &hw->info, len);
+        audio_pcm_info_clear_buf(&hw->info, data, l / hw->info.bytes_per_frame);
+        v->dropped_bytes += l;
+        goto done_unlock;
+    }
+    if (!streaming) {
         /* wait for stream to become ready */
         l = 0;
         goto done_unlock;
@@ -317,9 +482,17 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
     const char *error = NULL;
     int32_t filled, avail;
     uint32_t index;
+    bool streaming;
 
     pw_thread_loop_lock(c->thread_loop);
-    if (pw_stream_get_state(v->stream, &error) != PW_STREAM_STATE_STREAMING) {
+    streaming = pw_stream_get_state(v->stream, &error) ==
+        PW_STREAM_STATE_STREAMING;
+    if (qpw_voice_unrun(v, streaming)) {
+        /* Room for what qpw_write drops at the stream's rate, as none's. */
+        avail = MIN(audio_generic_buffer_get_free(hw), INT32_MAX);
+        goto done_unlock;
+    }
+    if (!streaming) {
         /* wait for stream to become ready */
         avail = 0;
         goto done_unlock;
@@ -345,9 +518,21 @@ qpw_write(HWVoiceOut *hw, void *data, size_t len)
     const char *error = NULL;
     int32_t filled, avail;
     uint32_t index;
+    bool streaming;
 
     pw_thread_loop_lock(c->thread_loop);
-    if (pw_stream_get_state(v->stream, &error) != PW_STREAM_STATE_STREAMING) {
+    streaming = pw_stream_get_state(v->stream, &error) ==
+        PW_STREAM_STATE_STREAMING;
+    if (qpw_voice_unrun(v, streaming)) {
+        /*
+         * Taken at the stream's rate and dropped, as none's output is: the
+         * ring gets none of it (playback_on_process).
+         */
+        len = audio_rate_get_bytes(&v->rate, &hw->info, len);
+        v->dropped_bytes += len;
+        goto done_unlock;
+    }
+    if (!streaming) {
         /* wait for stream to become ready */
         len = 0;
         goto done_unlock;
@@ -593,6 +778,9 @@ qpw_init_out(HWVoiceOut *hw, struct audsettings *as)
 
     pw_thread_loop_lock(c->thread_loop);
 
+    v->playback = true;
+    v->unrun_since = -1;
+
     v->info.format = audfmt_to_pw(as->fmt, as->big_endian);
     v->info.channels = as->nchannels;
     qpw_set_position(as->nchannels, v->info.position);
@@ -639,6 +827,9 @@ qpw_init_in(HWVoiceIn *hw, struct audsettings *as)
     int r;
 
     pw_thread_loop_lock(c->thread_loop);
+
+    v->playback = false;
+    v->unrun_since = -1;
 
     v->info.format = audfmt_to_pw(as->fmt, as->big_endian);
     v->info.channels = as->nchannels;
@@ -691,6 +882,19 @@ qpw_voice_fini(AudioPw *c, PWVoice *v)
                     "oldest audio skipped to read the newest", name,
                     v->skipped_bytes);
     }
+    if (v->dropping_enables) {
+        info_report("pipewire: %s stream %s: %" PRIu64 " bytes %s in %" PRIu64
+                    " of its %" PRIu64 " enables, PipeWire not running it",
+                    v->playback ? "playback" : "capture", name,
+                    v->dropped_bytes,
+                    v->playback ? "dropped" : "recorded as silence",
+                    v->dropping_enables, v->enables);
+    }
+    if (v->stale_bytes) {
+        info_report("pipewire: playback stream %s: %" PRIu64 " bytes it held "
+                    "when PipeWire stopped running it skipped, not played "
+                    "late", name, v->stale_bytes);
+    }
 }
 
 static void
@@ -709,6 +913,7 @@ static void
 qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
 {
     pw_thread_loop_lock(c->thread_loop);
+    qpw_voice_unrun_enable(v, enable);
     pw_stream_set_active(v->stream, enable);
     pw_thread_loop_unlock(c->thread_loop);
 }
