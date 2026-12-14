@@ -1008,6 +1008,14 @@ on_core_error(void *data, uint32_t id, int seq, int res, const char *message)
     error_report("error id:%u seq:%d res:%d (%s): %s",
                 id, seq, res, spa_strerror(res), message);
 
+    /*
+     * An error on the core can come in place of the done that wait_resync
+     * waits for: the wait returns it.
+     */
+    if (id == PW_ID_CORE) {
+        pw->error = res;
+    }
+
     /* stop and exit the thread loop */
     pw_thread_loop_signal(pw->thread_loop, FALSE);
 }
@@ -1077,10 +1085,15 @@ audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
         error_setg(errp, "Failed to add PipeWire listener");
         goto fail;
     }
-    if (wait_resync(pw) < 0) {
-        pw_thread_loop_unlock(pw->thread_loop);
-    }
 
+    /*
+     * A core error in place of the sync's done (on_core_error says it) keeps
+     * the backend: a voice whose stream PipeWire then never runs plays and
+     * records at its rate once its grace has passed (qpw_voice_unrun). An
+     * -audiodev named on the command line has no other backend to fall back
+     * to, so failing here would end QEMU at its start.
+     */
+    wait_resync(pw);
     pw_thread_loop_unlock(pw->thread_loop);
     return true;
 
