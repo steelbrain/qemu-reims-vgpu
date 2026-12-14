@@ -681,6 +681,159 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
     return rv;
 }
 
+#if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+
+/* The whole units of [@start, @end) on the grid of @unit. */
+static uint64_t whole_units(uintptr_t start, uintptr_t end, uint64_t unit)
+{
+    uintptr_t first = QEMU_ALIGN_UP(start, unit);
+    uintptr_t last = QEMU_ALIGN_DOWN(end, unit);
+
+    return first < last ? (last - first) / unit : 0;
+}
+
+void qemu_prealloc_band(uintptr_t start, uint64_t size, uint64_t unit,
+                        unsigned threads, unsigned i,
+                        uintptr_t *band_start, uintptr_t *band_end)
+{
+    uintptr_t end = start + size;
+    uintptr_t first = QEMU_ALIGN_UP(start, unit);
+    uint64_t units = whole_units(start, end, unit);
+    uint64_t each = units / threads;
+    uint64_t extra = units % threads;
+    uint64_t before = i * each + MIN(i, extra);
+    uint64_t mine = each + (i < extra);
+
+    if (!units) {
+        /* No whole unit: the first band takes the area, the others none. */
+        *band_start = i ? end : start;
+        *band_end = end;
+        return;
+    }
+    *band_start = i ? first + before * unit : start;
+    *band_end = i == threads - 1 ? end : first + (before + mine) * unit;
+}
+
+typedef struct PreallocCollapse {
+    QemuMutex lock;
+    QemuCond go;
+    bool started;
+} PreallocCollapse;
+
+typedef struct PreallocBand {
+    PreallocCollapse *all;
+    QemuThread thread;
+    char *start;
+    char *end;
+    uint64_t unit;
+    int populate_errno;
+    uint64_t collapsed;
+    int collapse_errno;
+    int64_t collapse_us;
+} PreallocBand;
+
+static void *prealloc_collapse_band(void *opaque)
+{
+    PreallocBand *b = opaque;
+    uintptr_t first = QEMU_ALIGN_UP((uintptr_t)b->start, b->unit);
+    uintptr_t last = QEMU_ALIGN_DOWN((uintptr_t)b->end, b->unit);
+    int64_t t0;
+
+    /* As do_touch_pages(): no fault before every thread's stack is made. */
+    qemu_mutex_lock(&b->all->lock);
+    while (!b->all->started) {
+        qemu_cond_wait(&b->all->go, &b->all->lock);
+    }
+    qemu_mutex_unlock(&b->all->lock);
+
+    if (b->end > b->start &&
+        qemu_madvise(b->start, b->end - b->start, QEMU_MADV_POPULATE_WRITE)) {
+        b->populate_errno = errno;
+        return NULL;
+    }
+    t0 = g_get_monotonic_time();
+    for (uintptr_t addr = first; addr < last; addr += b->unit) {
+        if (madvise((void *)addr, b->unit, MADV_COLLAPSE) == 0) {
+            b->collapsed += b->unit;
+        } else if (!b->collapse_errno) {
+            b->collapse_errno = errno;
+        }
+    }
+    b->collapse_us = g_get_monotonic_time() - t0;
+    return NULL;
+}
+
+int qemu_prealloc_mem_collapse(char *area, size_t sz, int max_threads,
+                               uint64_t unit, QemuPreallocCollapsed *out,
+                               Error **errp)
+{
+    const size_t pagesize = qemu_real_host_page_size();
+    size_t numpages = DIV_ROUND_UP(sz, pagesize);
+    uint64_t units = whole_units((uintptr_t)area, (uintptr_t)area + sz, unit);
+    PreallocCollapse all;
+    PreallocBand *bands;
+    int threads, err = 0;
+    int64_t t0;
+
+    if (!madv_populate_write_possible(area, pagesize)) {
+        return 1;
+    }
+    /* qemu_prealloc_mem()'s count, and no band without a unit of its own. */
+    threads = get_memset_num_threads(pagesize, numpages, max_threads);
+    threads = MAX(1, MIN((uint64_t)threads, units));
+
+    memset(out, 0, sizeof(*out));
+    qemu_mutex_init(&all.lock);
+    qemu_cond_init(&all.go);
+    all.started = false;
+    bands = g_new0(PreallocBand, threads);
+    t0 = g_get_monotonic_time();
+    for (int i = 0; i < threads; i++) {
+        uintptr_t s, e;
+
+        qemu_prealloc_band((uintptr_t)area, sz, unit, threads, i, &s, &e);
+        bands[i].all = &all;
+        bands[i].start = (char *)s;
+        bands[i].end = (char *)e;
+        bands[i].unit = unit;
+        qemu_thread_create(&bands[i].thread, "touch_pages",
+                           prealloc_collapse_band, &bands[i],
+                           QEMU_THREAD_JOINABLE);
+    }
+    qemu_mutex_lock(&all.lock);
+    all.started = true;
+    qemu_cond_broadcast(&all.go);
+    qemu_mutex_unlock(&all.lock);
+
+    for (int i = 0; i < threads; i++) {
+        qemu_thread_join(&bands[i].thread);
+        if (bands[i].populate_errno && !err) {
+            err = bands[i].populate_errno;
+        }
+        out->collapsed += bands[i].collapsed;
+        if (bands[i].collapse_errno && !out->first_errno) {
+            out->first_errno = bands[i].collapse_errno;
+        }
+        out->longest_collapse_ms = MAX(out->longest_collapse_ms,
+                                       bands[i].collapse_us / 1000);
+    }
+    out->threads = threads;
+    out->ms = (g_get_monotonic_time() - t0) / 1000;
+    g_free(bands);
+    qemu_cond_destroy(&all.go);
+    qemu_mutex_destroy(&all.lock);
+    if (err) {
+        error_setg_errno(errp, err,
+                         "qemu_prealloc_mem: preallocating memory failed");
+        return -err;
+    }
+    return 0;
+}
+#endif
+
 char *qemu_get_pid_name(pid_t pid)
 {
     char *name = NULL;
