@@ -347,6 +347,9 @@ size_t host_memory_backend_pagesize(HostMemoryBackend *memdev)
  * pages, which would keep them where they are. A range it cannot collapse
  * stays on its pages; one line says how much is on huge pages, and the first
  * failure. An async prealloc (prealloc-context) has not run yet here: none.
+ * Only a backend whose prealloc a prealloc-context places, or a kernel without
+ * MADV_POPULATE_WRITE, comes here: every other one's prealloc threads collapse
+ * their own bands (host_memory_backend_prealloc_collapse()).
  */
 static void host_memory_backend_collapse(HostMemoryBackend *backend,
                                          void *ptr, uint64_t sz,
@@ -385,6 +388,49 @@ static void host_memory_backend_collapse(HostMemoryBackend *backend,
                 err ? "; first failure: " : "", err ? strerror(err) : "");
 #endif
 }
+
+#if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
+/*
+ * A shared file's RAM of base pages that host_memory_backend_collapse() would
+ * collapse, where no prealloc-context places the prealloc's threads: the
+ * prealloc's own threads put it on huge pages, each populating its band of
+ * the RAM and then collapsing that band 2 MiB at a time
+ * (qemu_prealloc_mem_collapse()), where host_memory_backend_collapse() walks
+ * the whole RAM on one thread once every band's prealloc has ended. Its line
+ * says what the collapse did as that one's does, with the longest band's
+ * collapse as its time, then the threads and the time of their prealloc and
+ * collapse. Returns 1 where it does not apply, having done nothing (the caller
+ * preallocates as before), 0 once done, and a negative errno with @errp set
+ * where the prealloc failed.
+ */
+static int host_memory_backend_prealloc_collapse(HostMemoryBackend *backend,
+                                                 void *ptr, uint64_t sz,
+                                                 size_t pagesize, Error **errp)
+{
+    g_autofree char *name = NULL;
+    QemuPreallocCollapsed did;
+    int r;
+
+    if (!backend->prealloc || !backend->share || backend->prealloc_context ||
+        memory_region_get_fd(&backend->mr) < 0 || pagesize != 4 * KiB) {
+        return 1;
+    }
+    r = qemu_prealloc_mem_collapse(ptr, sz, backend->prealloc_threads, 2 * MiB,
+                                   &did, errp);
+    if (r) {
+        return r;
+    }
+    name = host_memory_backend_get_name(backend);
+    info_report("memory backend '%s': %" PRIu64 " of %" PRIu64 " bytes on "
+                "huge pages after MADV_COLLAPSE, in %" PRId64 " ms, the "
+                "longest of its %d prealloc threads' bands; their prealloc "
+                "and collapse %" PRId64 " ms%s%s",
+                name, did.collapsed, sz, did.longest_collapse_ms, did.threads,
+                did.ms, did.first_errno ? "; first failure: " : "",
+                did.first_errno ? strerror(did.first_errno) : "");
+    return 0;
+}
+#endif
 
 static void
 host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
@@ -479,6 +525,12 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
      * This is necessary to guarantee memory is allocated with
      * specified NUMA policy in place.
      */
+#if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
+    if (host_memory_backend_prealloc_collapse(backend, ptr, sz, pagesize,
+                                              errp) != 1) {
+        return;
+    }
+#endif
     if (backend->prealloc && !qemu_prealloc_mem(memory_region_get_fd(&backend->mr),
                                                 ptr, sz,
                                                 backend->prealloc_threads,

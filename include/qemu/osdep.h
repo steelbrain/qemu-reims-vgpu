@@ -781,6 +781,66 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
  */
 bool qemu_finish_async_prealloc_mem(Error **errp);
 
+#if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
+/**
+ * qemu_prealloc_band:
+ * @start: the area's first byte
+ * @size: the area's size
+ * @unit: the collapse's unit, a power of two (2 MiB)
+ * @threads: the bands, at least 1
+ * @i: the band asked, below @threads
+ * @band_start: returns the band's first byte
+ * @band_end: returns the byte past the band
+ *
+ * Band @i of @threads over [@start, @start + @size), for a prealloc whose
+ * threads then collapse their own band @unit bytes at a time
+ * (qemu_prealloc_mem_collapse()). The whole units of the area, from its
+ * first @unit-aligned byte, are dealt out as evenly as @threads allow, the
+ * first bands taking one more where they do not divide; the bytes before the
+ * first unit go to band 0 and those after the last unit to the last band.
+ * So the bands cover the area in order, every boundary between two of them is
+ * @unit-aligned, and no unit is split between two threads. Where the area
+ * holds no whole unit, band 0 is the whole area and the others are empty.
+ */
+void qemu_prealloc_band(uintptr_t start, uint64_t size, uint64_t unit,
+                        unsigned threads, unsigned i,
+                        uintptr_t *band_start, uintptr_t *band_end);
+
+/* What qemu_prealloc_mem_collapse() did. */
+typedef struct QemuPreallocCollapsed {
+    uint64_t collapsed;          /* bytes on huge pages after the collapse */
+    int first_errno;             /* the first failed unit's, or 0 */
+    int threads;                 /* the threads that ran */
+    int64_t longest_collapse_ms; /* the longest band's collapse */
+    int64_t ms;                  /* every band's prealloc and collapse */
+} QemuPreallocCollapsed;
+
+/**
+ * qemu_prealloc_mem_collapse:
+ * @area: the mapping of a shared file of base pages, a memfd's shmem among them
+ * @sz: its size
+ * @max_threads: at most this many threads, as qemu_prealloc_mem() takes
+ * @unit: the huge page's size, 2 MiB
+ * @out: returns what it did
+ * @errp: returns an error where the prealloc failed
+ *
+ * Preallocate [@area, @area + @sz) with MADV_POPULATE_WRITE, as
+ * qemu_prealloc_mem() does, and put it on transparent huge pages with
+ * MADV_COLLAPSE, on the same threads: as many as qemu_prealloc_mem() would
+ * start, and no more than the area has whole units. Each thread populates its
+ * band (qemu_prealloc_band()) and then collapses that band @unit bytes at a
+ * time, so a band's collapse starts once its own prealloc ends, not once
+ * every band's has. A unit that does not collapse stays on its pages.
+ *
+ * Return: 0 on success; 1 where the area takes no MADV_POPULATE_WRITE, with
+ * nothing touched; a negative errno where a band's prealloc failed, setting
+ * @errp as qemu_prealloc_mem() does.
+ */
+int qemu_prealloc_mem_collapse(char *area, size_t sz, int max_threads,
+                               uint64_t unit, QemuPreallocCollapsed *out,
+                               Error **errp);
+#endif
+
 /**
  * qemu_get_pid_name:
  * @pid: pid of a process
