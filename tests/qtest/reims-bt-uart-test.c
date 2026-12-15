@@ -36,6 +36,9 @@
  * Its reset at its bus's: a bridge's secondary bus reset puts the 16550's
  * registers back as the machine's reset does, and empties the FIFOs.
  *
+ * One per bus: realize refuses a second port on a bus, whose ACPI node would
+ * take the first's name, and takes a second behind a bridge.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -632,6 +635,40 @@ static void test_bus_reset(void)
     qtest_quit(qts);
 }
 
+/* QEMU started with args refuses to: it exits with status 1. */
+static void assert_refused(const char *args)
+{
+    QTestState *qts = qtest_init_ext(NULL, args, NULL, false);
+    int i;
+
+    for (i = 0; i < 300 && qtest_probe_child(qts); i++) {
+        g_usleep(100 * 1000);
+    }
+    qtest_set_expected_status(qts, 1);
+    qtest_quit(qts);
+}
+
+/*
+ * A second port on the bus of a first is refused; a second behind a bridge,
+ * the bridge's bus's only one, is taken.
+ */
+static void test_one_per_bus(void)
+{
+    QTestState *qts;
+
+    if (!qtest_has_device(BT_DEVICE) ||
+        !qtest_has_device("pcie-pci-bridge")) {
+        g_test_skip("the device or a PCIe-to-PCI bridge is not built");
+        return;
+    }
+    assert_refused("-M q35 -nodefaults -device " BT_DEVICE ",addr=1e.0 "
+                   "-device " BT_DEVICE ",addr=1d.0");
+    qts = qtest_init(BT_ARGS " "
+                     "-device pcie-pci-bridge,id=br,bus=pcie.0,addr=1c.0 "
+                     "-device " BT_DEVICE ",bus=br,addr=02.0");
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -645,5 +682,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
     qtest_add_func("/reims-bt-uart/pci0-adr", test_pci0_adr);
     qtest_add_func("/reims-bt-uart/bus-reset", test_bus_reset);
+    qtest_add_func("/reims-bt-uart/one-per-bus", test_one_per_bus);
     return g_test_run();
 }

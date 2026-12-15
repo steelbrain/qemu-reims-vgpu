@@ -53,6 +53,10 @@
  * write the library counts; a call of BTRS also resets the controller to its
  * state at power-on. A stub does nothing else and returns nothing.
  *
+ * The node's name is fixed, so a bus holds one such port: realize refuses a
+ * second on the same bus, whose node would take the same name in the same
+ * scope.
+ *
  * The controller's address is the address property's, in the usual
  * notation, most significant byte first; QEMU's default for a NIC where it
  * is unset. The device is not migratable.
@@ -456,6 +460,25 @@ static void reims_bt_uart_write_config(PCIDevice *dev, uint32_t addr,
     }
 }
 
+/* Counts, in *opaque, the devices of this type on a bus. */
+static void reims_bt_uart_count_on_bus(PCIBus *bus, PCIDevice *d,
+                                        void *opaque)
+{
+    if (object_dynamic_cast(OBJECT(d), TYPE_REIMS_BT_UART)) {
+        (*(int *)opaque)++;
+    }
+}
+
+/* Whether another reims-bt-uart sits on dev's bus (dev is on it already). */
+static bool reims_bt_uart_bus_has_another(PCIDevice *dev)
+{
+    int n = 0;
+
+    pci_for_each_device_under_bus(pci_get_bus(dev), reims_bt_uart_count_on_bus,
+                                  &n);
+    return n > 1;
+}
+
 static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
 {
     ReimsBtUartState *s = REIMS_BT_UART(dev);
@@ -463,6 +486,13 @@ static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
     RvgStatus status;
     int i;
 
+    if (reims_bt_uart_bus_has_another(dev)) {
+        error_setg(errp, "%s: a second one on bus %s: its ACPI node, %s, "
+                   "would be named twice in the bus's scope",
+                   TYPE_REIMS_BT_UART, BUS(pci_get_bus(dev))->name,
+                   REIMS_BT_ACPI_NAME);
+        return;
+    }
     qemu_macaddr_default_if_unset(&s->address);
     /* The controller answers its address least significant byte first. */
     for (i = 0; i < 6; i++) {
