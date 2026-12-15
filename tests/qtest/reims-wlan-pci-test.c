@@ -5,8 +5,12 @@
  * state field the guest writes to move the chip between D0 and D3hot, with
  * No_Soft_Reset set, since a move back to D0 keeps the chip's state.
  *
- * Its ACPI node: Device (ARPT) under its root port's node, holding _ADR
- * alone, in place of QEMU's S<devfn>.
+ * Its config space: the capabilities end below the library's method
+ * registers, 0xe8 to 0xff, which read zero.
+ *
+ * Its ACPI node: Device (ARPT) under its root port's node, in place of QEMU's
+ * S<devfn>, holding _ADR, a PCI_Config region over the method registers, and
+ * the stubs DPWR, DISO and DWAK.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,9 +22,17 @@
 #include "libqos/pci-pc.h"
 #include "libqos/fw_cfg.h"
 #include "hw/pci/pci_regs.h"
+#include "hw/pci/pcie_regs.h"
 
 #define WLAN_DEVICE "reims-wlan-pci"
 #define WLAN_SLOT 0x1c
+
+/*
+ * The library's method registers, RVG_WIRELESS_CONFIG_METHOD_ARGC to
+ * RVG_WIRELESS_CONFIG_METHOD_NAME's last byte, where the node's stubs write.
+ */
+#define WLAN_METHOD_REGS 0xe8
+#define WLAN_METHOD_REGS_END 0x100
 
 /* The chip's identity has no default; any will do for its PCI side. */
 #define WLAN_ARGS "-M q35 -nodefaults -device " WLAN_DEVICE ",addr=1c.0," \
@@ -99,6 +111,77 @@ static void test_power_management(void)
     qtest_quit(qts);
 }
 
+/*
+ * The bytes the capability at offset takes in QEMU's config space, by its
+ * ID; 0 for an ID this test does not know, which a new capability teaches it.
+ */
+static uint8_t capability_size(QPCIDevice *dev, uint8_t offset)
+{
+    uint16_t flags;
+
+    switch (qpci_config_readb(dev, offset + PCI_CAP_LIST_ID)) {
+    case PCI_CAP_ID_PM:
+        return PCI_PM_SIZEOF;
+    case PCI_CAP_ID_MSI:
+        flags = qpci_config_readw(dev, offset + PCI_MSI_FLAGS);
+        if (flags & PCI_MSI_FLAGS_MASKBIT) {
+            return (flags & PCI_MSI_FLAGS_64BIT ? PCI_MSI_PENDING_64 :
+                    PCI_MSI_PENDING_32) + 4;
+        }
+        return (flags & PCI_MSI_FLAGS_64BIT ? PCI_MSI_DATA_64 :
+                PCI_MSI_DATA_32) + 2;
+    case PCI_CAP_ID_EXP:
+        return PCI_EXP_VER2_SIZEOF;
+    }
+    return 0;
+}
+
+/*
+ * Every capability lies between the header and the method registers, so the
+ * stubs' writes reach no capability; the method registers read zero, and
+ * still read zero after a write, since the library takes the writes and
+ * config space keeps none of them.
+ */
+static void test_config_space(void)
+{
+    QTestState *qts;
+    QPCIBus *bus;
+    QPCIDevice *dev;
+    uint8_t offset, size;
+    uint32_t reg;
+    int n = 0;
+
+    if (!qtest_has_device(WLAN_DEVICE)) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    qts = qtest_init(WLAN_ARGS);
+    bus = qpci_new_pc(qts, NULL);
+    dev = qpci_device_find(bus, QPCI_DEVFN(WLAN_SLOT, 0));
+    g_assert(dev);
+
+    g_assert(qpci_config_readw(dev, PCI_STATUS) & PCI_STATUS_CAP_LIST);
+    for (offset = qpci_config_readb(dev, PCI_CAPABILITY_LIST); offset;
+         offset = qpci_config_readb(dev, offset + PCI_CAP_LIST_NEXT)) {
+        g_assert_cmpint(++n, <, 48);
+        size = capability_size(dev, offset);
+        g_assert_cmpuint(size, !=, 0);
+        g_assert_cmphex(offset, >=, PCI_CONFIG_HEADER_SIZE);
+        g_assert_cmphex(offset + size, <=, WLAN_METHOD_REGS);
+    }
+    g_assert_cmpint(n, ==, 3);
+
+    for (reg = WLAN_METHOD_REGS; reg < WLAN_METHOD_REGS_END; reg += 4) {
+        g_assert_cmphex(qpci_config_readl(dev, reg), ==, 0);
+        qpci_config_writel(dev, reg, 0xffffffff);
+        g_assert_cmphex(qpci_config_readl(dev, reg), ==, 0);
+    }
+
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(qts);
+}
+
 /* An AML PkgLength at p: its value, and in *size the bytes it takes. */
 static uint32_t pkg_length(const uint8_t *p, int *size)
 {
@@ -113,11 +196,12 @@ static uint32_t pkg_length(const uint8_t *p, int *size)
 }
 
 /*
- * Device (NAME) in the table: the offset of its DeviceOp, and in *end the
- * offset its package ends at; -1 where there is none.
+ * Device (NAME) in the table: the offset of its DeviceOp, in *body the offset
+ * of what it holds, after its name, and in *end the offset its package ends
+ * at; -1 where there is none.
  */
 static int find_device(const uint8_t *aml, uint32_t len, const char *name,
-                       uint32_t *end)
+                       uint32_t *body, uint32_t *end)
 {
     uint32_t i;
     int size;
@@ -128,6 +212,7 @@ static int find_device(const uint8_t *aml, uint32_t len, const char *name,
 
             if (i + 2 + size + 4 <= len &&
                 !memcmp(aml + i + 2 + size, name, 4)) {
+                *body = i + 2 + size + 4;
                 *end = i + 2 + pkg;
                 return i;
             }
@@ -137,20 +222,60 @@ static int find_device(const uint8_t *aml, uint32_t len, const char *name,
 }
 
 /*
+ * Method (NAME) between start and end: its MethodFlags byte (its argument
+ * count, and 0x08 where it is serialized), or -1 where there is none.
+ */
+static int find_method(const uint8_t *aml, uint32_t start, uint32_t end,
+                       const char *name)
+{
+    uint32_t i;
+    int size;
+
+    for (i = start; i + 7 <= end; i++) {
+        if (aml[i] == 0x14) {
+            pkg_length(aml + i + 1, &size);
+            if (i + 1 + size + 5 <= end &&
+                !memcmp(aml + i + 1 + size, name, 4)) {
+                return aml[i + 1 + size + 4];
+            }
+        }
+    }
+    return -1;
+}
+
+/* Whether the bytes of what lie between start and end. */
+static bool holds(const uint8_t *aml, uint32_t start, uint32_t end,
+                  const uint8_t *what, size_t size)
+{
+    uint32_t i;
+
+    for (i = start; i + size <= end; i++) {
+        if (!memcmp(aml + i, what, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * Behind a root port at 1c.0, QEMU's DSDT gives the device Device (ARPT)
- * holding Name (_ADR, Zero) alone, inside the port's node, SE0_, and no node
- * of QEMU's name for it, S00_, there.
+ * inside the port's node, SE0_, and no node of QEMU's name for it, S00_,
+ * there. ARPT holds Name (_ADR, Zero) first, then OperationRegion (WLMC,
+ * PCI_Config, 0xe8, 0x18) over the method registers, and the serialized
+ * stubs DPWR and DISO of one argument and DWAK of none.
  */
 static void test_acpi_name(void)
 {
-    static const uint8_t arpt[] = {
-        0x5b, 0x82, 0x0b, 'A', 'R', 'P', 'T', 0x08, '_', 'A', 'D', 'R', 0x00,
+    static const uint8_t adr[] = { 0x08, '_', 'A', 'D', 'R', 0x00 };
+    static const uint8_t region[] = {
+        0x5b, 0x80, 'W', 'L', 'M', 'C', 0x02, 0x0a, WLAN_METHOD_REGS,
+        0x0a, WLAN_METHOD_REGS_END - WLAN_METHOD_REGS,
     };
     QTestState *qts;
     QFWCFG *fw_cfg;
     uint8_t *tables, *dsdt = NULL;
     size_t size, i;
-    uint32_t len = 0, port_end, end;
+    uint32_t len = 0, port_body, port_end, body, end;
     int port, dev;
 
     if (!qtest_has_device(WLAN_DEVICE) ||
@@ -179,16 +304,18 @@ static void test_acpi_name(void)
     g_assert_cmpuint(len, >, 36);
     g_assert_cmpuint(dsdt - tables + len, <=, size);
 
-    port = find_device(dsdt, len, "SE0_", &port_end);
+    port = find_device(dsdt, len, "SE0_", &port_body, &port_end);
     g_assert_cmpint(port, >=, 0);
-    dev = find_device(dsdt, len, "ARPT", &end);
+    dev = find_device(dsdt, len, "ARPT", &body, &end);
     g_assert_cmpint(dev, >, port);
     g_assert_cmpuint(end, <=, port_end);
-    g_assert_cmpuint(end - dev, ==, sizeof(arpt));
-    g_assert(!memcmp(dsdt + dev, arpt, sizeof(arpt)));
-    for (i = port; i + 4 <= port_end; i++) {
-        g_assert(memcmp(dsdt + i, "S00_", 4));
-    }
+    g_assert_cmpuint(body + sizeof(adr), <=, end);
+    g_assert(!memcmp(dsdt + body, adr, sizeof(adr)));
+    g_assert(holds(dsdt, body, end, region, sizeof(region)));
+    g_assert_cmpint(find_method(dsdt, body, end, "DPWR"), ==, 0x09);
+    g_assert_cmpint(find_method(dsdt, body, end, "DISO"), ==, 0x09);
+    g_assert_cmpint(find_method(dsdt, body, end, "DWAK"), ==, 0x08);
+    g_assert(!holds(dsdt, port_body, port_end, (const uint8_t *)"S00_", 4));
 
     g_free(tables);
     pc_fw_cfg_uninit(fw_cfg);
@@ -199,6 +326,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/reims-wlan-pci/power-management", test_power_management);
+    qtest_add_func("/reims-wlan-pci/config-space", test_config_space);
     qtest_add_func("/reims-wlan-pci/acpi-name", test_acpi_name);
     return g_test_run();
 }
