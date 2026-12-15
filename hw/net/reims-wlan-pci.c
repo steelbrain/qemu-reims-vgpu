@@ -35,7 +35,8 @@
  * to the library through the config registers RVG_WIRELESS_CONFIG_METHOD_*:
  * the argument count, the arguments, then the method's name, whose write the
  * library counts by name and arguments. A stub does nothing else, and returns
- * nothing.
+ * nothing. Those registers keep none of the writes, which QEMU passes on all
+ * the same: a read of them returns 0, before a call and after it.
  *
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
@@ -266,6 +267,10 @@ static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
                  REIMS_WLAN_WINDOW_RESET);
     pci_set_long(dev->wmask + RVG_WIRELESS_CONFIG_WINDOW_A, 0xffffffff);
     pci_set_long(dev->wmask + RVG_WIRELESS_CONFIG_WINDOW_B, 0xffffffff);
+    /* The method registers keep no write (QEMU's default keeps every one). */
+    memset(dev->wmask + RVG_WIRELESS_CONFIG_METHOD_ARGC, 0,
+           RVG_WIRELESS_CONFIG_METHOD_NAME + 4 -
+           RVG_WIRELESS_CONFIG_METHOD_ARGC);
 
     RvgWirelessCallbacks callbacks = {
         .struct_size = sizeof(callbacks),
