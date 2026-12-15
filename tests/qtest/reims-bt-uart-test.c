@@ -16,7 +16,11 @@
  *
  * Its probe of the vendor command 0xfcfe's answer: x-fcfe-returns is 1 at
  * the start, and the answer carries as many zero bytes after its status as
- * the property says; a number past 251 is refused and changes nothing.
+ * the property says; a number past 251 is refused and changes nothing; 0
+ * answers with the command's parameter byte echoed and three zeros first.
+ *
+ * The machine's probe x-pci0-adr: q35's Device (PCI0) holds no _ADR until
+ * it is on, and Name (_ADR, 0) then.
  *
  * Its config space: the method registers, 0xe8 to 0xff, read zero after a
  * write.
@@ -297,7 +301,8 @@ static bool bt_set_fcfe_returns(BtPort *p, int64_t value)
 
 /*
  * The answer to the vendor command 0xfcfe: one zero byte after the status at
- * the start, then as many as x-fcfe-returns says.
+ * the start, then as many as x-fcfe-returns says; at 0, the parameter byte
+ * echoed and three zeros.
  */
 static void test_fcfe_returns(void)
 {
@@ -307,6 +312,9 @@ static void test_fcfe_returns(void)
     };
     static const uint8_t four[] = {
         0x04, 0x0e, 0x08, 0x01, 0xfe, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    static const uint8_t walked[] = {
+        0x04, 0x0e, 0x08, 0x01, 0xfe, 0xfc, 0x00, 0x01, 0x00, 0x00, 0x00,
     };
     BtPort p;
 
@@ -324,6 +332,10 @@ static void test_fcfe_returns(void)
     g_assert_cmpint(bt_fcfe_returns(&p), ==, 4);
     bt_send(&p, fcfe, sizeof(fcfe));
     bt_expect(&p, four, sizeof(four));
+    g_assert(bt_set_fcfe_returns(&p, 0));
+    g_assert_cmpint(bt_fcfe_returns(&p), ==, 0);
+    bt_send(&p, fcfe, sizeof(fcfe));
+    bt_expect(&p, walked, sizeof(walked));
     bt_port_close(&p);
 }
 
@@ -406,6 +418,60 @@ static bool holds(const uint8_t *aml, uint32_t start, uint32_t end,
     return false;
 }
 
+/*
+ * The DSDT of the machine qts runs, in a buffer of its ACPI tables that
+ * *tables holds for the caller to free; its length in *len.
+ */
+static uint8_t *bt_dsdt(QTestState *qts, uint8_t **tables, uint32_t *len)
+{
+    QFWCFG *fw_cfg = pc_fw_cfg_init(qts);
+    uint8_t *dsdt = NULL;
+    size_t size, i;
+
+    *tables = g_malloc0(1 << 20);
+    size = qfw_cfg_get_file(fw_cfg, "etc/acpi/tables", *tables, 1 << 20);
+    g_assert_cmpuint(size, >, 0);
+    g_assert_cmpuint(size, <=, 1 << 20);
+    for (i = 0; i + 8 <= size; i++) {
+        if (!memcmp(*tables + i, "DSDT", 4)) {
+            dsdt = *tables + i;
+            *len = ldl_le_p(dsdt + 4);
+            break;
+        }
+    }
+    g_assert(dsdt);
+    g_assert_cmpuint(*len, >, 36);
+    g_assert_cmpuint(dsdt - *tables + *len, <=, size);
+    pc_fw_cfg_uninit(fw_cfg);
+    return dsdt;
+}
+
+/* q35's Device (PCI0): no _ADR by default, Name (_ADR, 0) at x-pci0-adr. */
+static void test_pci0_adr(void)
+{
+    static const uint8_t adr[] = { 0x08, '_', 'A', 'D', 'R', 0x00 };
+    static const char *const args[] = { BT_ARGS, BT_ARGS " -M x-pci0-adr=on" };
+    QTestState *qts;
+    uint8_t *tables, *dsdt;
+    uint32_t len = 0, body = 0, end = 0;
+    size_t i;
+
+    if (!qtest_has_device(BT_DEVICE)) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(args); i++) {
+        qts = qtest_init(args[i]);
+        dsdt = bt_dsdt(qts, &tables, &len);
+        g_assert_cmpint(find_device(dsdt, 36, len, "PCI0", &body, &end), >=,
+                        36);
+        g_assert_cmpuint(end, <=, len);
+        g_assert(holds(dsdt, body, end, adr, sizeof(adr)) == (i == 1));
+        g_free(tables);
+        qtest_quit(qts);
+    }
+}
+
 /* The port's node and its controller's node, as the file's header says. */
 static void test_acpi(void)
 {
@@ -451,9 +517,8 @@ static void test_acpi(void)
         { "BTPU", 0x08 }, { "BTPD", 0x08 },
     };
     QTestState *qts;
-    QFWCFG *fw_cfg;
-    uint8_t *tables, *dsdt = NULL;
-    size_t size, i;
+    uint8_t *tables, *dsdt;
+    size_t i;
     uint32_t len = 0, body = 0, end = 0;
     uint32_t cbody = 0, cend = 0, mbody = 0, mend = 0;
     int port, child;
@@ -463,21 +528,7 @@ static void test_acpi(void)
         return;
     }
     qts = qtest_init(BT_ARGS);
-    fw_cfg = pc_fw_cfg_init(qts);
-    tables = g_malloc0(1 << 20);
-    size = qfw_cfg_get_file(fw_cfg, "etc/acpi/tables", tables, 1 << 20);
-    g_assert_cmpuint(size, >, 0);
-    g_assert_cmpuint(size, <=, 1 << 20);
-    for (i = 0; i + 8 <= size; i++) {
-        if (!memcmp(tables + i, "DSDT", 4)) {
-            dsdt = tables + i;
-            len = ldl_le_p(dsdt + 4);
-            break;
-        }
-    }
-    g_assert(dsdt);
-    g_assert_cmpuint(len, >, 36);
-    g_assert_cmpuint(dsdt - tables + len, <=, size);
+    dsdt = bt_dsdt(qts, &tables, &len);
 
     /*
      * The root bus's devices are built into a Scope(PCI0) of their own, apart
@@ -516,7 +567,6 @@ static void test_acpi(void)
     }
 
     g_free(tables);
-    pc_fw_cfg_uninit(fw_cfg);
     qtest_quit(qts);
 }
 
@@ -531,5 +581,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-bt-uart/config-space", test_config_space);
     qtest_add_func("/reims-bt-uart/fcfe-returns", test_fcfe_returns);
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
+    qtest_add_func("/reims-bt-uart/pci0-adr", test_pci0_adr);
     return g_test_run();
 }

@@ -37,7 +37,9 @@
  *    time) is how many zero bytes follow the status in the controller's
  *    answer to the vendor command 0xfcfe
  *    (rvg_bluetooth_device_set_fcfe_returns): a probe of how many the
- *    guest's Bluetooth stack reads, which goes once that is known.
+ *    guest's Bluetooth stack reads, which goes once that is known. 0 makes
+ *    the answers walk a list of lengths, one an answer, each the status,
+ *    the command's parameter byte echoed, then zeros, and each logged.
  *
  * Its ACPI node, which QEMU builds under the PCI bus's node, is named URT0
  * in place of QEMU's S<devfn>: the guest's driver for this kind of port
