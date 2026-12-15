@@ -5230,6 +5230,24 @@ static coroutine_fn GRAPH_RDLOCK int qcow2_co_flush_to_os(BlockDriverState *bs)
     BDRVQcow2State *s = bs->opaque;
     int ret;
 
+    /*
+     * Flush the image file before taking s->lock. Writing the caches back
+     * below flushes bs->file first, under s->lock, where an L2 table depends
+     * on the refcount cache or on a flush after COW, which
+     * qcow2_alloc_cluster_link_l2() sets on allocating writes and on writes
+     * to a zero cluster that kept its offset. That flush syncs everything
+     * written to the file since the last one, the guest's data included,
+     * while every other request waits for s->lock. After this one it has
+     * only what was written since: bdrv_co_flush() skips the sync where no
+     * write to the node has finished since a successful flush began, and
+     * makes it where one has. Which writes are made, their order and every
+     * flush point stay as they were.
+     */
+    ret = bdrv_co_flush(bs->file->bs);
+    if (ret < 0) {
+        return ret;
+    }
+
     qemu_co_mutex_lock(&s->lock);
     ret = qcow2_write_caches(bs);
     qemu_co_mutex_unlock(&s->lock);
