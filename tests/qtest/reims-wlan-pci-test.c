@@ -166,7 +166,7 @@ static void test_config_space(void)
         g_assert_cmpint(++n, <, 48);
         size = capability_size(dev, offset);
         g_assert_cmpuint(size, !=, 0);
-        g_assert_cmphex(offset, >=, PCI_CONFIG_HEADER_SIZE);
+        g_assert_cmphex(offset, >=, PCI_STD_HEADER_SIZEOF);
         g_assert_cmphex(offset + size, <=, WLAN_METHOD_REGS);
     }
     g_assert_cmpint(n, ==, 3);
