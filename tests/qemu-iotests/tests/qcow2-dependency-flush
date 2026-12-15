@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# qcow2 writes an L2 table only after a completed flush of the image file
+# covers every write its entries depend on: the refcount blocks written for
+# them, and the data, zero and COW writes of every request linked into them.
+# flush-to-os satisfies that dependency with the file flushed while s->lock is
+# dropped, and skips the flush under the lock where a completed flush already
+# covers it; cache eviction makes the same check.
+#
+# Every case logs the image file's writes and flushes with blklogwrites and
+# rebuilds the file as a host crash could leave it at each L2 table write: the
+# writes up to the last flush before it, plus that L2 table write. Writes after
+# that flush may all be lost, so the rebuilt image must read each cluster as
+# its last flushed contents or the new ones, never as older bytes on the host,
+# and qemu-img check must find no corruption (leaked clusters are allowed).
+#
+# The kept clusters hold older bytes on the host (0xaa) under a zero flag the
+# guest flushed (write -z without unmap keeps the cluster's offset), so a
+# missing order between a write and the L2 entry that clears the zero flag
+# reads 0xaa.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+import os
+import resource
+import shutil
+import struct
+import subprocess
+
+import iotests
+from iotests import qemu_img, qemu_img_check, qemu_io
+
+CLUSTER = 65536
+SIZE = 128 * 1024 * 1024
+OLD, NEW, NEW2 = 0xaa, 0xbb, 0xcc
+
+LOG_FLUSH = 1 << 0
+LOG_DISCARD = 1 << 2
+LOG_MAGIC = 0x6a736677736872
+
+img = os.path.join(iotests.test_dir, 'dep.qcow2')
+base = os.path.join(iotests.test_dir, 'dep-base.qcow2')
+log = os.path.join(iotests.test_dir, 'dep.log')
+recon = os.path.join(iotests.test_dir, 'dep-recon.qcow2')
+recon_raw = os.path.join(iotests.test_dir, 'dep-recon.raw')
+blkdebug_conf = os.path.join(iotests.test_dir, 'dep-blkdebug.conf')
+
+
+def read_log(path):
+    """The blklogwrites log's entries: (offset, bytes, flags, data)."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    magic, _version, nr, sectorsize = struct.unpack_from('<QQQI', data, 0)
+    assert magic == LOG_MAGIC
+    entries = []
+    off = sectorsize
+    # The superblock counts entries up to its last update (on each flush);
+    # after an abort more may follow, each with a non-empty header.
+    while off + sectorsize <= len(data):
+        sector, nr_sectors, flags, _ = struct.unpack_from('<QQQQ', data, off)
+        if len(entries) >= nr and not (nr_sectors or flags):
+            break
+        off += sectorsize
+        payload = None
+        if nr_sectors and not flags & LOG_DISCARD:
+            payload = data[off:off + nr_sectors * sectorsize]
+            off += nr_sectors * sectorsize
+        entries.append((sector * sectorsize, nr_sectors * sectorsize, flags,
+                        payload))
+    return entries
+
+
+def l2_ranges(path):
+    """Host byte ranges of the image's L2 tables, from its L1 table."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    l1_size, l1_offset = struct.unpack_from('>IQ', data, 36)
+    ranges = []
+    for i in range(l1_size):
+        entry, = struct.unpack_from('>Q', data, l1_offset + 8 * i)
+        l2 = entry & 0x00fffffffffffe00
+        if l2:
+            ranges.append((l2, l2 + CLUSTER))
+    return ranges
+
+
+def crash_images(entries, l2):
+    """For every L2 table write, the entries a crash there may leave: those
+    up to the last flush before it, and the L2 write itself."""
+    last_flush = -1
+    for i, (off, length, flags, payload) in enumerate(entries):
+        if flags & LOG_FLUSH:
+            last_flush = i
+        elif payload is not None and \
+                any(off < hi and off + length > lo for lo, hi in l2):
+            yield i, [j for j in range(last_flush + 1)] + [i]
+
+
+def build(base_bytes, entries, keep):
+    out = bytearray(base_bytes)
+    for j in keep:
+        off, length, _flags, payload = entries[j]
+        if payload is None:
+            continue
+        if len(out) < off + length:
+            out.extend(bytes(off + length - len(out)))
+        out[off:off + length] = payload
+    return bytes(out)
+
+
+def guest_bytes(image_bytes):
+    with open(recon, 'wb') as f:
+        f.write(image_bytes)
+    qemu_img('convert', '-f', 'qcow2', '-O', 'raw', recon, recon_raw)
+    with open(recon_raw, 'rb') as f:
+        return f.read()
+
+
+class TestDependencyFlush(iotests.QMPTestCase):
+    def setUp(self):
+        qemu_img('create', '-f', 'qcow2', '-o', f'cluster_size={CLUSTER}',
+                 img, str(SIZE))
+        # Clusters 0-3 hold OLD on the host under a flushed zero flag that
+        # kept their offsets; cluster 4 onwards are unallocated.
+        qemu_io('-f', 'qcow2', '-c', f'write -P {OLD} 0 {4 * CLUSTER}',
+                '-c', f'write -z 0 {4 * CLUSTER}', '-c', 'flush', img)
+        with open(img, 'rb') as f:
+            data = f.read()
+        (l2_lo, _), = l2_ranges(img)
+        for i in range(4):
+            entry, = struct.unpack_from('>Q', data, l2_lo + 8 * i)
+            host = entry & 0x00fffffffffffe00
+            assert entry & 1 and host, hex(entry)
+            assert set(data[host:host + CLUSTER]) == {OLD}
+        shutil.copyfile(img, base)
+
+    def tearDown(self):
+        for path in (img, base, log, recon, recon_raw, blkdebug_conf):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def opts(self, qcow2_opts='', blkdebug=False):
+        logged = ('driver=blklogwrites,'
+                  f'file.driver=file,file.filename={img},'
+                  f'log.driver=file,log.filename={log}')
+        if blkdebug:
+            inner = (f'file.driver=blkdebug,file.config={blkdebug_conf},' +
+                     ','.join('file.image.' + o for o in logged.split(',')))
+        else:
+            inner = ','.join('file.' + o for o in logged.split(','))
+        prefix = 'driver=qcow2,' + (qcow2_opts + ',' if qcow2_opts else '')
+        return prefix + inner
+
+    def run_io(self, *cmds, qcow2_opts='', blkdebug=False, check=True):
+        args = ['--image-opts']
+        for c in cmds:
+            args += ['-c', c]
+        args.append(self.opts(qcow2_opts, blkdebug))
+        return qemu_io(*args, check=check)
+
+    def check_crashes(self, expect):
+        """expect: [(guest offset, length, allowed byte values)]"""
+        entries = read_log(log)
+        with open(base, 'rb') as f:
+            base_bytes = f.read()
+        l2 = l2_ranges(img)
+        points = 0
+        for i, keep in crash_images(entries, l2):
+            points += 1
+            data = guest_bytes(build(base_bytes, entries, keep))
+            for off, length, allowed in expect:
+                got = set(data[off:off + length])
+                self.assertTrue(got <= set(allowed),
+                                f'crash at log entry {i}: guest bytes '
+                                f'{sorted(got)} at {off}+{length}, '
+                                f'allowed {sorted(allowed)}')
+            res = qemu_img_check('-f', 'qcow2', recon)
+            self.assertEqual(res.get('corruptions', 0), 0,
+                             f'crash at log entry {i}: {res}')
+        self.assertGreater(points, 0)
+        res = qemu_img_check('-f', 'qcow2', img)
+        self.assertEqual(res.get('corruptions', 0), 0, res)
+
+    def test_kept_cluster_full_overwrite(self):
+        # The write needs no COW and no zeroing: only the dependency orders
+        # its data before the L2 entry that clears the zero flag.
+        self.run_io(f'write -P {NEW} 0 {CLUSTER}', 'flush')
+        self.check_crashes([(0, CLUSTER, (0, NEW))])
+
+    def test_kept_cluster_partial_write(self):
+        # COW zero-fills the rest of the kept cluster.
+        self.run_io(f'write -P {NEW} {CLUSTER} 4096', 'flush')
+        self.check_crashes([(CLUSTER, 4096, (0, NEW)),
+                            (CLUSTER + 4096, CLUSTER - 4096, (0,))])
+
+    def test_new_cluster(self):
+        # An allocation: the refcount block must precede the L2 entry too.
+        self.run_io(f'write -P {NEW} {8 * CLUSTER} {CLUSTER}', 'flush')
+        self.check_crashes([(8 * CLUSTER, CLUSTER, (0, NEW))])
+
+    def test_abort_before_flush(self):
+        # A kill before the guest's flush: nothing of the write was flushed,
+        # so every crash point reads the flushed zero flag or the new data.
+        args = ['--image-opts', '-c', f'write -P {NEW} 0 {CLUSTER}',
+                '-c', 'abort', self.opts()]
+        # No core file from the abort.
+        resource.setrlimit(resource.RLIMIT_CORE,
+                           (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+        subprocess.run(iotests.qemu_io_wrap_args(args),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=False)
+        entries = read_log(log)
+        with open(base, 'rb') as f:
+            base_bytes = f.read()
+        flushed = [i for i, e in enumerate(entries) if e[2] & LOG_FLUSH]
+        keep = list(range(flushed[-1] + 1)) if flushed else []
+        data = guest_bytes(build(base_bytes, entries, keep))
+        self.assertEqual(set(data[0:CLUSTER]), {0})
+        data = guest_bytes(build(base_bytes, entries, range(len(entries))))
+        self.assertTrue(set(data[0:CLUSTER]) <= {0, NEW})
+
+    def test_eviction(self):
+        # Two 4 KiB L2 slices in the cache: writes to clusters in three
+        # slices evict a dirty slice whose dependency is pending, outside
+        # flush-to-os.
+        slice_span = 512 * CLUSTER
+        opts = 'l2-cache-size=8192,l2-cache-entry-size=4096'
+        self.run_io(f'write -P {NEW} 0 {CLUSTER}',
+                    f'write -P {NEW2} {slice_span} {CLUSTER}',
+                    f'write -P {NEW2} {2 * slice_span} {CLUSTER}',
+                    f'write -P {NEW2} {3 * slice_span} {CLUSTER}',
+                    'flush', qcow2_opts=opts)
+        self.check_crashes([(0, CLUSTER, (0, NEW)),
+                            (slice_span, CLUSTER, (0, NEW2)),
+                            (2 * slice_span, CLUSTER, (0, NEW2)),
+                            (3 * slice_span, CLUSTER, (0, NEW2))])
+
+    def test_write_during_unlocked_flush(self):
+        # The flush made with s->lock dropped takes 200 ms; a write to the
+        # same L2 slice lands during it (its data write, the second write's,
+        # delayed 100 ms), so its dependency is raised past that flush and
+        # needs another.
+        with open(blkdebug_conf, 'w', encoding='utf-8') as f:
+            f.write('[set-state]\nevent = "write_aio"\nstate = "1"\n'
+                    'new_state = "2"\n\n'
+                    '[inject-error]\nevent = "write_aio"\nstate = "2"\n'
+                    'iotype = "write"\nerrno = "0"\n'
+                    'delay-ns = "100000000"\nonce = "on"\n\n'
+                    '[inject-error]\nevent = "flush_to_os"\n'
+                    'iotype = "flush"\nerrno = "0"\n'
+                    'delay-ns = "200000000"\nonce = "on"\n')
+        self.run_io(f'write -P {NEW} 0 {CLUSTER}',
+                    f'aio_write -P {NEW2} {2 * CLUSTER} {CLUSTER}',
+                    'flush', 'aio_flush', 'flush', blkdebug=True)
+        self.check_crashes([(0, CLUSTER, (0, NEW)),
+                            (2 * CLUSTER, CLUSTER, (0, NEW2))])
+
+    def inject(self, event, iotype, cmds, expect):
+        with open(blkdebug_conf, 'w', encoding='utf-8') as f:
+            f.write(f'[inject-error]\nevent = "{event}"\n'
+                    f'iotype = "{iotype}"\nerrno = "5"\nonce = "on"\n')
+        out = self.run_io(*cmds, blkdebug=True, check=False).stdout
+        self.assertIn('Input/output error', out)
+        res = qemu_img_check('-f', 'qcow2', img)
+        self.assertEqual(res.get('corruptions', 0), 0, res)
+        self.check_crashes(expect)
+
+    def test_fail_refcount_write(self):
+        # An allocation dirties a refcount block; flush-to-os writes it with
+        # s->lock held before its unlocked flush, and that write fails.
+        self.inject('refblock_update_part', 'write',
+                    [f'write -P {NEW} {8 * CLUSTER} {CLUSTER}', 'flush'],
+                    [(8 * CLUSTER, CLUSTER, (0, NEW))])
+
+    def test_fail_unlocked_flush(self):
+        self.inject('flush_to_os', 'flush',
+                    [f'write -P {NEW} 0 {CLUSTER}', 'flush'],
+                    [(0, CLUSTER, (0, NEW))])
+
+    def test_fail_l2_write(self):
+        self.inject('l2_update', 'write',
+                    [f'write -P {NEW} 0 {CLUSTER}', 'flush'],
+                    [(0, CLUSTER, (0, NEW))])
+
+
+if __name__ == '__main__':
+    # blklogwrites logs 512-byte sectors, which O_DIRECT's alignment refuses.
+    iotests.main(supported_fmts=['qcow2'],
+                 supported_protocols=['file'],
+                 supported_cache_modes=['writeback'],
+                 required_fmts=['blklogwrites', 'blkdebug'])
