@@ -59,6 +59,14 @@ recon_raw = os.path.join(iotests.test_dir, 'dep-recon.raw')
 blkdebug_conf = os.path.join(iotests.test_dir, 'dep-blkdebug.conf')
 
 
+def new_log():
+    """An empty log file for the next run: the file driver opens only an
+    existing file, and blklogwrites (without log-append) writes its entries
+    from the start, so a log left by an earlier run would leave its tail."""
+    with open(log, 'wb'):
+        pass
+
+
 def read_log(path):
     """The blklogwrites log's entries: (offset, bytes, flags, data)."""
     with open(path, 'rb') as f:
@@ -169,6 +177,7 @@ class TestDependencyFlush(iotests.QMPTestCase):
         for c in cmds:
             args += ['-c', c]
         args.append(self.opts(qcow2_opts, blkdebug))
+        new_log()
         return qemu_io(*args, check=check)
 
     def check_crashes(self, expect):
@@ -219,6 +228,7 @@ class TestDependencyFlush(iotests.QMPTestCase):
         # No core file from the abort.
         resource.setrlimit(resource.RLIMIT_CORE,
                            (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+        new_log()
         subprocess.run(iotests.qemu_io_wrap_args(args),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=False)
