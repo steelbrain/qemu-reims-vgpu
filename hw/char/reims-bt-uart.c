@@ -64,8 +64,11 @@
  * scope.
  *
  * The controller's address is the address property's, in the usual
- * notation, most significant byte first; QEMU's default for a NIC where it
- * is unset. The device is not migratable.
+ * notation, most significant byte first. Where it is unset (all zeros), it
+ * is QEMU's default for a NIC, 52:54:00:12:34:NN with NN the next of QEMU's
+ * free NIC numbers, as qemu_macaddr_default_if_unset gives every NIC with no
+ * mac; a Bluetooth address has no group bit, so any other value is taken as
+ * it is. The device is not migratable.
  */
 
 #include "qemu/osdep.h"
