@@ -22,6 +22,9 @@
  * INTx low. Turning MSI on while it is raised lowers INTx, and turning MSI
  * off while it is raised raises INTx again.
  *
+ * One per bus: realize refuses a second device on a bus, whose ACPI node
+ * would take the first's name, and takes two behind two ports.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -45,8 +48,9 @@
 #define WLAN_METHOD_REGS_END 0x100
 
 /* The chip's identity has no default; any will do for its PCI side. */
+#define WLAN_IDENTITY "x-device-id=0x1234,x-chip-id=0x4364"
 #define WLAN_ARGS "-M q35 -nodefaults -device " WLAN_DEVICE ",addr=1c.0," \
-                  "x-device-id=0x1234,x-chip-id=0x4364"
+                  WLAN_IDENTITY
 
 /*
  * The chip's bring-up, as reims-vgpu-wireless's tests make it: the first
@@ -647,6 +651,45 @@ static void test_msi_off_while_asserted(void)
     wlan_chip_down(&c);
 }
 
+/* QEMU started with args refuses to: it exits with status 1. */
+static void assert_refused(const char *args)
+{
+    QTestState *qts = qtest_init_ext(NULL, args, NULL, false);
+    int i;
+
+    for (i = 0; i < 300 && qtest_probe_child(qts); i++) {
+        g_usleep(100 * 1000);
+    }
+    qtest_set_expected_status(qts, 1);
+    qtest_quit(qts);
+}
+
+/*
+ * A second device on the bus of a first is refused; two behind two root
+ * ports, each its port's only one, are taken.
+ */
+static void test_one_per_bus(void)
+{
+    QTestState *qts;
+
+    if (!qtest_has_device(WLAN_DEVICE) ||
+        !qtest_has_device("pcie-root-port")) {
+        g_test_skip("the device or a root port is not built");
+        return;
+    }
+    assert_refused("-M q35 -nodefaults "
+                   "-device " WLAN_DEVICE ",addr=1c.0," WLAN_IDENTITY " "
+                   "-device " WLAN_DEVICE ",addr=1d.0," WLAN_IDENTITY);
+    qts = qtest_init("-M q35 -nodefaults "
+                     "-device pcie-root-port,id=rp1,bus=pcie.0,addr=1c.0,"
+                     "chassis=9,slot=9 "
+                     "-device pcie-root-port,id=rp2,bus=pcie.0,addr=1d.0,"
+                     "chassis=10,slot=10 "
+                     "-device " WLAN_DEVICE ",bus=rp1," WLAN_IDENTITY " "
+                     "-device " WLAN_DEVICE ",bus=rp2," WLAN_IDENTITY);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -658,5 +701,6 @@ int main(int argc, char **argv)
                    test_msi_on_while_asserted);
     qtest_add_func("/reims-wlan-pci/msi-off-while-asserted",
                    test_msi_off_while_asserted);
+    qtest_add_func("/reims-wlan-pci/one-per-bus", test_one_per_bus);
     return g_test_run();
 }

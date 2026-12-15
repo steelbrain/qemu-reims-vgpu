@@ -45,6 +45,11 @@
  * nothing else. Those registers keep none of the writes, which QEMU passes on
  * all the same: a read of them returns 0, before a call and after it.
  *
+ * The node's name is fixed, so a bus holds one such device: realize refuses
+ * a second on the same bus, whose node would take the same name in the same
+ * scope. Devices on different buses (behind different ports) each have
+ * their own.
+ *
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
  * have no default: realize refuses without them. The MAC is the mac
@@ -265,12 +270,38 @@ static void reims_wlan_pci_write_config(PCIDevice *dev, uint32_t addr,
     }
 }
 
+/* Counts, in *opaque, the devices of this type on a bus. */
+static void reims_wlan_pci_count_on_bus(PCIBus *bus, PCIDevice *d,
+                                         void *opaque)
+{
+    if (object_dynamic_cast(OBJECT(d), TYPE_REIMS_WLAN_PCI)) {
+        (*(int *)opaque)++;
+    }
+}
+
+/* Whether another reims-wlan-pci sits on dev's bus (dev is on it already). */
+static bool reims_wlan_pci_bus_has_another(PCIDevice *dev)
+{
+    int n = 0;
+
+    pci_for_each_device_under_bus(pci_get_bus(dev), reims_wlan_pci_count_on_bus,
+                                  &n);
+    return n > 1;
+}
+
 static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
 {
     ReimsWlanPCIState *s = REIMS_WLAN_PCI(dev);
     uint8_t *config = dev->config;
     RvgStatus status;
 
+    if (reims_wlan_pci_bus_has_another(dev)) {
+        error_setg(errp, "%s: a second one on bus %s: its ACPI node, %s, "
+                   "would be named twice in the bus's scope",
+                   TYPE_REIMS_WLAN_PCI, BUS(pci_get_bus(dev))->name,
+                   REIMS_WLAN_ACPI_NAME);
+        return;
+    }
     if (!s->device_id || !s->chip_id) {
         error_setg(errp, "%s: x-device-id and x-chip-id are required: the "
                    "chip's identity has no default", TYPE_REIMS_WLAN_PCI);
