@@ -50,9 +50,9 @@
  * line (/dev/cu.BLTH, the line the guest's Bluetooth tools open; without the
  * ID the line takes the port's name). The node presents the ID twice, as
  * its _CID and as a "compatible" device property that its _DSM hands over
- * (reims_bt_uart_dsm); a boot with the _DSM's form alone found the line
- * named after the port and the guest's Bluetooth stack never reaching the
- * controller. The child also defines the methods the guest's Bluetooth
+ * (reims_bt_uart_dsm): the line takes its name from the _CID, and the
+ * property carries the same ID for a driver that reads a node's device
+ * properties. The child also defines the methods the guest's Bluetooth
  * family evaluates there (reims_bt_acpi_methods). Each is a stub that
  * reports its call to the library through the region, as reims-wlan-pci's
  * stubs do: the argument count, the arguments, then the method's name, whose
