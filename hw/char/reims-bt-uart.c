@@ -41,16 +41,15 @@
  * puts it). Beside _ADR the node holds a PCI_Config region over the method
  * registers, and a child, Device (BLTH) with _ADR 0 and the compatible ID
  * "apple-uart-blth", after which the guest's driver for the port names its
- * line (/dev/cu.BLTH, the line the guest's Bluetooth tools open; without
- * the ID the line takes the port's name). The node presents the ID twice,
- * as its _CID and as a "compatible" device property that its _DSM hands
- * over (reims_bt_uart_dsm). The child also defines the methods the guest's
- * Bluetooth family evaluates there
- * (reims_bt_acpi_methods). Each is a stub that reports its call to the
- * library through the region, as reims-wlan-pci's stubs do: the argument
- * count, the arguments, then the method's name, whose write the library
- * counts; a call of BTRS also resets the controller to its state at
- * power-on. A stub does nothing else and returns nothing.
+ * line (/dev/cu.BLTH, the line the guest's Bluetooth tools open; without the
+ * ID the line takes the port's name). The node presents the ID as a
+ * "compatible" device property that its _DSM hands over (reims_bt_uart_dsm),
+ * and has no _CID. The child also defines the methods the guest's Bluetooth
+ * family evaluates there (reims_bt_acpi_methods). Each is a stub that
+ * reports its call to the library through the region, as reims-wlan-pci's
+ * stubs do: the argument count, the arguments, then the method's name, whose
+ * write the library counts; a call of BTRS also resets the controller to its
+ * state at power-on. A stub does nothing else and returns nothing.
  *
  * The controller's address is the address property's, in the usual
  * notation, most significant byte first; QEMU's default for a NIC where it
@@ -124,7 +123,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsBtChardev, CHARDEV_REIMS_BT)
 /* The name of the port's ACPI node, and of its controller's child node. */
 #define REIMS_BT_ACPI_NAME "URT0"
 #define REIMS_BT_ACPI_CHILD "BLTH"
-#define REIMS_BT_ACPI_CHILD_CID "apple-uart-blth"
+#define REIMS_BT_ACPI_CHILD_COMPATIBLE "apple-uart-blth"
 /* The UUID of the _DSM through which a node hands over device properties. */
 #define REIMS_BT_ACPI_PROPS_UUID "A0B5B7C6-1318-441C-B0C9-FE695EAF949B"
 
@@ -559,7 +558,7 @@ static const char *reims_bt_uart_aml_name(AcpiDevAmlIf *adev)
 static Aml *reims_bt_uart_dsm(void)
 {
     uint8_t functions[] = { 0x03 }, none[] = { 0x00 };
-    uint8_t cid[] = REIMS_BT_ACPI_CHILD_CID;
+    uint8_t compatible[] = REIMS_BT_ACPI_CHILD_COMPATIBLE;
     Aml *method, *uuid, *query, *props;
 
     method = aml_method("_DSM", 4, AML_NOTSERIALIZED);
@@ -570,7 +569,7 @@ static Aml *reims_bt_uart_dsm(void)
     aml_append(uuid, query);
     props = aml_package(2);
     aml_append(props, aml_string("compatible"));
-    aml_append(props, aml_buffer(sizeof(cid), cid));
+    aml_append(props, aml_buffer(sizeof(compatible), compatible));
     aml_append(uuid, aml_return(props));
     aml_append(method, uuid);
     aml_append(method, aml_return(aml_buffer(sizeof(none), none)));
@@ -579,7 +578,7 @@ static Aml *reims_bt_uart_dsm(void)
 
 /*
  * In the port's node, the region over the library's method registers; and
- * the controller's node, Device (BLTH) with _ADR 0, its _CID and its _DSM,
+ * the controller's node, Device (BLTH) with _ADR 0 and its _DSM,
  * holding per method a stub that stores its argument count, its arguments
  * and its name there, in that order, through the port's node (^^<field>: a
  * method's own scope is the method, whose parent is BLTH, whose parent is
@@ -616,8 +615,6 @@ static void reims_bt_uart_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 
     child = aml_device(REIMS_BT_ACPI_CHILD);
     aml_append(child, aml_name_decl("_ADR", aml_int(0)));
-    aml_append(child, aml_name_decl("_CID",
-                                    aml_string(REIMS_BT_ACPI_CHILD_CID)));
     aml_append(child, reims_bt_uart_dsm());
     for (i = 0; i < ARRAY_SIZE(reims_bt_acpi_methods); i++) {
         const ReimsBtAcpiMethod *m = &reims_bt_acpi_methods[i];
