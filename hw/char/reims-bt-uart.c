@@ -42,9 +42,11 @@
  * registers, and a child, Device (BLTH) with _ADR 0 and the compatible ID
  * "apple-uart-blth", after which the guest's driver for the port names its
  * line (/dev/cu.BLTH, the line the guest's Bluetooth tools open; without the
- * ID the line takes the port's name). The node presents the ID as a
- * "compatible" device property that its _DSM hands over (reims_bt_uart_dsm),
- * and has no _CID. The child also defines the methods the guest's Bluetooth
+ * ID the line takes the port's name). The node presents the ID twice, as
+ * its _CID and as a "compatible" device property that its _DSM hands over
+ * (reims_bt_uart_dsm); a boot with the _DSM's form alone found the line
+ * named after the port and the guest's Bluetooth stack never reaching the
+ * controller. The child also defines the methods the guest's Bluetooth
  * family evaluates there (reims_bt_acpi_methods). Each is a stub that
  * reports its call to the library through the region, as reims-wlan-pci's
  * stubs do: the argument count, the arguments, then the method's name, whose
@@ -578,7 +580,7 @@ static Aml *reims_bt_uart_dsm(void)
 
 /*
  * In the port's node, the region over the library's method registers; and
- * the controller's node, Device (BLTH) with _ADR 0 and its _DSM,
+ * the controller's node, Device (BLTH) with _ADR 0, its _CID and its _DSM,
  * holding per method a stub that stores its argument count, its arguments
  * and its name there, in that order, through the port's node (^^<field>: a
  * method's own scope is the method, whose parent is BLTH, whose parent is
@@ -586,7 +588,7 @@ static Aml *reims_bt_uart_dsm(void)
  */
 static void reims_bt_uart_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 {
-    Aml *field, *child, *method;
+    Aml *field, *child, *cid, *method;
     size_t i;
     int a;
 
@@ -615,6 +617,8 @@ static void reims_bt_uart_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 
     child = aml_device(REIMS_BT_ACPI_CHILD);
     aml_append(child, aml_name_decl("_ADR", aml_int(0)));
+    cid = aml_string(REIMS_BT_ACPI_CHILD_COMPATIBLE);
+    aml_append(child, aml_name_decl("_CID", cid));
     aml_append(child, reims_bt_uart_dsm());
     for (i = 0; i < ARRAY_SIZE(reims_bt_acpi_methods); i++) {
         const ReimsBtAcpiMethod *m = &reims_bt_acpi_methods[i];
