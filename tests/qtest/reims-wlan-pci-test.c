@@ -8,6 +8,9 @@
  * Its config space: the capabilities end below the library's method
  * registers, 0xe8 to 0xff, which read zero.
  *
+ * Its PCI Express capability: an endpoint's on a PCIe bus, first in the
+ * capability list, and none on a conventional bus.
+ *
  * Its ACPI node: Device (ARPT) under its root port's node, in place of QEMU's
  * S<devfn>, holding _ADR and a PCI_Config region over the method registers,
  * and defining in the port's node the stubs DPWR and DISO, which return their
@@ -170,8 +173,8 @@ static void test_config_space(void)
         g_assert_cmphex(offset, >=, PCI_STD_HEADER_SIZEOF);
         g_assert_cmphex(offset + size, <=, WLAN_METHOD_REGS);
     }
-    /* PM and MSI; the device sets no QEMU_PCI_CAP_EXPRESS, so no PCIe one. */
-    g_assert_cmpint(n, ==, 2);
+    /* PM, MSI and PCIe: q35's root complex is a PCIe bus. */
+    g_assert_cmpint(n, ==, 3);
 
     for (reg = WLAN_METHOD_REGS; reg < WLAN_METHOD_REGS_END; reg += 4) {
         g_assert_cmphex(qpci_config_readl(dev, reg), ==, 0);
@@ -179,6 +182,92 @@ static void test_config_space(void)
         g_assert_cmphex(qpci_config_readl(dev, reg), ==, 0);
     }
 
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(qts);
+}
+
+/* The device's capability list holds the offsets of want, 0-ended, in order. */
+static void assert_capability_list(QPCIDevice *dev, const uint8_t *want)
+{
+    uint8_t offset = qpci_config_readb(dev, PCI_CAPABILITY_LIST);
+    int i;
+
+    for (i = 0; want[i]; i++) {
+        g_assert_cmphex(offset, ==, want[i]);
+        offset = qpci_config_readb(dev, offset + PCI_CAP_LIST_NEXT);
+    }
+    g_assert_cmphex(offset, ==, 0);
+}
+
+/* The Device/Port type of the device's PCI Express capability at exp. */
+static uint16_t pcie_type(QPCIDevice *dev, uint8_t exp)
+{
+    return (qpci_config_readw(dev, exp + PCI_EXP_FLAGS) &
+            PCI_EXP_FLAGS_TYPE) >> 4;
+}
+
+/*
+ * Behind a root port the device has the PCI Express capability of an
+ * endpoint at 0xac, and on q35's root complex that of an integrated
+ * endpoint, the list running 0xac, 0x58, 0x48 on both; on a conventional bus
+ * it has none, the list running 0x58, 0x48.
+ */
+static void test_pcie(void)
+{
+    static const uint8_t express[] = { 0xac, 0x58, 0x48, 0 };
+    static const uint8_t conventional[] = { 0x58, 0x48, 0 };
+    QTestState *qts;
+    QPCIBus *bus;
+    QPCIDevice *port, *dev;
+
+    if (!qtest_has_device(WLAN_DEVICE) ||
+        !qtest_has_device("pcie-root-port") || !qtest_has_machine("pc")) {
+        g_test_skip("the device, a root port or the pc machine is not built");
+        return;
+    }
+
+    /* Behind a root port, whose secondary bus the test numbers 1. */
+    qts = qtest_init("-M q35 -nodefaults "
+                     "-device pcie-root-port,id=rp,bus=pcie.0,addr=1c.0,"
+                     "chassis=9,slot=9 "
+                     "-device " WLAN_DEVICE ",bus=rp,"
+                     "x-device-id=0x1234,x-chip-id=0x4364");
+    bus = qpci_new_pc(qts, NULL);
+    port = qpci_device_find(bus, QPCI_DEVFN(WLAN_SLOT, 0));
+    g_assert(port);
+    qpci_config_writeb(port, PCI_SECONDARY_BUS, 1);
+    qpci_config_writeb(port, PCI_SUBORDINATE_BUS, 1);
+    /* Bus 1, device 0, function 0: libqos puts devfn's high bits in the bus. */
+    dev = qpci_device_find(bus, 1 << 8);
+    g_assert(dev);
+    assert_capability_list(dev, express);
+    g_assert_cmphex(find_capability(dev, PCI_CAP_ID_EXP), ==, 0xac);
+    g_assert_cmphex(pcie_type(dev, 0xac), ==, PCI_EXP_TYPE_ENDPOINT);
+    g_free(dev);
+    g_free(port);
+    qpci_free_pc(bus);
+    qtest_quit(qts);
+
+    /* On the root complex. */
+    qts = qtest_init(WLAN_ARGS);
+    bus = qpci_new_pc(qts, NULL);
+    dev = qpci_device_find(bus, QPCI_DEVFN(WLAN_SLOT, 0));
+    g_assert(dev);
+    assert_capability_list(dev, express);
+    g_assert_cmphex(pcie_type(dev, 0xac), ==, PCI_EXP_TYPE_RC_END);
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(qts);
+
+    /* On the pc machine's conventional PCI bus. */
+    qts = qtest_init("-M pc -nodefaults -device " WLAN_DEVICE ",addr=04.0,"
+                     "x-device-id=0x1234,x-chip-id=0x4364");
+    bus = qpci_new_pc(qts, NULL);
+    dev = qpci_device_find(bus, QPCI_DEVFN(4, 0));
+    g_assert(dev);
+    assert_capability_list(dev, conventional);
+    g_assert_cmphex(find_capability(dev, PCI_CAP_ID_EXP), ==, 0);
     g_free(dev);
     qpci_free_pc(bus);
     qtest_quit(qts);
@@ -367,6 +456,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/reims-wlan-pci/power-management", test_power_management);
     qtest_add_func("/reims-wlan-pci/config-space", test_config_space);
+    qtest_add_func("/reims-wlan-pci/pcie", test_pcie);
     qtest_add_func("/reims-wlan-pci/acpi-name", test_acpi_name);
     return g_test_run();
 }
