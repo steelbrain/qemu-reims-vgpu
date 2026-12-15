@@ -19,8 +19,10 @@
  *    at its byte, the first of its 4: its other three read 0 and drop
  *    writes, so a byte access there reads no FIFO and writes no register.
  *    The other registers are 32 bits wide, and an access of fewer bytes
- *    reads or writes those bytes of them alone. Which offsets the guest read
- *    and wrote is logged with the library's counts.
+ *    reads or writes those bytes of them alone. Which register slots the
+ *    guest read and wrote since the last time is logged with the library's
+ *    counts, at most REIMS_BT_LOGGED_SLOTS slots of each, then how many
+ *    more.
  *  - The 16550 core's line is an internal character device of this file's,
  *    chardev-reims-bt: what the guest's driver transmits goes to the library
  *    (rvg_bluetooth_device_write), and the controller's bytes come back from
@@ -162,6 +164,9 @@ static const ReimsBtAcpiMethod reims_bt_acpi_methods[] = {
 /* The register slots of BAR 0 whose accesses are counted. */
 #define REIMS_BT_SLOTS (REIMS_BT_REGISTERS_SIZE / 4)
 
+/* The most slots of each kind, read and written, one log line names. */
+#define REIMS_BT_LOGGED_SLOTS 16
+
 struct ReimsBtChardev {
     Chardev parent_obj;
 
@@ -181,7 +186,7 @@ struct ReimsBtUartState {
 
     uint32_t htx;
     uint32_t private_block[REIMS_BT_PRIVATE_SIZE / 4];
-    /* The guest's reads and writes of each register slot. */
+    /* The guest's reads and writes of each register slot since the last log. */
     uint32_t reads[REIMS_BT_SLOTS];
     uint32_t writes[REIMS_BT_SLOTS];
     bool accessed;
@@ -430,29 +435,50 @@ static const MemoryRegionOps reims_bt_registers_ops = {
     },
 };
 
+/*
+ * The slots of counts that are not 0, each with its count, at most
+ * REIMS_BT_LOGGED_SLOTS of them and then how many more, or " none"; the
+ * counts back to 0.
+ */
+static void reims_bt_slots(GString *out, uint32_t *counts)
+{
+    unsigned named = 0, more = 0;
+    int i;
+
+    for (i = 0; i < REIMS_BT_SLOTS; i++) {
+        if (!counts[i]) {
+            continue;
+        }
+        if (named < REIMS_BT_LOGGED_SLOTS) {
+            g_string_append_printf(out, " 0x%03x x%u", i * 4, counts[i]);
+            named++;
+        } else {
+            more++;
+        }
+        counts[i] = 0;
+    }
+    if (more) {
+        g_string_append_printf(out, " and %u more", more);
+    }
+    if (!named) {
+        g_string_append(out, " none");
+    }
+}
+
 /* The register slots the guest read and wrote since the last time, if any. */
 static void reims_bt_log_accesses(ReimsBtUartState *s)
 {
     g_autoptr(GString) reads = g_string_new(NULL);
     g_autoptr(GString) writes = g_string_new(NULL);
-    int i;
 
     if (!s->accessed) {
         return;
     }
     s->accessed = false;
-    for (i = 0; i < REIMS_BT_SLOTS; i++) {
-        if (s->reads[i]) {
-            g_string_append_printf(reads, " 0x%03x x%u", i * 4, s->reads[i]);
-        }
-        if (s->writes[i]) {
-            g_string_append_printf(writes, " 0x%03x x%u", i * 4,
-                                   s->writes[i]);
-        }
-    }
+    reims_bt_slots(reads, s->reads);
+    reims_bt_slots(writes, s->writes);
     info_report("%s: registers read:%s; written:%s", TYPE_REIMS_BT_UART,
-                reads->len ? reads->str : " none",
-                writes->len ? writes->str : " none");
+                reads->str, writes->str);
 }
 
 static void reims_bt_write_counts(ReimsBtUartState *s)
