@@ -169,7 +169,8 @@ static void test_config_space(void)
         g_assert_cmphex(offset, >=, PCI_STD_HEADER_SIZEOF);
         g_assert_cmphex(offset + size, <=, WLAN_METHOD_REGS);
     }
-    g_assert_cmpint(n, ==, 3);
+    /* PM and MSI; the device sets no QEMU_PCI_CAP_EXPRESS, so no PCIe one. */
+    g_assert_cmpint(n, ==, 2);
 
     for (reg = WLAN_METHOD_REGS; reg < WLAN_METHOD_REGS_END; reg += 4) {
         g_assert_cmphex(qpci_config_readl(dev, reg), ==, 0);
