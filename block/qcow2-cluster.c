@@ -1017,7 +1017,7 @@ fail:
      * handled.
      */
     if (ret == 0) {
-        qcow2_cache_depends_on_flush(s->l2_table_cache);
+        qcow2_cache_depends_on_flush(bs, s->l2_table_cache);
     }
 
     qemu_vfree(start_buffer);
@@ -2459,7 +2459,7 @@ expand_zero_clusters_in_l1(BlockDriverState *bs, uint64_t *l1_table,
             if (is_active_l1) {
                 if (l2_dirty) {
                     qcow2_cache_entry_mark_dirty(s->l2_table_cache, l2_slice);
-                    qcow2_cache_depends_on_flush(s->l2_table_cache);
+                    qcow2_cache_depends_on_flush(bs, s->l2_table_cache);
                 }
                 qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
             } else {

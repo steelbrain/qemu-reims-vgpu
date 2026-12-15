@@ -41,6 +41,14 @@ struct Qcow2Cache {
     int                     size;
     int                     table_size;
     bool                    depends_on_flush;
+    /*
+     * bs->file->bs->write_gen when this cache's dependency (depends or
+     * depends_on_flush) was last set: every write the dirty entries depend
+     * on had completed by then.
+     */
+    unsigned int            dep_gen;
+    /* bs->file->bs->write_gen after this cache's last entry write */
+    unsigned int            written_gen;
     void                   *table_array;
     uint64_t                lru_counter;
     uint64_t                cache_clean_lru_counter;
@@ -179,6 +187,70 @@ qcow2_cache_flush_dependency(BlockDriverState *bs, Qcow2Cache *c)
     return 0;
 }
 
+static bool qcow2_cache_has_dirty(Qcow2Cache *c)
+{
+    int i;
+
+    for (i = 0; i < c->size; i++) {
+        if (c->entries[i].dirty && c->entries[i].offset) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The writes the L2 table cache's dirty entries depend on, and nothing else,
+ * decide when those entries may be written: the refcount blocks written for
+ * them, and the data, zero and COW writes of every request linked into them.
+ * The cache's dependency is satisfied when a flush of the file that began
+ * after all of those writes had completed has completed successfully.
+ * bdrv_co_flush() sets flushed_gen to the write_gen it read when it began,
+ * only once it and its children's flushes succeed, and write_gen rises as
+ * each write completes; so flushed_gen reaching a generation means every
+ * write completed by then is on stable storage.
+ *
+ * Returns QCOW2_DEP_NONE when @c has no dependency; QCOW2_DEP_COVERED when a
+ * completed flush already satisfies it; QCOW2_DEP_FLUSH when it is the L2
+ * table cache depending on a flush, or on a refcount cache that depends on
+ * nothing itself, with no external data file, so that writing the refcount
+ * cache and flushing the file (with s->lock dropped) satisfies it; and
+ * QCOW2_DEP_LOCKED for every other state, which keeps the dependency flush
+ * under s->lock as it was.
+ */
+Qcow2DepState qcow2_cache_dependency_state(BlockDriverState *bs, Qcow2Cache *c)
+{
+    BDRVQcow2State *s = bs->opaque;
+    unsigned int flushed = bs->file->bs->flushed_gen;
+    Qcow2Cache *d = c->depends;
+
+    if (!d && !c->depends_on_flush) {
+        return QCOW2_DEP_NONE;
+    }
+    if (c != s->l2_table_cache || has_data_file(bs) ||
+        (d && (d != s->refcount_block_cache || d->depends ||
+               d->depends_on_flush))) {
+        return QCOW2_DEP_LOCKED;
+    }
+    if ((int)(flushed - c->dep_gen) >= 0 &&
+        (!d || (!qcow2_cache_has_dirty(d) &&
+                (int)(flushed - d->written_gen) >= 0))) {
+        return QCOW2_DEP_COVERED;
+    }
+    return QCOW2_DEP_FLUSH;
+}
+
+/*
+ * In state QCOW2_DEP_FLUSH, write the dirty entries of the cache @c depends
+ * on (the refcount cache, which depends on nothing itself), with no flush:
+ * the flush that follows, with s->lock dropped, then covers them.
+ */
+int qcow2_cache_write_dependency(BlockDriverState *bs, Qcow2Cache *c)
+{
+    assert(qcow2_cache_dependency_state(bs, c) == QCOW2_DEP_FLUSH);
+    return c->depends ? qcow2_cache_write(bs, c->depends) : 0;
+}
+
 static int GRAPH_RDLOCK
 qcow2_cache_entry_flush(BlockDriverState *bs, Qcow2Cache *c, int i)
 {
@@ -192,7 +264,23 @@ qcow2_cache_entry_flush(BlockDriverState *bs, Qcow2Cache *c, int i)
     trace_qcow2_cache_entry_flush(qemu_coroutine_self(),
                                   c == s->l2_table_cache, i);
 
-    if (c->depends) {
+    /*
+     * The same check on every path that writes an entry: flush-to-os, cache
+     * eviction in qcow2_cache_do_get() and every qcow2_cache_write() caller.
+     * A dependency a completed flush already satisfies needs no new one.
+     */
+    if ((c->depends || c->depends_on_flush) &&
+        qcow2_cache_dependency_state(bs, c) == QCOW2_DEP_COVERED) {
+        trace_qcow2_cache_dependency_covered(qemu_coroutine_self(),
+                                             c->dep_gen,
+                                             bs->file->bs->flushed_gen);
+        if (c->depends) {
+            c->depends->written_gen = bs->file->bs->flushed_gen;
+        }
+        c->dep_gen = bs->file->bs->flushed_gen;
+        c->depends = NULL;
+        c->depends_on_flush = false;
+    } else if (c->depends) {
         ret = qcow2_cache_flush_dependency(bs, c);
     } else if (c->depends_on_flush) {
         ret = bdrv_flush(bs->file->bs);
@@ -233,6 +321,7 @@ qcow2_cache_entry_flush(BlockDriverState *bs, Qcow2Cache *c, int i)
     }
 
     c->entries[i].dirty = false;
+    c->written_gen = qatomic_read(&bs->file->bs->write_gen);
 
     return 0;
 }
@@ -290,12 +379,14 @@ int qcow2_cache_set_dependency(BlockDriverState *bs, Qcow2Cache *c,
     }
 
     c->depends = dependency;
+    c->dep_gen = qatomic_read(&bs->file->bs->write_gen);
     return 0;
 }
 
-void qcow2_cache_depends_on_flush(Qcow2Cache *c)
+void qcow2_cache_depends_on_flush(BlockDriverState *bs, Qcow2Cache *c)
 {
     c->depends_on_flush = true;
+    c->dep_gen = qatomic_read(&bs->file->bs->write_gen);
 }
 
 int qcow2_cache_empty(BlockDriverState *bs, Qcow2Cache *c)

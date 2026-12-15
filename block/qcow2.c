@@ -4896,6 +4896,16 @@ qcow2_co_pwritev_compressed_task(BlockDriverState *bs,
     if (ret < 0) {
         goto fail;
     }
+
+    /*
+     * The compressed cluster's L2 entry was linked before its data was
+     * written. Raise the L2 cache's dependency to this write, so that the
+     * entry reaches the file only after a flush that covers the data, as the
+     * dependency flush made just before writing it did when the data was in.
+     */
+    qemu_co_mutex_lock(&s->lock);
+    qcow2_cache_depends_on_flush(bs, s->l2_table_cache);
+    qemu_co_mutex_unlock(&s->lock);
 success:
     ret = 0;
 fail:
@@ -5225,34 +5235,60 @@ static int GRAPH_RDLOCK qcow2_make_empty(BlockDriverState *bs)
     return ret;
 }
 
+/*
+ * How many times flush-to-os flushes the image file with s->lock dropped
+ * before it falls back to the dependency flush under s->lock.
+ */
+#define QCOW2_FLUSH_UNLOCKED_ROUNDS 4
+
+/*
+ * Writing the L2 table cache back needs its dependency satisfied first:
+ * every refcount block written for its dirty entries, and the data, zero
+ * and COW writes of every request linked into them, covered by a completed
+ * flush of the image file (qcow2_cache_dependency_state()). Making that
+ * flush under s->lock syncs everything written to the file since the last
+ * one, the guest's data included, while every other request waits for the
+ * lock. So while the dependency is one a refcount write and a file flush
+ * satisfy (QCOW2_DEP_FLUSH), write the refcount cache under s->lock, drop
+ * the lock and flush the file, then check again: a request linked while
+ * the lock was dropped raised the dependency's generation, and is covered
+ * only by a later flush, so the loop runs again. After
+ * QCOW2_FLUSH_UNLOCKED_ROUNDS flushes, or in any other state
+ * (QCOW2_DEP_LOCKED), the caches are written as they were, with the
+ * dependency flush under s->lock; with no dependency, or one already
+ * covered, they are written with no flush at all.
+ *
+ * Every L2 entry still reaches the file only after a completed flush covers
+ * everything it depends on; only the flushes that already cover it are not
+ * repeated under the lock.
+ */
 static coroutine_fn GRAPH_RDLOCK int qcow2_co_flush_to_os(BlockDriverState *bs)
 {
     BDRVQcow2State *s = bs->opaque;
-    int ret;
+    int round;
+    int ret = 0;
 
-    /*
-     * Flush the image file before taking s->lock. Writing the caches back
-     * below flushes bs->file first, under s->lock, where an L2 table depends
-     * on the refcount cache or on a flush after COW, which
-     * qcow2_alloc_cluster_link_l2() sets on allocating writes and on writes
-     * to a zero cluster that kept its offset. That flush syncs everything
-     * written to the file since the last one, the guest's data included,
-     * while every other request waits for s->lock. After this one it has
-     * only what was written since: bdrv_co_flush() skips the sync where no
-     * write to the node has finished since a successful flush began, and
-     * makes it where one has. Which writes are made, their order and every
-     * flush point stay as they were.
-     */
-    ret = bdrv_co_flush(bs->file->bs);
-    if (ret < 0) {
-        return ret;
+    for (round = 0;; round++) {
+        Qcow2DepState state;
+
+        qemu_co_mutex_lock(&s->lock);
+        state = qcow2_cache_dependency_state(bs, s->l2_table_cache);
+        trace_qcow2_flush_to_os_round(qemu_coroutine_self(), round, state);
+        if (state != QCOW2_DEP_FLUSH || round == QCOW2_FLUSH_UNLOCKED_ROUNDS) {
+            ret = qcow2_write_caches(bs);
+            qemu_co_mutex_unlock(&s->lock);
+            return ret;
+        }
+        ret = qcow2_cache_write_dependency(bs, s->l2_table_cache);
+        qemu_co_mutex_unlock(&s->lock);
+        if (ret < 0) {
+            return ret;
+        }
+        ret = bdrv_co_flush(bs->file->bs);
+        if (ret < 0) {
+            return ret;
+        }
     }
-
-    qemu_co_mutex_lock(&s->lock);
-    ret = qcow2_write_caches(bs);
-    qemu_co_mutex_unlock(&s->lock);
-
-    return ret;
 }
 
 static BlockMeasureInfo *qcow2_measure(QemuOpts *opts, BlockDriverState *in_bs,
