@@ -19,9 +19,13 @@
  *
  * Its ACPI node: Device (URT0) under PCI0 with _ADR 0x001E0000 at 1e.0, in
  * place of QEMU's SF0_, holding a PCI_Config region over the method
- * registers and Device (BLTH), with _ADR 0, which holds the serialized stubs
- * BTRS, BTPU and BTPD of no argument and BTRB and BTLP of one, each storing
- * its name through ^^MNAM.
+ * registers and Device (BLTH), with _ADR 0, a _CID of the string
+ * "apple-uart-blth", a _DSM of four arguments, not serialized, and the
+ * serialized stubs BTRS, BTPU and BTPD of no argument and BTRB and BTLP of
+ * one, each storing its name through ^^MNAM. For the device-properties UUID
+ * the _DSM answers function 0 with a buffer of 3 and any other function
+ * with the package of "compatible" and that string as a buffer, its NUL
+ * included; for any other UUID, a buffer of 0.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -319,6 +323,28 @@ static void test_acpi(void)
         0x08, '_', 'A', 'D', 'R', 0x0c, 0x00, 0x00, 0x1e, 0x00,
     };
     static const uint8_t child_adr[] = { 0x08, '_', 'A', 'D', 'R', 0x00 };
+    /* Name (_CID, "apple-uart-blth"), a String. */
+    static const uint8_t child_cid[] = {
+        0x08, '_', 'C', 'I', 'D', 0x0d, 'a', 'p', 'p', 'l', 'e', '-', 'u',
+        'a', 'r', 't', '-', 'b', 'l', 't', 'h', 0x00,
+    };
+    /* If (Arg0 == ToUUID (the device-properties UUID)). */
+    static const uint8_t dsm_uuid[] = {
+        0x93, 0x68, 0x11, 0x13, 0x0a, 0x10, 0xc6, 0xb7, 0xb5, 0xa0, 0x18,
+        0x13, 0x1c, 0x44, 0xb0, 0xc9, 0xfe, 0x69, 0x5e, 0xaf, 0x94, 0x9b,
+    };
+    /* If (Arg2 == 0) { Return (Buffer (One) { 0x03 }) }. */
+    static const uint8_t dsm_query[] = {
+        0x93, 0x6a, 0x00, 0xa4, 0x11, 0x03, 0x01, 0x03,
+    };
+    /* Return (Package (2) { "compatible", Buffer (16) { the string } }). */
+    static const uint8_t dsm_props[] = {
+        0xa4, 0x12, 0x22, 0x02, 0x0d, 'c', 'o', 'm', 'p', 'a', 't', 'i',
+        'b', 'l', 'e', 0x00, 0x11, 0x13, 0x0a, 0x10, 'a', 'p', 'p', 'l',
+        'e', '-', 'u', 'a', 'r', 't', '-', 'b', 'l', 't', 'h', 0x00,
+    };
+    /* Return (Buffer (One) { 0x00 }), the method's last term. */
+    static const uint8_t dsm_none[] = { 0xa4, 0x11, 0x03, 0x01, 0x00 };
     static const uint8_t region[] = {
         0x5b, 0x80, 'B', 'T', 'M', 'C', 0x02, 0x0a, BT_METHOD_REGS,
         0x0a, BT_METHOD_REGS_END - BT_METHOD_REGS,
@@ -379,6 +405,16 @@ static void test_acpi(void)
     g_assert_cmpint(child, >, port);
     g_assert_cmpuint(cend, <=, end);
     g_assert(!memcmp(dsdt + cbody, child_adr, sizeof(child_adr)));
+    g_assert(holds(dsdt, cbody, cend, child_cid, sizeof(child_cid)));
+    g_assert_cmpint(find_method(dsdt, cbody, cend, "_DSM", &mbody, &mend),
+                    ==, 0x04);
+    g_assert_cmpuint(mend, <=, cend);
+    g_assert(holds(dsdt, mbody, mend, dsm_uuid, sizeof(dsm_uuid)));
+    g_assert(holds(dsdt, mbody, mend, dsm_query, sizeof(dsm_query)));
+    g_assert(holds(dsdt, mbody, mend, dsm_props, sizeof(dsm_props)));
+    g_assert_cmpuint(mend, >=, mbody + sizeof(dsm_none));
+    g_assert(!memcmp(dsdt + mend - sizeof(dsm_none), dsm_none,
+                     sizeof(dsm_none)));
     for (i = 0; i < ARRAY_SIZE(stubs); i++) {
         g_assert_cmpint(find_method(dsdt, cbody, cend, stubs[i].name, &mbody,
                                     &mend), ==, stubs[i].flags);

@@ -39,8 +39,13 @@
  * matches the port by that name, and its Bluetooth family looks for the
  * controller's node at the port's node and address (00:1e.0 is where a VM
  * puts it). Beside _ADR the node holds a PCI_Config region over the method
- * registers, and a child, Device (BLTH) with _ADR 0, which defines the
- * methods the guest's Bluetooth family evaluates there
+ * registers, and a child, Device (BLTH) with _ADR 0 and the compatible ID
+ * "apple-uart-blth", after which the guest's driver for the port names its
+ * line (/dev/cu.BLTH, the line the guest's Bluetooth tools open; without
+ * the ID the line takes the port's name). The node presents the ID twice,
+ * as its _CID and as a "compatible" device property that its _DSM hands
+ * over (reims_bt_uart_dsm). The child also defines the methods the guest's
+ * Bluetooth family evaluates there
  * (reims_bt_acpi_methods). Each is a stub that reports its call to the
  * library through the region, as reims-wlan-pci's stubs do: the argument
  * count, the arguments, then the method's name, whose write the library
@@ -119,6 +124,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsBtChardev, CHARDEV_REIMS_BT)
 /* The name of the port's ACPI node, and of its controller's child node. */
 #define REIMS_BT_ACPI_NAME "URT0"
 #define REIMS_BT_ACPI_CHILD "BLTH"
+#define REIMS_BT_ACPI_CHILD_CID "apple-uart-blth"
+/* The UUID of the _DSM through which a node hands over device properties. */
+#define REIMS_BT_ACPI_PROPS_UUID "A0B5B7C6-1318-441C-B0C9-FE695EAF949B"
 
 /* A method of the controller's node: its name and its argument count. */
 typedef struct ReimsBtAcpiMethod {
@@ -542,11 +550,40 @@ static const char *reims_bt_uart_aml_name(AcpiDevAmlIf *adev)
 }
 
 /*
+ * Method (_DSM, 4) of the controller's node. For the device-properties UUID,
+ * function 0 answers a buffer of 3 (functions 0 and 1 are there), and any
+ * other function the properties, a package of names and values in turn:
+ * "compatible", and the compatible ID as a buffer, its NUL included. For
+ * any other UUID it answers a buffer of 0, no function.
+ */
+static Aml *reims_bt_uart_dsm(void)
+{
+    uint8_t functions[] = { 0x03 }, none[] = { 0x00 };
+    uint8_t cid[] = REIMS_BT_ACPI_CHILD_CID;
+    Aml *method, *uuid, *query, *props;
+
+    method = aml_method("_DSM", 4, AML_NOTSERIALIZED);
+    uuid = aml_if(aml_equal(aml_arg(0),
+                            aml_touuid(REIMS_BT_ACPI_PROPS_UUID)));
+    query = aml_if(aml_equal(aml_arg(2), aml_int(0)));
+    aml_append(query, aml_return(aml_buffer(sizeof(functions), functions)));
+    aml_append(uuid, query);
+    props = aml_package(2);
+    aml_append(props, aml_string("compatible"));
+    aml_append(props, aml_buffer(sizeof(cid), cid));
+    aml_append(uuid, aml_return(props));
+    aml_append(method, uuid);
+    aml_append(method, aml_return(aml_buffer(sizeof(none), none)));
+    return method;
+}
+
+/*
  * In the port's node, the region over the library's method registers; and
- * the controller's node, Device (BLTH) with _ADR 0, holding per method a
- * stub that stores its argument count, its arguments and its name there, in
- * that order, through the port's node (^^<field>: a method's own scope is
- * the method, whose parent is BLTH, whose parent is the port's node).
+ * the controller's node, Device (BLTH) with _ADR 0, its _CID and its _DSM,
+ * holding per method a stub that stores its argument count, its arguments
+ * and its name there, in that order, through the port's node (^^<field>: a
+ * method's own scope is the method, whose parent is BLTH, whose parent is
+ * the port's node).
  */
 static void reims_bt_uart_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 {
@@ -579,6 +616,9 @@ static void reims_bt_uart_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 
     child = aml_device(REIMS_BT_ACPI_CHILD);
     aml_append(child, aml_name_decl("_ADR", aml_int(0)));
+    aml_append(child, aml_name_decl("_CID",
+                                    aml_string(REIMS_BT_ACPI_CHILD_CID)));
+    aml_append(child, reims_bt_uart_dsm());
     for (i = 0; i < ARRAY_SIZE(reims_bt_acpi_methods); i++) {
         const ReimsBtAcpiMethod *m = &reims_bt_acpi_methods[i];
 
