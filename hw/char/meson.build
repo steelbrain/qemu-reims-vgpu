@@ -15,6 +15,10 @@ system_ss.add(when: 'CONFIG_SERIAL', if_true: files('serial.c'))
 system_ss.add(when: 'CONFIG_SERIAL_ISA', if_true: files('serial-isa.c'))
 system_ss.add(when: 'CONFIG_SERIAL_MM', if_true: files('serial-mm.c'))
 system_ss.add(when: 'CONFIG_SERIAL_PCI', if_true: files('serial-pci.c'))
+# reims-vgpu's Bluetooth controller model behind a serial port; reims-vgpu's
+# Bluetooth device is the controller.
+system_ss.add(when: [reims_vgpu, 'CONFIG_REIMS_BT_UART'],
+              if_true: files('reims-bt-uart.c'))
 system_ss.add(when: 'CONFIG_SERIAL_PCI_MULTI', if_true: files('serial-pci-multi.c'))
 system_ss.add(when: 'CONFIG_SHAKTI_UART', if_true: files('shakti_uart.c'))
 system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-serial-bus.c'))

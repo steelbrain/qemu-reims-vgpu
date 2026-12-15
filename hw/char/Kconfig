@@ -37,6 +37,12 @@ config SERIAL_PCI
     depends on PCI
     select SERIAL
 
+config REIMS_BT_UART
+    bool
+    default y if PCI_DEVICES
+    depends on REIMS_GRAPHICS && PCI
+    select SERIAL
+
 config SERIAL_PCI_MULTI
     bool
     default y if PCI_DEVICES
