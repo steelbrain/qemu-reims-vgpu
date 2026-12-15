@@ -28,6 +28,10 @@
  *    harness stops the VM), the library logs its counts: every request the
  *    guest's driver made of the firmware side, by name and count.
  *
+ * Its ACPI node, which QEMU builds for a device on a PCI bus under its bus's
+ * node, is named ARPT, a part of the chip's identity as its PCI IDs are, in
+ * place of QEMU's S<devfn>. The node holds _ADR alone.
+ *
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
  * have no default: realize refuses without them. The MAC is the mac
@@ -49,6 +53,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/pcie.h"
+#include "hw/acpi/acpi_aml_interface.h"
 #include <reims_vgpu.h>
 
 #define TYPE_REIMS_WLAN_PCI "reims-wlan-pci"
@@ -58,6 +63,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
 #define REIMS_WLAN_PM_OFFSET 0x48
 #define REIMS_WLAN_MSI_OFFSET 0x58
 #define REIMS_WLAN_EXP_OFFSET 0xac
+
+/* The name of the device's ACPI node (AcpiDevAmlIfClass's dev_aml_name). */
+#define REIMS_WLAN_ACPI_NAME "ARPT"
 
 /* How often the library logs its counts. */
 #define REIMS_WLAN_COUNTS_MS (60 * 1000)
@@ -349,6 +357,11 @@ static void reims_wlan_pci_reset(Object *obj, ResetType type)
     pci_set_irq(dev, 0);
 }
 
+static const char *reims_wlan_pci_aml_name(AcpiDevAmlIf *adev)
+{
+    return REIMS_WLAN_ACPI_NAME;
+}
+
 static const VMStateDescription vmstate_reims_wlan_pci = {
     .name = TYPE_REIMS_WLAN_PCI,
     .unmigratable = 1,
@@ -369,8 +382,10 @@ static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *pci = PCI_DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
+    AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
 
     rc->phases.hold = reims_wlan_pci_reset;
+    adevc->dev_aml_name = reims_wlan_pci_aml_name;
     dc->desc = "reims-vgpu Wi-Fi chip model";
     dc->vmsd = &vmstate_reims_wlan_pci;
     dc->hotpluggable = false;
@@ -396,6 +411,7 @@ static const TypeInfo reims_wlan_pci_types[] = {
         .interfaces = (const InterfaceInfo[]) {
             { INTERFACE_PCIE_DEVICE },
             { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+            { TYPE_ACPI_DEV_AML_IF },
             { },
         },
     },
