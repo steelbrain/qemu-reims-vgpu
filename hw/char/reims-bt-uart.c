@@ -15,8 +15,12 @@
  *    (0x7c to 0xfc); and the low-power port's private block (0x200 to 0x2ff),
  *    whose writes read back and whose last register, the capabilities, says
  *    a UART with no DMA engine. Every other offset reads 0 and drops writes.
- *    Which offsets the guest read and wrote is logged with the library's
- *    counts.
+ *    An access is of 1 to 4 bytes, naturally aligned. A 16550 register acts
+ *    at its byte, the first of its 4: its other three read 0 and drop
+ *    writes, so a byte access there reads no FIFO and writes no register.
+ *    The other registers are 32 bits wide, and an access of fewer bytes
+ *    reads or writes those bytes of them alone. Which offsets the guest read
+ *    and wrote is logged with the library's counts.
  *  - The 16550 core's line is an internal character device of this file's,
  *    chardev-reims-bt: what the guest's driver transmits goes to the library
  *    (rvg_bluetooth_device_write), and the controller's bytes come back from
@@ -260,20 +264,20 @@ static void reims_bt_chardev_class_init(ObjectClass *oc, const void *data)
     cc->chr_ioctl = reims_bt_chr_ioctl;
 }
 
-static uint64_t reims_bt_registers_read(void *opaque, hwaddr addr,
-                                        unsigned size)
+/* The bytes of an access of size bytes at byte lane of a 32-bit register. */
+static uint32_t reims_bt_lanes(unsigned lane, unsigned size)
 {
-    ReimsBtUartState *s = opaque;
-    SerialState *u = &s->serial;
-    uint64_t v = 0;
+    uint32_t bytes = size >= 4 ? UINT32_MAX : (1u << (size * 8)) - 1;
 
-    if (addr < REIMS_BT_REGISTERS_SIZE) {
-        s->reads[addr >> 2]++;
-        s->accessed = true;
-    }
-    if (addr < REIMS_BT_16550_END) {
-        return serial_io_ops.read(u, addr >> 2, 1);
-    }
+    return bytes << (lane * 8);
+}
+
+/* A 32-bit register's value, at its aligned offset addr. */
+static uint32_t reims_bt_register(ReimsBtUartState *s, hwaddr addr)
+{
+    SerialState *u = &s->serial;
+    uint32_t v = 0;
+
     switch (addr) {
     case REIMS_BT_USR:
         v = (1 << 1) | (1 << 2);
@@ -313,6 +317,24 @@ static uint64_t reims_bt_registers_read(void *opaque, hwaddr addr,
     return v;
 }
 
+static uint64_t reims_bt_registers_read(void *opaque, hwaddr addr,
+                                        unsigned size)
+{
+    ReimsBtUartState *s = opaque;
+    hwaddr reg = addr & ~3;
+    unsigned lane = addr & 3;
+
+    if (addr < REIMS_BT_REGISTERS_SIZE) {
+        s->reads[addr >> 2]++;
+        s->accessed = true;
+    }
+    if (reg < REIMS_BT_16550_END) {
+        return lane ? 0 : serial_io_ops.read(&s->serial, reg >> 2, 1);
+    }
+    return (reims_bt_register(s, reg) & reims_bt_lanes(lane, size)) >>
+           (lane * 8);
+}
+
 /*
  * The UART's own reset (the software reset register's bit 0): the 16550's
  * registers back to the values the serial core's reset gives them, written
@@ -347,16 +369,26 @@ static void reims_bt_registers_write(void *opaque, hwaddr addr,
 {
     ReimsBtUartState *s = opaque;
     SerialState *u = &s->serial;
+    hwaddr reg = addr & ~3;
+    unsigned lane = addr & 3;
+    uint32_t mask = reims_bt_lanes(lane, size);
 
     if (addr < REIMS_BT_REGISTERS_SIZE) {
         s->writes[addr >> 2]++;
         s->accessed = true;
     }
-    if (addr < REIMS_BT_16550_END) {
-        serial_io_ops.write(u, addr >> 2, value & 0xff, 1);
+    if (reg < REIMS_BT_16550_END) {
+        if (!lane) {
+            serial_io_ops.write(u, reg >> 2, value & 0xff, 1);
+        }
         return;
     }
-    switch (addr) {
+    /*
+     * The written bytes in place, the others 0: the SRR and HTX act on their
+     * low byte alone, and the private block keeps the bytes written.
+     */
+    value = (value << (lane * 8)) & mask;
+    switch (reg) {
     case REIMS_BT_SRR:
         if (value & 1) {
             reims_bt_uart_soft_reset(s);
@@ -370,11 +402,15 @@ static void reims_bt_registers_write(void *opaque, hwaddr addr,
         }
         break;
     case REIMS_BT_HTX:
-        s->htx = value & 1;
+        if (mask & 1) {
+            s->htx = value & 1;
+        }
         break;
     default:
-        if (addr >= REIMS_BT_PRIVATE && addr < REIMS_BT_CAPS) {
-            s->private_block[(addr - REIMS_BT_PRIVATE) >> 2] = value;
+        if (reg >= REIMS_BT_PRIVATE && reg < REIMS_BT_CAPS) {
+            uint32_t *word = &s->private_block[(reg - REIMS_BT_PRIVATE) >> 2];
+
+            *word = (*word & ~mask) | value;
         }
         break;
     }
@@ -389,7 +425,7 @@ static const MemoryRegionOps reims_bt_registers_ops = {
         .max_access_size = 4,
     },
     .impl = {
-        .min_access_size = 4,
+        .min_access_size = 1,
         .max_access_size = 4,
     },
 };

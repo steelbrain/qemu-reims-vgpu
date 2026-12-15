@@ -33,6 +33,10 @@
  * the package of "compatible" and that string as a buffer, its NUL included;
  * for any other UUID, a buffer of 0.
  *
+ * Its byte lanes: a 16550 register acts at its first byte alone, the other
+ * three reading 0 and dropping writes, so a byte read there pops no FIFO;
+ * the other registers read and write the bytes accessed.
+ *
  * Its reset at its bus's: a bridge's secondary bus reset puts the 16550's
  * registers back as the machine's reset does, and empties the FIFOs.
  *
@@ -526,6 +530,71 @@ static void test_acpi(void)
     qtest_quit(qts);
 }
 
+/*
+ * A byte or word access to a 16550 register past its first byte reads 0 and
+ * writes nothing, a FIFO's byte included; the other registers' bytes read
+ * and write alone, and the UART's reset and halt-TX act at their low byte
+ * alone.
+ */
+static void test_byte_lanes(void)
+{
+    static const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+    static const uint8_t complete[] = {
+        0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00,
+    };
+    BtPort p;
+    int lane;
+
+    if (!bt_port_open(&p)) {
+        return;
+    }
+    qpci_io_writel(p.dev, p.bar, BT_SCR, 0x5a);
+    for (lane = 1; lane < 4; lane++) {
+        qpci_io_writeb(p.dev, p.bar, BT_SCR + lane, 0x77);
+        g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_SCR + lane), ==, 0);
+    }
+    g_assert_cmphex(qpci_io_readw(p.dev, p.bar, BT_SCR + 2), ==, 0);
+    g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_SCR), ==, 0x5a);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_SCR), ==, 0x5a);
+
+    /* A byte read past RBR's first pops nothing. */
+    bt_send(&p, reset, sizeof(reset));
+    for (lane = 1; lane < 4; lane++) {
+        g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_RBR + lane), ==, 0);
+    }
+    g_assert_cmphex(qpci_io_readw(p.dev, p.bar, BT_RBR + 2), ==, 0);
+    bt_expect(&p, complete, sizeof(complete));
+
+    g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_CTR), ==, 0x10);
+    g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_CTR + 3), ==, 0x44);
+    g_assert_cmphex(qpci_io_readw(p.dev, p.bar, BT_CTR + 2), ==, 0x4457);
+    g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_CAPS + 1), ==, 0x01);
+
+    qpci_io_writel(p.dev, p.bar, BT_PRIVATE + 8, 0x11223344);
+    qpci_io_writeb(p.dev, p.bar, BT_PRIVATE + 9, 0xaa);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_PRIVATE + 8), ==,
+                    0x1122aa44);
+    qpci_io_writew(p.dev, p.bar, BT_PRIVATE + 10, 0xbbcc);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_PRIVATE + 8), ==,
+                    0xbbccaa44);
+    g_assert_cmphex(qpci_io_readb(p.dev, p.bar, BT_PRIVATE + 9), ==, 0xaa);
+    g_assert_cmphex(qpci_io_readw(p.dev, p.bar, BT_PRIVATE + 10), ==,
+                    0xbbcc);
+
+    qpci_io_writeb(p.dev, p.bar, BT_HTX + 1, 0x01);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_HTX), ==, 0);
+    qpci_io_writeb(p.dev, p.bar, BT_HTX, 0x01);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_HTX), ==, 1);
+
+    /* The UART's reset by its low byte alone. */
+    qpci_io_writeb(p.dev, p.bar, BT_SRR + 1, 0x01);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_SCR), ==, 0x5a);
+    qpci_io_writeb(p.dev, p.bar, BT_SRR, 0x01);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_SCR), ==, 0);
+    g_assert_cmphex(qpci_io_readl(p.dev, p.bar, BT_HTX), ==, 0);
+    bt_port_close(&p);
+}
+
 /* Config space through the host bridge's ports, on any bus. */
 static uint32_t cfg_address(int bus, int devfn, int offset)
 {
@@ -681,6 +750,7 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-bt-uart/fcfe", test_fcfe);
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
     qtest_add_func("/reims-bt-uart/pci0-adr", test_pci0_adr);
+    qtest_add_func("/reims-bt-uart/byte-lanes", test_byte_lanes);
     qtest_add_func("/reims-bt-uart/bus-reset", test_bus_reset);
     qtest_add_func("/reims-bt-uart/one-per-bus", test_one_per_bus);
     return g_test_run();
