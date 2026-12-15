@@ -30,13 +30,16 @@
  *
  * Its ACPI node, which QEMU builds for a device on a PCI bus under its bus's
  * node, is named ARPT, a part of the chip's identity as its PCI IDs are, in
- * place of QEMU's S<devfn>. Beside _ADR it holds the methods a guest's driver
- * looks up there (reims_wlan_acpi_methods), each a stub that reports its call
- * to the library through the config registers RVG_WIRELESS_CONFIG_METHOD_*:
- * the argument count, the arguments, then the method's name, whose write the
- * library counts by name and arguments. A stub does nothing else, and returns
- * nothing. Those registers keep none of the writes, which QEMU passes on all
- * the same: a read of them returns 0, before a call and after it.
+ * place of QEMU's S<devfn>. Beside _ADR it holds a PCI_Config region over the
+ * config registers RVG_WIRELESS_CONFIG_METHOD_*, and it defines, in its
+ * parent's scope (^NAME: the node of the port the chip sits behind), the
+ * methods a guest's driver looks up on that port (reims_wlan_acpi_methods).
+ * Each is a stub that reports its call to the library through the region:
+ * the argument count, the arguments, the value it returns if it returns one,
+ * then the method's name, whose write the library counts by name, arguments
+ * and returned value. A stub that echoes returns its argument; a stub does
+ * nothing else. Those registers keep none of the writes, which QEMU passes on
+ * all the same: a read of them returns 0, before a call and after it.
  *
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
@@ -74,17 +77,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
 /* The name of the device's ACPI node (AcpiDevAmlIfClass's dev_aml_name). */
 #define REIMS_WLAN_ACPI_NAME "ARPT"
 
-/* A method of the node: its name and its argument count. */
+/*
+ * A method of the port's node: its name, its argument count, and whether it
+ * returns its argument (the guest's driver reads back what it set).
+ */
 typedef struct ReimsWlanAcpiMethod {
     const char *name;
     int args;
+    bool echo;
 } ReimsWlanAcpiMethod;
 
-/* The methods the node holds, each a stub that reports its calls. */
+/* The methods defined on the port's node: stubs that report their calls. */
 static const ReimsWlanAcpiMethod reims_wlan_acpi_methods[] = {
-    { "DPWR", 1 },
-    { "DISO", 1 },
-    { "DWAK", 0 },
+    { "DPWR", 1, true },
+    { "DISO", 1, true },
+    { "DWAK", 0, false },
 };
 
 /* How often the library logs its counts. */
@@ -387,9 +394,11 @@ static const char *reims_wlan_pci_aml_name(AcpiDevAmlIf *adev)
 }
 
 /*
- * The node's methods: a PCI_Config region over the library's method registers,
- * and per method a stub that stores its argument count, its arguments and its
- * name there, in that order.
+ * The node's region over the library's method registers, and per method a
+ * stub, defined in the parent's scope, that stores its argument count, its
+ * arguments, the value it returns if it echoes, and its name there, in that
+ * order, through the node's path from the parent (^ARPT.<field>: a method's
+ * own scope is the method, whose parent is the port's node).
  */
 static void reims_wlan_pci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 {
@@ -399,9 +408,11 @@ static void reims_wlan_pci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 
     QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_ARGS !=
                       RVG_WIRELESS_CONFIG_METHOD_ARGC + 4);
-    QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_NAME !=
+    QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_RET !=
                       RVG_WIRELESS_CONFIG_METHOD_ARGS +
                       4 * RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS);
+    QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_NAME !=
+                      RVG_WIRELESS_CONFIG_METHOD_RET + 4);
     aml_append(scope, aml_operation_region("WLMC", AML_PCI_CONFIG,
                       aml_int(RVG_WIRELESS_CONFIG_METHOD_ARGC),
                       RVG_WIRELESS_CONFIG_METHOD_NAME + 4 -
@@ -414,21 +425,38 @@ static void reims_wlan_pci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
         snprintf(arg, sizeof(arg), "MAR%d", a);
         aml_append(field, aml_named_field(arg, 32));
     }
+    aml_append(field, aml_named_field("MRET", 32));
     aml_append(field, aml_named_field("MNAM", 32));
     aml_append(scope, field);
 
     for (i = 0; i < ARRAY_SIZE(reims_wlan_acpi_methods); i++) {
         const ReimsWlanAcpiMethod *m = &reims_wlan_acpi_methods[i];
+        char name[6];
 
         assert(strlen(m->name) == 4 &&
                m->args <= RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS);
-        method = aml_method(m->name, m->args, AML_SERIALIZED);
-        aml_append(method, aml_store(aml_int(m->args), aml_name("MARC")));
+        assert(!m->echo || m->args == 1);
+        snprintf(name, sizeof(name), "^%s", m->name);
+        method = aml_method(name, m->args, AML_SERIALIZED);
+        aml_append(method, aml_store(aml_int(m->args),
+                                     aml_name("^%s.MARC",
+                                              REIMS_WLAN_ACPI_NAME)));
         for (a = 0; a < m->args; a++) {
-            aml_append(method, aml_store(aml_arg(a), aml_name("MAR%d", a)));
+            aml_append(method, aml_store(aml_arg(a),
+                                         aml_name("^%s.MAR%d",
+                                                  REIMS_WLAN_ACPI_NAME, a)));
+        }
+        if (m->echo) {
+            aml_append(method, aml_store(aml_arg(0),
+                                         aml_name("^%s.MRET",
+                                                  REIMS_WLAN_ACPI_NAME)));
         }
         aml_append(method, aml_store(aml_int(ldl_le_p(m->name)),
-                                     aml_name("MNAM")));
+                                     aml_name("^%s.MNAM",
+                                              REIMS_WLAN_ACPI_NAME)));
+        if (m->echo) {
+            aml_append(method, aml_return(aml_arg(0)));
+        }
         aml_append(scope, method);
     }
 }

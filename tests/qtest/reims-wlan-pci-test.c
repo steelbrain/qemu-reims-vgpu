@@ -9,8 +9,9 @@
  * registers, 0xe8 to 0xff, which read zero.
  *
  * Its ACPI node: Device (ARPT) under its root port's node, in place of QEMU's
- * S<devfn>, holding _ADR, a PCI_Config region over the method registers, and
- * the stubs DPWR, DISO and DWAK.
+ * S<devfn>, holding _ADR and a PCI_Config region over the method registers,
+ * and defining in the port's node the stubs DPWR and DISO, which return their
+ * argument, and DWAK.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -223,21 +224,26 @@ static int find_device(const uint8_t *aml, uint32_t len, const char *name,
 }
 
 /*
- * Method (NAME) between start and end: its MethodFlags byte (its argument
- * count, and 0x08 where it is serialized), or -1 where there is none.
+ * Method (NAME) between start and end, NAME as its NameString's bytes (a
+ * parent prefix included): its MethodFlags byte (its argument count, and
+ * 0x08 where it is serialized), or -1 where there is none; in *body the
+ * offset of its terms and in *mend the offset its package ends at.
  */
 static int find_method(const uint8_t *aml, uint32_t start, uint32_t end,
-                       const char *name)
+                       const char *name, uint32_t *body, uint32_t *mend)
 {
-    uint32_t i;
+    size_t n = strlen(name);
+    uint32_t i, pkg;
     int size;
 
-    for (i = start; i + 7 <= end; i++) {
+    for (i = start; i + 3 + n <= end; i++) {
         if (aml[i] == 0x14) {
-            pkg_length(aml + i + 1, &size);
-            if (i + 1 + size + 5 <= end &&
-                !memcmp(aml + i + 1 + size, name, 4)) {
-                return aml[i + 1 + size + 4];
+            pkg = pkg_length(aml + i + 1, &size);
+            if (i + 1 + size + n + 1 <= end &&
+                !memcmp(aml + i + 1 + size, name, n)) {
+                *body = i + 1 + size + n + 1;
+                *mend = i + 1 + pkg;
+                return aml[i + 1 + size + n];
             }
         }
     }
@@ -262,8 +268,12 @@ static bool holds(const uint8_t *aml, uint32_t start, uint32_t end,
  * Behind a root port at 1c.0, QEMU's DSDT gives the device Device (ARPT)
  * inside the port's node, SE0_, and no node of QEMU's name for it, S00_,
  * there. ARPT holds Name (_ADR, Zero) first, then OperationRegion (WLMC,
- * PCI_Config, 0xe8, 0x18) over the method registers, and the serialized
- * stubs DPWR and DISO of one argument and DWAK of none.
+ * PCI_Config, 0xe8, 0x18) over the method registers, its field naming the
+ * returned value's register MRET. Its package defines, with the parent
+ * prefix, so in SE0_, the serialized stubs DPWR and DISO of one argument and
+ * DWAK of none, and no method of its own. Each stub stores its name through
+ * ^ARPT.MNAM; DPWR and DISO store Arg0 through ^ARPT.MRET and return Arg0,
+ * DWAK does neither.
  */
 static void test_acpi_name(void)
 {
@@ -272,12 +282,29 @@ static void test_acpi_name(void)
         0x5b, 0x80, 'W', 'L', 'M', 'C', 0x02, 0x0a, WLAN_METHOD_REGS,
         0x0a, WLAN_METHOD_REGS_END - WLAN_METHOD_REGS,
     };
+    static const uint8_t mret_field[] = { 'M', 'R', 'E', 'T', 0x20 };
+    /* Store (Arg0, ^ARPT.MRET), Return (Arg0), and ^ARPT.MNAM. */
+    static const uint8_t echo_store[] = {
+        0x70, 0x68, '^', 0x2e, 'A', 'R', 'P', 'T', 'M', 'R', 'E', 'T',
+    };
+    static const uint8_t echo_return[] = { 0xa4, 0x68 };
+    static const uint8_t mnam[] = {
+        '^', 0x2e, 'A', 'R', 'P', 'T', 'M', 'N', 'A', 'M',
+    };
+    static const struct {
+        const char *name;
+        int flags;
+        bool echo;
+    } stubs[] = {
+        { "DPWR", 0x09, true }, { "DISO", 0x09, true }, { "DWAK", 0x08, false },
+    };
     QTestState *qts;
     QFWCFG *fw_cfg;
     uint8_t *tables, *dsdt = NULL;
     size_t size, i;
-    uint32_t len = 0, port_body, port_end, body, end;
+    uint32_t len = 0, port_body, port_end, body, end, mbody, mend;
     int port, dev;
+    char prefixed[6];
 
     if (!qtest_has_device(WLAN_DEVICE) ||
         !qtest_has_device("pcie-root-port")) {
@@ -313,9 +340,21 @@ static void test_acpi_name(void)
     g_assert_cmpuint(body + sizeof(adr), <=, end);
     g_assert(!memcmp(dsdt + body, adr, sizeof(adr)));
     g_assert(holds(dsdt, body, end, region, sizeof(region)));
-    g_assert_cmpint(find_method(dsdt, body, end, "DPWR"), ==, 0x09);
-    g_assert_cmpint(find_method(dsdt, body, end, "DISO"), ==, 0x09);
-    g_assert_cmpint(find_method(dsdt, body, end, "DWAK"), ==, 0x08);
+    g_assert(holds(dsdt, body, end, mret_field, sizeof(mret_field)));
+    for (i = 0; i < ARRAY_SIZE(stubs); i++) {
+        snprintf(prefixed, sizeof(prefixed), "^%s", stubs[i].name);
+        g_assert_cmpint(find_method(dsdt, body, end, prefixed, &mbody, &mend),
+                        ==, stubs[i].flags);
+        g_assert_cmpuint(mend, <=, end);
+        g_assert_cmpint(find_method(dsdt, port_body, port_end, stubs[i].name,
+                                    &mbody, &mend), ==, -1);
+        /* A failed search sets nothing: mbody and mend are the stub's. */
+        g_assert(holds(dsdt, mbody, mend, mnam, sizeof(mnam)));
+        g_assert(holds(dsdt, mbody, mend, echo_store, sizeof(echo_store)) ==
+                 stubs[i].echo);
+        g_assert(holds(dsdt, mbody, mend, echo_return, sizeof(echo_return)) ==
+                 stubs[i].echo);
+    }
     g_assert(!holds(dsdt, port_body, port_end, (const uint8_t *)"S00_", 4));
 
     g_free(tables);
