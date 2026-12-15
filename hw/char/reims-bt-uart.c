@@ -534,14 +534,24 @@ static void reims_bt_uart_exit(PCIDevice *dev)
     }
 }
 
+/*
+ * The port's reset, at the machine's and at its bus's (a bridge's secondary
+ * bus reset, a hot plug): the 16550 core's registers back to their values at
+ * reset too, through the UART's own reset, as the core's own reset runs only
+ * at the machine's.
+ */
 static void reims_bt_uart_reset(Object *obj, ResetType type)
 {
     ReimsBtUartState *s = REIMS_BT_UART(obj);
 
-    s->htx = 0;
     memset(s->private_block, 0, sizeof(s->private_block));
     if (s->device) {
         rvg_bluetooth_device_reset(s->device);
+    }
+    if (DEVICE(&s->serial)->realized) {
+        reims_bt_uart_soft_reset(s);
+    } else {
+        s->htx = 0;
     }
 }
 
