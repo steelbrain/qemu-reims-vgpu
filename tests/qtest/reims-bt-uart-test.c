@@ -14,10 +14,9 @@
  * core's receive FIFO, byte by byte, with the status register's "receive
  * FIFO not empty" bit while any is left.
  *
- * Its probe of the vendor command 0xfcfe's answer: x-fcfe-returns is 1 at
- * the start, and the answer carries as many zero bytes after its status as
- * the property says; a number past 251 is refused and changes nothing; 0
- * answers with the command's parameter byte echoed and three zeros first.
+ * Its answer to the vendor command 0xfcfe, three bytes past the status: for
+ * kind 4, the kind, a zero and mode 2; for any other kind, the kind and two
+ * zeros.
  *
  * The machine's probe x-pci0-adr: q35's Device (PCI0) holds no _ADR until
  * it is on, and Name (_ADR, 0) then.
@@ -40,7 +39,6 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
-#include "qobject/qdict.h"
 #include "libqtest.h"
 #include "libqos/pci.h"
 #include "libqos/pci-pc.h"
@@ -49,8 +47,7 @@
 
 #define BT_DEVICE "reims-bt-uart"
 #define BT_SLOT 0x1e
-#define BT_ARGS "-M q35 -nodefaults -device " BT_DEVICE ",id=bt0,addr=1e.0"
-#define BT_PATH "/machine/peripheral/bt0"
+#define BT_ARGS "-M q35 -nodefaults -device " BT_DEVICE ",addr=1e.0"
 
 /* The library's method registers, where the stubs write. */
 #define BT_METHOD_REGS 0xe8
@@ -271,71 +268,30 @@ static void bt_expect(BtPort *p, const uint8_t *what, size_t size)
     g_assert(!(qpci_io_readl(p->dev, p->bar, BT_LSR) & BT_LSR_DR));
 }
 
-/* x-fcfe-returns's value. */
-static int64_t bt_fcfe_returns(BtPort *p)
-{
-    QDict *resp;
-    int64_t v;
-
-    resp = qtest_qmp(p->qts, "{'execute': 'qom-get', 'arguments':"
-                     " {'path': '" BT_PATH "', 'property': 'x-fcfe-returns'}}");
-    g_assert(qdict_haskey(resp, "return"));
-    v = qdict_get_int(resp, "return");
-    qobject_unref(resp);
-    return v;
-}
-
-/* Sets x-fcfe-returns to value; whether QEMU took it. */
-static bool bt_set_fcfe_returns(BtPort *p, int64_t value)
-{
-    QDict *resp;
-    bool ok;
-
-    resp = qtest_qmp(p->qts, "{'execute': 'qom-set', 'arguments':"
-                     " {'path': '" BT_PATH "', 'property': 'x-fcfe-returns',"
-                     " 'value': %" PRId64 "}}", value);
-    ok = qdict_haskey(resp, "return");
-    qobject_unref(resp);
-    return ok;
-}
-
 /*
- * The answer to the vendor command 0xfcfe: one zero byte after the status at
- * the start, then as many as x-fcfe-returns says; at 0, the parameter byte
- * echoed and three zeros.
+ * The answer to the vendor command 0xfcfe, three bytes past the status: for
+ * kind 4, the controller's mode, the kind, a zero and mode 2; for any other
+ * kind, the kind and two zeros.
  */
-static void test_fcfe_returns(void)
+static void test_fcfe(void)
 {
-    static const uint8_t fcfe[] = { 0x01, 0xfe, 0xfc, 0x01, 0x01 };
-    static const uint8_t one[] = {
-        0x04, 0x0e, 0x05, 0x01, 0xfe, 0xfc, 0x00, 0x00,
+    static const uint8_t mode[] = { 0x01, 0xfe, 0xfc, 0x01, 0x04 };
+    static const uint8_t other[] = { 0x01, 0xfe, 0xfc, 0x01, 0x01 };
+    static const uint8_t mode_answer[] = {
+        0x04, 0x0e, 0x07, 0x01, 0xfe, 0xfc, 0x00, 0x04, 0x00, 0x02,
     };
-    static const uint8_t four[] = {
-        0x04, 0x0e, 0x08, 0x01, 0xfe, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
-    };
-    static const uint8_t walked[] = {
-        0x04, 0x0e, 0x08, 0x01, 0xfe, 0xfc, 0x00, 0x01, 0x00, 0x00, 0x00,
+    static const uint8_t other_answer[] = {
+        0x04, 0x0e, 0x07, 0x01, 0xfe, 0xfc, 0x00, 0x01, 0x00, 0x00,
     };
     BtPort p;
 
     if (!bt_port_open(&p)) {
         return;
     }
-    g_assert_cmpint(bt_fcfe_returns(&p), ==, 1);
-    bt_send(&p, fcfe, sizeof(fcfe));
-    bt_expect(&p, one, sizeof(one));
-    g_assert(bt_set_fcfe_returns(&p, 4));
-    g_assert_cmpint(bt_fcfe_returns(&p), ==, 4);
-    bt_send(&p, fcfe, sizeof(fcfe));
-    bt_expect(&p, four, sizeof(four));
-    g_assert(!bt_set_fcfe_returns(&p, 252));
-    g_assert_cmpint(bt_fcfe_returns(&p), ==, 4);
-    bt_send(&p, fcfe, sizeof(fcfe));
-    bt_expect(&p, four, sizeof(four));
-    g_assert(bt_set_fcfe_returns(&p, 0));
-    g_assert_cmpint(bt_fcfe_returns(&p), ==, 0);
-    bt_send(&p, fcfe, sizeof(fcfe));
-    bt_expect(&p, walked, sizeof(walked));
+    bt_send(&p, mode, sizeof(mode));
+    bt_expect(&p, mode_answer, sizeof(mode_answer));
+    bt_send(&p, other, sizeof(other));
+    bt_expect(&p, other_answer, sizeof(other_answer));
     bt_port_close(&p);
 }
 
@@ -579,7 +535,7 @@ int main(int argc, char **argv)
                    test_reset_over_the_line);
     qtest_add_func("/reims-bt-uart/uart-reset", test_uart_reset);
     qtest_add_func("/reims-bt-uart/config-space", test_config_space);
-    qtest_add_func("/reims-bt-uart/fcfe-returns", test_fcfe_returns);
+    qtest_add_func("/reims-bt-uart/fcfe", test_fcfe);
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
     qtest_add_func("/reims-bt-uart/pci0-adr", test_pci0_adr);
     return g_test_run();
