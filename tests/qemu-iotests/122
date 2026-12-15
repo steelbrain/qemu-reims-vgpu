@@ -362,7 +362,25 @@ echo
 echo "=== failing flush after convert with 'writeback' cache mode ==="
 echo
 
-$QEMU_IMG convert -t writeback -f $IMGFMT -O $IMGFMT -n "$TEST_IMG".orig "$target_fails_flush" 2>&1 | _filter_json_filename
+# The error is armed at flush_to_os: qcow2's flush syncs its file before it
+# writes its tables back, so that sync is the flush that fails. Armed at
+# flush_to_disk, the error would come after that sync and find nothing left
+# to flush.
+target_fails_flush_to_os="json:{
+    'driver': '$IMGFMT',
+    'file': {
+        'driver': 'blkdebug',
+        'inject-error': [{
+            'event': 'flush_to_os'
+        }],
+        'image': {
+            'driver': 'file',
+            'filename': '$TEST_IMG'
+        }
+    }
+}"
+
+$QEMU_IMG convert -t writeback -f $IMGFMT -O $IMGFMT -n "$TEST_IMG".orig "$target_fails_flush_to_os" 2>&1 | _filter_json_filename
 echo "qemu-img convert exited with status ${PIPESTATUS[0]}"
 
 # success, all done
