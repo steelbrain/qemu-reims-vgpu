@@ -1,4 +1,13 @@
-.........
+abort_before_flush: killed by SIGABRT after its write reached the file, with no flush after it; read zeros, then zeros or new data
+.eviction: a dirty L2 slice was evicted before the last write, after a flush covering its data; each crash point read zeros or new data
+.fail_l2_write: flushed unlocked, found the dependency covered, and its L2 write failed with EIO; no corruption, each crash point read zeros or new data
+.fail_refcount_write: its refcount write under the lock failed with EIO in round 0, before any unlocked flush; no corruption, each crash point read zeros or new data
+.fail_unlocked_flush: its flush with the lock dropped failed with EIO in round 0; no corruption, each crash point read zeros or new data
+.kept_cluster_full_overwrite: kept its host cluster; flushed unlocked, then wrote L2 covered; each crash point read zeros or new data
+.kept_cluster_partial_write: kept its host cluster; flushed unlocked, then wrote L2 covered; each crash point read zeros or new data
+.new_cluster: its refcount block, a flush, then its L2 entry; each crash point read zeros or new data
+.write_during_unlocked_flush: a write linked while the lock was dropped raised the dependency again, and flush-to-os flushed once more; each crash point read zeros or new data
+.
 ----------------------------------------------------------------------
 Ran 9 tests
 
