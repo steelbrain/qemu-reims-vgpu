@@ -18,8 +18,7 @@
  * kind 4, the kind, a zero and mode 2; for any other kind, the kind and two
  * zeros.
  *
- * The machine's probe x-pci0-adr: q35's Device (PCI0) holds no _ADR until
- * it is on, and Name (_ADR, 0) then.
+ * The machine's table: q35's Device (PCI0) holds Name (_ADR, 0).
  *
  * Its config space: the method registers, 0xe8 to 0xff, read zero after a
  * write.
@@ -402,30 +401,25 @@ static uint8_t *bt_dsdt(QTestState *qts, uint8_t **tables, uint32_t *len)
     return dsdt;
 }
 
-/* q35's Device (PCI0): no _ADR by default, Name (_ADR, 0) at x-pci0-adr. */
+/* q35's Device (PCI0) holds Name (_ADR, 0). */
 static void test_pci0_adr(void)
 {
     static const uint8_t adr[] = { 0x08, '_', 'A', 'D', 'R', 0x00 };
-    static const char *const args[] = { BT_ARGS, BT_ARGS " -M x-pci0-adr=on" };
     QTestState *qts;
     uint8_t *tables, *dsdt;
     uint32_t len = 0, body = 0, end = 0;
-    size_t i;
 
     if (!qtest_has_device(BT_DEVICE)) {
         g_test_skip("the device is not built");
         return;
     }
-    for (i = 0; i < ARRAY_SIZE(args); i++) {
-        qts = qtest_init(args[i]);
-        dsdt = bt_dsdt(qts, &tables, &len);
-        g_assert_cmpint(find_device(dsdt, 36, len, "PCI0", &body, &end), >=,
-                        36);
-        g_assert_cmpuint(end, <=, len);
-        g_assert(holds(dsdt, body, end, adr, sizeof(adr)) == (i == 1));
-        g_free(tables);
-        qtest_quit(qts);
-    }
+    qts = qtest_init(BT_ARGS);
+    dsdt = bt_dsdt(qts, &tables, &len);
+    g_assert_cmpint(find_device(dsdt, 36, len, "PCI0", &body, &end), >=, 36);
+    g_assert_cmpuint(end, <=, len);
+    g_assert(holds(dsdt, body, end, adr, sizeof(adr)));
+    g_free(tables);
+    qtest_quit(qts);
 }
 
 /* The port's node and its controller's node, as the file's header says. */

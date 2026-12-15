@@ -905,9 +905,12 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A08")));
         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
         aml_append(dev, aml_name_decl("_UID", aml_int(pcmc->pci_root_uid)));
-        if (pcms->pci0_adr) {
-            aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
-        }
+        /*
+         * The host bridge's address, slot 0 function 0: the path of a device
+         * below it then names PCI0@0, the form by which the guest's
+         * Bluetooth stack finds the ACPI methods of reims-bt-uart's node.
+         */
+        aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
         aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
         aml_append(dev, build_pci_bridge_edsm());
         aml_append(sb_scope, dev);
