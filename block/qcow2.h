@@ -1017,7 +1017,17 @@ int GRAPH_RDLOCK qcow2_cache_flush(BlockDriverState *bs, Qcow2Cache *c);
 int GRAPH_RDLOCK qcow2_cache_write(BlockDriverState *bs, Qcow2Cache *c);
 int GRAPH_RDLOCK qcow2_cache_set_dependency(BlockDriverState *bs, Qcow2Cache *c,
                                             Qcow2Cache *dependency);
-void qcow2_cache_depends_on_flush(Qcow2Cache *c);
+void GRAPH_RDLOCK qcow2_cache_depends_on_flush(BlockDriverState *bs, Qcow2Cache *c);
+
+typedef enum Qcow2DepState {
+    QCOW2_DEP_NONE,
+    QCOW2_DEP_COVERED,
+    QCOW2_DEP_FLUSH,
+    QCOW2_DEP_LOCKED,
+} Qcow2DepState;
+Qcow2DepState GRAPH_RDLOCK
+qcow2_cache_dependency_state(BlockDriverState *bs, Qcow2Cache *c);
+int GRAPH_RDLOCK qcow2_cache_write_dependency(BlockDriverState *bs, Qcow2Cache *c);
 
 void qcow2_cache_clean_unused(Qcow2Cache *c);
 int GRAPH_RDLOCK qcow2_cache_empty(BlockDriverState *bs, Qcow2Cache *c);
