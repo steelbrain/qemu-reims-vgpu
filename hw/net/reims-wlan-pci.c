@@ -1,0 +1,389 @@
+/*
+ * QEMU reims-wlan device: reims-vgpu's Wi-Fi chip model
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * A PCIe Wi-Fi chip of the full-MAC kind, which the guest's own Wi-Fi
+ * driver attaches to, downloads its firmware into and drives over message
+ * rings. Its host side is reims-vgpu's Wi-Fi device (rvg_wireless_device_*,
+ * reims_vgpu.h), which answers as the chip's firmware side; this file is its
+ * transport:
+ *
+ *  - BAR 0: the chip's registers, RVG_WIRELESS_REGISTERS_SIZE bytes, 64-bit
+ *    and not prefetchable. Every access, of 1 to 8 bytes, goes to the
+ *    library on the vCPU.
+ *  - BAR 2: the chip's RAM, RVG_WIRELESS_MEMORY_SIZE bytes, likewise: the
+ *    guest's driver downloads its firmware there, which the library counts
+ *    and drops, and reads the firmware's shared structure from there.
+ *  - PCI config: the two registers the driver writes its register windows'
+ *    bases into, RVG_WIRELESS_CONFIG_WINDOW_A and _B, are writable, and every
+ *    guest write at 0x40 and up goes on to the library. The capabilities sit
+ *    clear of them: power management at 0x48, MSI at 0x58 and, on a PCIe
+ *    bus, the PCIe capability at 0xac.
+ *  - The library's callbacks run on the vCPU, inside those calls, under the
+ *    BQL: its DMA through pci_dma_read and pci_dma_write, which honour the
+ *    guest's bus mastering, and its interrupt as an MSI at each rise where
+ *    the guest enabled MSI, else INTx at its level.
+ *  - Once a minute, and at each write of x-write-counts (qom-set, before a
+ *    harness stops the VM), the library logs its counts: every request the
+ *    guest's driver made of the firmware side, by name and count.
+ *
+ * The chip's identity, its PCI device ID, subsystem, chip number and
+ * revision, comes from the x- properties, of which x-device-id and x-chip-id
+ * have no default: realize refuses without them. The MAC is the mac
+ * property's, QEMU's default for a NIC where it is unset. The device is not
+ * migratable.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "qapi/qapi-builtin-type-infos.h"
+#include "qom/object.h"
+#include "migration/vmstate.h"
+#include "net/net.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/msi.h"
+#include "hw/pci/pcie.h"
+#include <reims_vgpu.h>
+
+#define TYPE_REIMS_WLAN_PCI "reims-wlan-pci"
+OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
+
+/* Where the capabilities sit, clear of the window registers. */
+#define REIMS_WLAN_PM_OFFSET 0x48
+#define REIMS_WLAN_MSI_OFFSET 0x58
+#define REIMS_WLAN_EXP_OFFSET 0xac
+
+/* How often the library logs its counts. */
+#define REIMS_WLAN_COUNTS_MS (60 * 1000)
+
+/* The chip's internal bus address both windows start at. */
+#define REIMS_WLAN_WINDOW_RESET 0x18000000u
+
+struct ReimsWlanPCIState {
+    PCIDevice parent_obj;
+
+    MemoryRegion registers;
+    MemoryRegion memory;
+    RvgWirelessDevice *device;
+    QEMUTimer *counts;
+
+    uint32_t device_id;
+    uint32_t chip_id;
+    uint32_t chip_rev;
+    uint32_t subsystem_vendor_id;
+    uint32_t subsystem_id;
+    MACAddr mac;
+};
+
+static uint64_t reims_wlan_read(ReimsWlanPCIState *s, uint32_t bar,
+                                hwaddr addr, unsigned size)
+{
+    return rvg_wireless_device_mmio_read(s->device, bar, addr, size);
+}
+
+static void reims_wlan_write(ReimsWlanPCIState *s, uint32_t bar, hwaddr addr,
+                             uint64_t value, unsigned size)
+{
+    rvg_wireless_device_mmio_write(s->device, bar, addr, value, size);
+}
+
+static uint64_t reims_wlan_registers_read(void *opaque, hwaddr addr,
+                                          unsigned size)
+{
+    return reims_wlan_read(opaque, RVG_WIRELESS_PCI_BAR_REGISTERS, addr, size);
+}
+
+static void reims_wlan_registers_write(void *opaque, hwaddr addr,
+                                       uint64_t value, unsigned size)
+{
+    reims_wlan_write(opaque, RVG_WIRELESS_PCI_BAR_REGISTERS, addr, value,
+                     size);
+}
+
+static uint64_t reims_wlan_memory_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    return reims_wlan_read(opaque, RVG_WIRELESS_PCI_BAR_MEMORY, addr, size);
+}
+
+static void reims_wlan_memory_write(void *opaque, hwaddr addr, uint64_t value,
+                                    unsigned size)
+{
+    reims_wlan_write(opaque, RVG_WIRELESS_PCI_BAR_MEMORY, addr, value, size);
+}
+
+static const MemoryRegionOps reims_wlan_registers_ops = {
+    .read = reims_wlan_registers_read,
+    .write = reims_wlan_registers_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
+static const MemoryRegionOps reims_wlan_memory_ops = {
+    .read = reims_wlan_memory_read,
+    .write = reims_wlan_memory_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
+/* The library's DMA: the guest's memory as the device sees it. */
+static bool reims_wlan_dma_read(void *ctx, uint64_t address, uint8_t *buf,
+                                size_t len)
+{
+    return pci_dma_read(PCI_DEVICE(ctx), address, buf, len) == MEMTX_OK;
+}
+
+static bool reims_wlan_dma_write(void *ctx, uint64_t address,
+                                 const uint8_t *data, size_t len)
+{
+    return pci_dma_write(PCI_DEVICE(ctx), address, data, len) == MEMTX_OK;
+}
+
+/* The interrupt's level: an MSI at each rise where the guest enabled MSI,
+ * else INTx at the level. */
+static void reims_wlan_set_interrupt(void *ctx, bool asserted)
+{
+    PCIDevice *dev = PCI_DEVICE(ctx);
+
+    if (msi_enabled(dev)) {
+        if (asserted) {
+            msi_notify(dev, 0);
+        }
+    } else {
+        pci_set_irq(dev, asserted);
+    }
+}
+
+static void reims_wlan_counts(void *opaque)
+{
+    ReimsWlanPCIState *s = opaque;
+
+    rvg_wireless_device_write_counts(s->device);
+    timer_mod(s->counts,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + REIMS_WLAN_COUNTS_MS);
+}
+
+static void reims_wlan_write_counts_set(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    ReimsWlanPCIState *s = REIMS_WLAN_PCI(obj);
+    bool value;
+
+    if (!visit_type_bool(v, name, &value, errp)) {
+        return;
+    }
+    if (value && s->device) {
+        rvg_wireless_device_write_counts(s->device);
+    }
+}
+
+static void reims_wlan_pci_write_config(PCIDevice *dev, uint32_t addr,
+                                        uint32_t value, int len)
+{
+    ReimsWlanPCIState *s = REIMS_WLAN_PCI(dev);
+
+    pci_default_write_config(dev, addr, value, len);
+    if (addr >= PCI_CONFIG_HEADER_SIZE && s->device) {
+        rvg_wireless_device_config_write(s->device, addr, value, len);
+    }
+}
+
+static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
+{
+    ReimsWlanPCIState *s = REIMS_WLAN_PCI(dev);
+    uint8_t *config = dev->config;
+    RvgStatus status;
+
+    if (!s->device_id || !s->chip_id) {
+        error_setg(errp, "%s: x-device-id and x-chip-id are required: the "
+                   "chip's identity has no default", TYPE_REIMS_WLAN_PCI);
+        return;
+    }
+    if (s->device_id > 0xffff || s->chip_id > 0xffff || s->chip_rev > 15 ||
+        s->subsystem_vendor_id > 0xffff || s->subsystem_id > 0xffff) {
+        error_setg(errp, "%s: an ID past 16 bits, or x-chip-rev past 15",
+                   TYPE_REIMS_WLAN_PCI);
+        return;
+    }
+    qemu_macaddr_default_if_unset(&s->mac);
+
+    pci_set_word(config + PCI_DEVICE_ID, s->device_id);
+    pci_set_word(config + PCI_SUBSYSTEM_VENDOR_ID, s->subsystem_vendor_id);
+    pci_set_word(config + PCI_SUBSYSTEM_ID, s->subsystem_id);
+    config[PCI_REVISION_ID] = s->chip_rev;
+    config[PCI_INTERRUPT_PIN] = 1;
+    pci_set_long(config + RVG_WIRELESS_CONFIG_WINDOW_A,
+                 REIMS_WLAN_WINDOW_RESET);
+    pci_set_long(config + RVG_WIRELESS_CONFIG_WINDOW_B,
+                 REIMS_WLAN_WINDOW_RESET);
+    pci_set_long(dev->wmask + RVG_WIRELESS_CONFIG_WINDOW_A, 0xffffffff);
+    pci_set_long(dev->wmask + RVG_WIRELESS_CONFIG_WINDOW_B, 0xffffffff);
+
+    RvgWirelessCallbacks callbacks = {
+        .struct_size = sizeof(callbacks),
+        .ctx = s,
+        .destroy = NULL,
+        .dma_read = reims_wlan_dma_read,
+        .dma_write = reims_wlan_dma_write,
+        .set_interrupt = reims_wlan_set_interrupt,
+    };
+    RvgWirelessDeviceConfig c = {
+        .struct_size = sizeof(c),
+        .callbacks = &callbacks,
+        .pci_device_id = s->device_id,
+        .subsystem_vendor_id = s->subsystem_vendor_id,
+        .subsystem_id = s->subsystem_id,
+        .chip_id = s->chip_id,
+        .chip_revision = s->chip_rev,
+    };
+    memcpy(c.mac, s->mac.a, sizeof(c.mac));
+    status = rvg_wireless_device_create(&c, &s->device);
+    if (status != RVG_OK) {
+        error_setg(errp, "%s: rvg_wireless_device_create: %s",
+                   TYPE_REIMS_WLAN_PCI, rvg_status_message(status));
+        return;
+    }
+
+    memory_region_init_io(&s->registers, OBJECT(s), &reims_wlan_registers_ops,
+                          s, "reims-wlan-registers",
+                          RVG_WIRELESS_REGISTERS_SIZE);
+    memory_region_init_io(&s->memory, OBJECT(s), &reims_wlan_memory_ops, s,
+                          "reims-wlan-memory", RVG_WIRELESS_MEMORY_SIZE);
+    pci_register_bar(dev, RVG_WIRELESS_PCI_BAR_REGISTERS,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->registers);
+    pci_register_bar(dev, RVG_WIRELESS_PCI_BAR_MEMORY,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->memory);
+
+    if (pci_pm_init(dev, REIMS_WLAN_PM_OFFSET, errp) < 0) {
+        goto fail;
+    }
+    if (msi_init(dev, REIMS_WLAN_MSI_OFFSET, 1, true, false, errp) < 0) {
+        goto fail;
+    }
+    if (pci_is_express(dev) &&
+        pcie_endpoint_cap_init(dev, REIMS_WLAN_EXP_OFFSET) < 0) {
+        error_setg(errp, "%s: the PCIe capability", TYPE_REIMS_WLAN_PCI);
+        goto fail;
+    }
+
+    s->counts = timer_new_ms(QEMU_CLOCK_VIRTUAL, reims_wlan_counts, s);
+    timer_mod(s->counts,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + REIMS_WLAN_COUNTS_MS);
+    return;
+
+fail:
+    msi_uninit(dev);
+    rvg_wireless_device_release(s->device);
+    s->device = NULL;
+}
+
+static void reims_wlan_pci_exit(PCIDevice *dev)
+{
+    ReimsWlanPCIState *s = REIMS_WLAN_PCI(dev);
+
+    if (s->counts) {
+        timer_free(s->counts);
+        s->counts = NULL;
+    }
+    if (s->device) {
+        rvg_wireless_device_write_counts(s->device);
+        rvg_wireless_device_release(s->device);
+        s->device = NULL;
+    }
+    msi_uninit(dev);
+    if (pci_is_express(dev)) {
+        pcie_cap_exit(dev);
+    }
+}
+
+static void reims_wlan_pci_reset(Object *obj, ResetType type)
+{
+    ReimsWlanPCIState *s = REIMS_WLAN_PCI(obj);
+    PCIDevice *dev = PCI_DEVICE(obj);
+
+    /* The windows come out of reset where the library's do. */
+    pci_set_long(dev->config + RVG_WIRELESS_CONFIG_WINDOW_A,
+                 REIMS_WLAN_WINDOW_RESET);
+    pci_set_long(dev->config + RVG_WIRELESS_CONFIG_WINDOW_B,
+                 REIMS_WLAN_WINDOW_RESET);
+    if (s->device) {
+        rvg_wireless_device_reset(s->device);
+    }
+    pci_set_irq(dev, 0);
+}
+
+static const VMStateDescription vmstate_reims_wlan_pci = {
+    .name = TYPE_REIMS_WLAN_PCI,
+    .unmigratable = 1,
+};
+
+static const Property reims_wlan_pci_properties[] = {
+    DEFINE_PROP_UINT32("x-device-id", ReimsWlanPCIState, device_id, 0),
+    DEFINE_PROP_UINT32("x-chip-id", ReimsWlanPCIState, chip_id, 0),
+    DEFINE_PROP_UINT32("x-chip-rev", ReimsWlanPCIState, chip_rev, 0),
+    DEFINE_PROP_UINT32("x-subsystem-vendor-id", ReimsWlanPCIState,
+                       subsystem_vendor_id, 0),
+    DEFINE_PROP_UINT32("x-subsystem-id", ReimsWlanPCIState, subsystem_id, 0),
+    DEFINE_PROP_MACADDR("mac", ReimsWlanPCIState, mac),
+};
+
+static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *pci = PCI_DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+
+    rc->phases.hold = reims_wlan_pci_reset;
+    dc->desc = "reims-vgpu Wi-Fi chip model";
+    dc->vmsd = &vmstate_reims_wlan_pci;
+    dc->hotpluggable = false;
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+    device_class_set_props(dc, reims_wlan_pci_properties);
+    object_class_property_add(klass, "x-write-counts", "bool",
+                              &bool_type_info, NULL,
+                              reims_wlan_write_counts_set, NULL, NULL);
+
+    pci->vendor_id = RVG_WIRELESS_PCI_VENDOR_ID;
+    pci->class_id = RVG_WIRELESS_PCI_CLASS >> 8;
+    pci->realize = reims_wlan_pci_realize;
+    pci->exit = reims_wlan_pci_exit;
+    pci->config_write = reims_wlan_pci_write_config;
+}
+
+static const TypeInfo reims_wlan_pci_types[] = {
+    {
+        .name          = TYPE_REIMS_WLAN_PCI,
+        .parent        = TYPE_PCI_DEVICE,
+        .instance_size = sizeof(ReimsWlanPCIState),
+        .class_init    = reims_wlan_pci_class_init,
+        .interfaces = (const InterfaceInfo[]) {
+            { INTERFACE_PCIE_DEVICE },
+            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+            { },
+        },
+    },
+};
+DEFINE_TYPES(reims_wlan_pci_types)
