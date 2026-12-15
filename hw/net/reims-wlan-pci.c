@@ -53,8 +53,11 @@
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
  * have no default: realize refuses without them. The MAC is the mac
- * property's, QEMU's default for a NIC where it is unset. The device is not
- * migratable.
+ * property's, a unicast one (realize refuses a group address, bit 0 of its
+ * first byte set). Where it is unset (all zeros), it is QEMU's default for a
+ * NIC, 52:54:00:12:34:NN with NN the next of QEMU's free NIC numbers, as
+ * qemu_macaddr_default_if_unset gives every NIC with no mac. The device is
+ * not migratable.
  */
 
 #include "qemu/osdep.h"
@@ -67,6 +70,7 @@
 #include "qom/object.h"
 #include "migration/vmstate.h"
 #include "net/net.h"
+#include "net/eth.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/pci/pci_device.h"
@@ -310,6 +314,12 @@ static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
     if (s->device_id > 0xffff || s->chip_id > 0xffff || s->chip_rev > 15 ||
         s->subsystem_vendor_id > 0xffff || s->subsystem_id > 0xffff) {
         error_setg(errp, "%s: an ID past 16 bits, or x-chip-rev past 15",
+                   TYPE_REIMS_WLAN_PCI);
+        return;
+    }
+    if (is_multicast_ether_addr(s->mac.a)) {
+        error_setg(errp, "%s: mac is a group address (bit 0 of its first "
+                   "byte set): the chip's MAC is a unicast one",
                    TYPE_REIMS_WLAN_PCI);
         return;
     }

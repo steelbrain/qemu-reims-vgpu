@@ -25,6 +25,8 @@
  * One per bus: realize refuses a second device on a bus, whose ACPI node
  * would take the first's name, and takes two behind two ports.
  *
+ * Its MAC: realize refuses a group address.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -690,6 +692,17 @@ static void test_one_per_bus(void)
     qtest_quit(qts);
 }
 
+/* A group address as the chip's MAC is refused. */
+static void test_multicast_mac(void)
+{
+    if (!qtest_has_device(WLAN_DEVICE)) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    assert_refused("-M q35 -nodefaults -device " WLAN_DEVICE ",addr=1c.0,"
+                   "mac=01:00:5e:00:00:01," WLAN_IDENTITY);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -702,5 +715,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-wlan-pci/msi-off-while-asserted",
                    test_msi_off_while_asserted);
     qtest_add_func("/reims-wlan-pci/one-per-bus", test_one_per_bus);
+    qtest_add_func("/reims-wlan-pci/multicast-mac", test_multicast_mac);
     return g_test_run();
 }
