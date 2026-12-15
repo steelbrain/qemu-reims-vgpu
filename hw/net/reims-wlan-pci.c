@@ -30,7 +30,12 @@
  *
  * Its ACPI node, which QEMU builds for a device on a PCI bus under its bus's
  * node, is named ARPT, a part of the chip's identity as its PCI IDs are, in
- * place of QEMU's S<devfn>. The node holds _ADR alone.
+ * place of QEMU's S<devfn>. Beside _ADR it holds the methods a guest's driver
+ * looks up there (reims_wlan_acpi_methods), each a stub that reports its call
+ * to the library through the config registers RVG_WIRELESS_CONFIG_METHOD_*:
+ * the argument count, the arguments, then the method's name, whose write the
+ * library counts by name and arguments. A stub does nothing else, and returns
+ * nothing.
  *
  * The chip's identity, its PCI device ID, subsystem, chip number and
  * revision, comes from the x- properties, of which x-device-id and x-chip-id
@@ -40,6 +45,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
@@ -66,6 +72,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
 
 /* The name of the device's ACPI node (AcpiDevAmlIfClass's dev_aml_name). */
 #define REIMS_WLAN_ACPI_NAME "ARPT"
+
+/* A method of the node: its name and its argument count. */
+typedef struct ReimsWlanAcpiMethod {
+    const char *name;
+    int args;
+} ReimsWlanAcpiMethod;
+
+/* The methods the node holds, each a stub that reports its calls. */
+static const ReimsWlanAcpiMethod reims_wlan_acpi_methods[] = {
+    { "DPWR", 1 },
+    { "DISO", 1 },
+    { "DWAK", 0 },
+};
 
 /* How often the library logs its counts. */
 #define REIMS_WLAN_COUNTS_MS (60 * 1000)
@@ -362,6 +381,53 @@ static const char *reims_wlan_pci_aml_name(AcpiDevAmlIf *adev)
     return REIMS_WLAN_ACPI_NAME;
 }
 
+/*
+ * The node's methods: a PCI_Config region over the library's method registers,
+ * and per method a stub that stores its argument count, its arguments and its
+ * name there, in that order.
+ */
+static void reims_wlan_pci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
+{
+    Aml *field, *method;
+    size_t i;
+    int a;
+
+    QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_ARGS !=
+                      RVG_WIRELESS_CONFIG_METHOD_ARGC + 4);
+    QEMU_BUILD_BUG_ON(RVG_WIRELESS_CONFIG_METHOD_NAME !=
+                      RVG_WIRELESS_CONFIG_METHOD_ARGS +
+                      4 * RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS);
+    aml_append(scope, aml_operation_region("WLMC", AML_PCI_CONFIG,
+                      aml_int(RVG_WIRELESS_CONFIG_METHOD_ARGC),
+                      RVG_WIRELESS_CONFIG_METHOD_NAME + 4 -
+                      RVG_WIRELESS_CONFIG_METHOD_ARGC));
+    field = aml_field("WLMC", AML_DWORD_ACC, AML_NOLOCK, AML_PRESERVE);
+    aml_append(field, aml_named_field("MARC", 32));
+    for (a = 0; a < RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS; a++) {
+        char arg[5];
+
+        snprintf(arg, sizeof(arg), "MAR%d", a);
+        aml_append(field, aml_named_field(arg, 32));
+    }
+    aml_append(field, aml_named_field("MNAM", 32));
+    aml_append(scope, field);
+
+    for (i = 0; i < ARRAY_SIZE(reims_wlan_acpi_methods); i++) {
+        const ReimsWlanAcpiMethod *m = &reims_wlan_acpi_methods[i];
+
+        assert(strlen(m->name) == 4 &&
+               m->args <= RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS);
+        method = aml_method(m->name, m->args, AML_SERIALIZED);
+        aml_append(method, aml_store(aml_int(m->args), aml_name("MARC")));
+        for (a = 0; a < m->args; a++) {
+            aml_append(method, aml_store(aml_arg(a), aml_name("MAR%d", a)));
+        }
+        aml_append(method, aml_store(aml_int(ldl_le_p(m->name)),
+                                     aml_name("MNAM")));
+        aml_append(scope, method);
+    }
+}
+
 static const VMStateDescription vmstate_reims_wlan_pci = {
     .name = TYPE_REIMS_WLAN_PCI,
     .unmigratable = 1,
@@ -386,6 +452,7 @@ static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)
 
     rc->phases.hold = reims_wlan_pci_reset;
     adevc->dev_aml_name = reims_wlan_pci_aml_name;
+    adevc->build_dev_aml = reims_wlan_pci_build_aml;
     dc->desc = "reims-vgpu Wi-Fi chip model";
     dc->vmsd = &vmstate_reims_wlan_pci;
     dc->hotpluggable = false;
