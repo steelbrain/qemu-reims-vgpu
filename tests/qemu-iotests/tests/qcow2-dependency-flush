@@ -15,10 +15,13 @@
 # its last flushed contents or the new ones, never as older bytes on the host,
 # and qemu-img check must find no corruption (leaked clusters are allowed).
 #
-# Each case also shows that it exercised its step: flush-to-os's rounds and
-# its covered L2 writes from qemu-io's trace, the order of the logged writes,
-# the injected EIO, the abort. It prints one fixed line once those asserts
-# held, and writes its counts to an evidence file the output does not compare.
+# Each case also shows that it exercised its step: flush-to-os's rounds, its
+# covered L2 writes and the cache's table writes from qemu-io's trace, the
+# order of the logged writes, the abort. An injected error shows as qemu-io's
+# exit status (it prints nothing for a failed flush), where flush-to-os's
+# first call stopped, and a traced table write that never reached the log. It
+# prints one fixed line once those asserts held, and writes its counts to an
+# evidence file the output does not compare.
 #
 # The kept clusters hold older bytes on the host (0xaa) under a zero flag the
 # guest flushed (write -z without unmap keeps the cluster's offset), so a
@@ -59,6 +62,8 @@ LOG_DISCARD = 1 << 2
 LOG_MAGIC = 0x6a736677736872
 # Qcow2DepState, as qcow2_flush_to_os_round traces it
 DEP_NONE, DEP_COVERED, DEP_FLUSH, DEP_LOCKED = range(4)
+# QCOW2_FLUSH_UNLOCKED_ROUNDS: the rounds below it flush with the lock dropped
+FLUSH_UNLOCKED_ROUNDS = 4
 
 img = os.path.join(iotests.test_dir, 'dep.qcow2')
 base = os.path.join(iotests.test_dir, 'dep-base.qcow2')
@@ -80,10 +85,12 @@ def new_log():
 
 
 def trace_args():
-    """qemu-io's options to trace flush-to-os's rounds and the L2 writes
-    whose dependency a completed flush already covered, to trace_out."""
+    """qemu-io's options to trace flush-to-os's rounds, the L2 writes whose
+    dependency a completed flush already covered, and every table write the
+    cache attempts, to trace_out."""
     with open(trace_events, 'w', encoding='utf-8') as f:
-        f.write('qcow2_flush_to_os_round\nqcow2_cache_dependency_covered\n')
+        f.write('qcow2_flush_to_os_round\nqcow2_cache_dependency_covered\n'
+                'qcow2_cache_entry_flush\n')
     if os.path.exists(trace_out):
         os.remove(trace_out)
     return ['--trace', f'events={trace_events},file={trace_out}']
@@ -105,6 +112,30 @@ def read_trace():
     return rounds, covered
 
 
+def read_calls():
+    """The trace split at each flush-to-os call (its round 0): calls[0] is
+    what came before the first call, and each call is [(round, state)] and
+    the tables it attempted to write in order ('l2' or 'refblock'), up to
+    the next call."""
+    calls = [([], [])]
+    if os.path.exists(trace_out):
+        with open(trace_out, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                m = re.search(r'qcow2_flush_to_os_round co \S+ round (\d+) '
+                              r'state (\d+)', line)
+                if m:
+                    if int(m.group(1)) == 0:
+                        calls.append(([], []))
+                    calls[-1][0].append((int(m.group(1)), int(m.group(2))))
+                    continue
+                m = re.search(r'qcow2_cache_entry_flush co \S+ '
+                              r'is_l2_cache (\d)', line)
+                if m:
+                    calls[-1][1].append('l2' if m.group(1) == '1'
+                                        else 'refblock')
+    return calls
+
+
 def say(case, text, **counts):
     """The case's evidence: a fixed line for the reference output, and its
     counts in the evidence file."""
@@ -122,8 +153,9 @@ def read_log(path):
     assert magic == LOG_MAGIC
     entries = []
     off = sectorsize
-    # The superblock counts entries up to its last update (on each flush);
-    # after an abort more may follow, each with a non-empty header.
+    # The superblock counts entries up to its last update (on each flush, or
+    # each entry); after an abort more may follow, each with a non-empty
+    # header.
     while off + sectorsize <= len(data):
         sector, nr_sectors, flags, _ = struct.unpack_from('<QQQQ', data, off)
         if len(entries) >= nr and not (nr_sectors or flags):
@@ -238,10 +270,14 @@ class TestDependencyFlush(iotests.QMPTestCase):
             if os.path.exists(path):
                 os.remove(path)
 
-    def opts(self, qcow2_opts='', blkdebug=False):
+    def opts(self, qcow2_opts='', blkdebug=False, super_each_entry=False):
+        # blklogwrites writes its superblock on a flush, or with
+        # super_each_entry after each entry: a run killed before any flush
+        # has no other.
         logged = ('driver=blklogwrites,'
                   f'file.driver=file,file.filename={img},'
-                  f'log.driver=file,log.filename={log}')
+                  f'log.driver=file,log.filename={log}' +
+                  (',log-super-update-interval=1' if super_each_entry else ''))
         if blkdebug:
             inner = (f'file.driver=blkdebug,file.config={blkdebug_conf},' +
                      ','.join('file.image.' + o for o in logged.split(',')))
@@ -349,7 +385,7 @@ class TestDependencyFlush(iotests.QMPTestCase):
         # A kill before the guest's flush: nothing of the write was flushed,
         # so every crash point reads the flushed zero flag or the new data.
         args = ['--image-opts', '-c', f'write -P {NEW} 0 {CLUSTER}',
-                '-c', 'abort', self.opts()]
+                '-c', 'abort', self.opts(super_each_entry=True)]
         # No core file from the abort.
         resource.setrlimit(resource.RLIMIT_CORE,
                            (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
@@ -375,7 +411,8 @@ class TestDependencyFlush(iotests.QMPTestCase):
         say('abort_before_flush',
             'killed by SIGABRT after its write reached the file, with no '
             'flush after it; read zeros, then zeros or new data',
-            log_entries=len(entries), data_write=written[0])
+            returncode=proc.returncode, log_entries=len(entries),
+            data_write=written[0])
 
     def test_eviction(self):
         # Two 4 KiB L2 slices in the cache: writes to clusters in three
@@ -438,62 +475,100 @@ class TestDependencyFlush(iotests.QMPTestCase):
             crash_points=points, log_entries=len(entries), rounds=rounds,
             covered=covered)
 
-    def inject(self, event, iotype, cmds, expect):
-        """Fails the request blkdebug's rule names; returns flush-to-os's
-        rounds up to the failure (the first call's), the crash points and
-        the log's length."""
+    def inject(self, event, iotype, cmds, expect, target, rounds, writes):
+        """Fails, once, the request blkdebug's rule names, checks that it
+        failed, and returns the evidence: qemu-io's exit status after its
+        write's line (it prints nothing for a failed flush, and exits with
+        status 1); flush-to-os's first call, its rounds and the tables it
+        attempted to write, beside the expected `rounds` and `writes`; and
+        the target's attempts in the trace against what reached the log,
+        one fewer.
+
+        target is 'refblock' or 'l2' (attempted: the cache's writes of that
+        table; logged: the log's writes to it), or 'unlocked_flush'
+        (attempted: the rounds that flushed with the lock dropped before the
+        first L2 write; logged: the log's flushes before it). The image's
+        close flushes again, with the rule spent, and writes what the first
+        call left dirty."""
         with open(blkdebug_conf, 'w', encoding='utf-8') as f:
             f.write(f'[inject-error]\nevent = "{event}"\n'
                     f'iotype = "{iotype}"\nerrno = "5"\nonce = "on"\n')
-        out = self.run_io(*cmds, blkdebug=True, check=False).stdout
-        self.assertIn('Input/output error', out)
+        proc = self.run_io(*cmds, blkdebug=True, check=False)
+        wrote = [line for line in proc.stdout.splitlines()
+                 if line.startswith(f'wrote {CLUSTER}/{CLUSTER} bytes')]
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(len(wrote), 1, proc.stdout)
         res = qemu_img_check('-f', 'qcow2', img)
         self.assertEqual(res.get('corruptions', 0), 0, res)
-        points, entries, _ = self.check_crashes(expect)
-        # The first flush-to-os call's rounds: up to the next round 0 (the
-        # flush qemu-io makes as it closes the image).
-        rounds, _ = read_trace()
-        end = next((i for i in range(1, len(rounds)) if rounds[i][0] == 0),
-                   len(rounds))
-        return rounds[:end], points, len(entries)
+        points, entries, l2 = self.check_crashes(expect)
+
+        calls = read_calls()
+        self.assertGreater(len(calls), 2, calls)
+        first_rounds, first_writes = calls[1]
+        later = [t for _r, w in calls[2:] for t in w]
+        if target == 'unlocked_flush':
+            upto = next(i for i, (_r, w) in enumerate(calls) if 'l2' in w)
+            attempted = sum(1 for r, _w in calls[:upto + 1]
+                            for n, st in r
+                            if st == DEP_FLUSH and n < FLUSH_UNLOCKED_ROUNDS)
+            first_l2 = next(i for i, e in enumerate(entries) if hits(e, l2))
+            logged = sum(1 for e in entries[:first_l2] if e[2] & LOG_FLUSH)
+            rewritten = 'l2'
+        else:
+            attempted = sum(w.count(target) for _r, w in calls)
+            ranges = l2 if target == 'l2' else refblock_ranges(img)
+            logged = sum(1 for e in entries if hits(e, ranges))
+            rewritten = target
+        ev = dict(returncode=proc.returncode, wrote=repr(wrote[0]),
+                  first_call_rounds=first_rounds, expected_rounds=rounds,
+                  first_call_writes=first_writes, expected_writes=writes,
+                  target=target, attempted=attempted, logged=logged,
+                  later_writes=later, crash_points=points,
+                  log_entries=len(entries))
+        self.assertEqual(first_rounds, rounds, ev)
+        self.assertEqual(first_writes, writes, ev)
+        self.assertEqual(attempted - logged, 1, ev)
+        self.assertIn(rewritten, later, ev)
+        return ev
 
     def test_fail_refcount_write(self):
         # An allocation dirties a refcount block; flush-to-os writes it with
-        # s->lock held before its unlocked flush, and that write fails.
-        first, points, n = self.inject(
+        # s->lock held before its unlocked flush, and that write fails: the
+        # first call stops in round 0, and the block is written again later.
+        ev = self.inject(
             'refblock_update_part', 'write',
             [f'write -P {NEW} {8 * CLUSTER} {CLUSTER}', 'flush'],
-            [(8 * CLUSTER, CLUSTER, (0, NEW))])
-        self.assertEqual(first, [(0, DEP_FLUSH)])
+            [(8 * CLUSTER, CLUSTER, (0, NEW))], 'refblock',
+            [(0, DEP_FLUSH)], ['refblock'])
         say('fail_refcount_write',
             'its refcount write under the lock failed with EIO in round 0, '
             'before any unlocked flush; no corruption, each crash point read '
-            'zeros or new data',
-            crash_points=points, log_entries=n, first_call_rounds=first)
+            'zeros or new data', **ev)
 
     def test_fail_unlocked_flush(self):
         # An allocation-free write: flush-to-os has nothing to write under
-        # the lock, and its unlocked flush fails.
-        first, points, n = self.inject(
+        # the lock, so a first call that stops in round 0 with no table
+        # write failed at its unlocked flush; L2 is written only later.
+        ev = self.inject(
             'flush_to_os', 'flush', [f'write -P {NEW} 0 {CLUSTER}', 'flush'],
-            [(0, CLUSTER, (0, NEW))])
-        self.assertEqual(first, [(0, DEP_FLUSH)])
+            [(0, CLUSTER, (0, NEW))], 'unlocked_flush',
+            [(0, DEP_FLUSH)], [])
         say('fail_unlocked_flush',
             'its flush with the lock dropped failed with EIO in round 0; no '
-            'corruption, each crash point read zeros or new data',
-            crash_points=points, log_entries=n, first_call_rounds=first)
+            'corruption, each crash point read zeros or new data', **ev)
 
     def test_fail_l2_write(self):
-        first, points, n = self.inject(
+        # The unlocked flush covers the dependency, and the L2 write in
+        # round 1 fails: one attempted L2 write never reaches the file, and
+        # the table is written again later.
+        ev = self.inject(
             'l2_update', 'write', [f'write -P {NEW} 0 {CLUSTER}', 'flush'],
-            [(0, CLUSTER, (0, NEW))])
-        self.assertEqual(first, [(0, DEP_FLUSH), (1, DEP_COVERED)])
+            [(0, CLUSTER, (0, NEW))], 'l2',
+            [(0, DEP_FLUSH), (1, DEP_COVERED)], ['l2'])
         say('fail_l2_write',
             'flushed unlocked, found the dependency covered, and its L2 '
             'write failed with EIO; no corruption, each crash point read '
-            'zeros or new data',
-            crash_points=points, log_entries=n, first_call_rounds=first)
-
+            'zeros or new data', **ev)
 
 if os.path.exists(evidence):
     os.remove(evidence)
