@@ -14,6 +14,10 @@
  * core's receive FIFO, byte by byte, with the status register's "receive
  * FIFO not empty" bit while any is left.
  *
+ * Its probe of the vendor command 0xfcfe's answer: x-fcfe-returns is 1 at
+ * the start, and the answer carries as many zero bytes after its status as
+ * the property says; a number past 251 is refused and changes nothing.
+ *
  * Its config space: the method registers, 0xe8 to 0xff, read zero after a
  * write.
  *
@@ -32,6 +36,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qobject/qdict.h"
 #include "libqtest.h"
 #include "libqos/pci.h"
 #include "libqos/pci-pc.h"
@@ -40,7 +45,8 @@
 
 #define BT_DEVICE "reims-bt-uart"
 #define BT_SLOT 0x1e
-#define BT_ARGS "-M q35 -nodefaults -device " BT_DEVICE ",addr=1e.0"
+#define BT_ARGS "-M q35 -nodefaults -device " BT_DEVICE ",id=bt0,addr=1e.0"
+#define BT_PATH "/machine/peripheral/bt0"
 
 /* The library's method registers, where the stubs write. */
 #define BT_METHOD_REGS 0xe8
@@ -177,7 +183,6 @@ static void test_reset_over_the_line(void)
     bt_port_close(&p);
 }
 
-/* The method registers read zero, before a write and after one. */
 /*
  * The UART's own reset (SRR bit 0) puts the 16550's registers back at the
  * values the machine's reset gives them, and clears the halt-TX register.
@@ -220,6 +225,7 @@ static void test_uart_reset(void)
     bt_port_close(&p);
 }
 
+/* The method registers read zero, before a write and after one. */
 static void test_config_space(void)
 {
     BtPort p;
@@ -233,6 +239,91 @@ static void test_config_space(void)
         qpci_config_writel(p.dev, reg, 0xffffffff);
         g_assert_cmphex(qpci_config_readl(p.dev, reg), ==, 0);
     }
+    bt_port_close(&p);
+}
+
+/* The bytes of what through the transmitter, FIFOs on and cleared first. */
+static void bt_send(BtPort *p, const uint8_t *what, size_t size)
+{
+    size_t i;
+
+    qpci_io_writel(p->dev, p->bar, BT_FCR, 0x07);
+    for (i = 0; i < size; i++) {
+        g_assert(qpci_io_readl(p->dev, p->bar, BT_LSR) & BT_LSR_THRE);
+        qpci_io_writel(p->dev, p->bar, BT_THR, what[i]);
+    }
+}
+
+/* The receive FIFO holds exactly the bytes of what. */
+static void bt_expect(BtPort *p, const uint8_t *what, size_t size)
+{
+    size_t i;
+
+    for (i = 0; i < size; i++) {
+        g_assert(qpci_io_readl(p->dev, p->bar, BT_LSR) & BT_LSR_DR);
+        g_assert_cmphex(qpci_io_readl(p->dev, p->bar, BT_RBR) & 0xff, ==,
+                        what[i]);
+    }
+    g_assert(!(qpci_io_readl(p->dev, p->bar, BT_LSR) & BT_LSR_DR));
+}
+
+/* x-fcfe-returns's value. */
+static int64_t bt_fcfe_returns(BtPort *p)
+{
+    QDict *resp;
+    int64_t v;
+
+    resp = qtest_qmp(p->qts, "{'execute': 'qom-get', 'arguments':"
+                     " {'path': '" BT_PATH "', 'property': 'x-fcfe-returns'}}");
+    g_assert(qdict_haskey(resp, "return"));
+    v = qdict_get_int(resp, "return");
+    qobject_unref(resp);
+    return v;
+}
+
+/* Sets x-fcfe-returns to value; whether QEMU took it. */
+static bool bt_set_fcfe_returns(BtPort *p, int64_t value)
+{
+    QDict *resp;
+    bool ok;
+
+    resp = qtest_qmp(p->qts, "{'execute': 'qom-set', 'arguments':"
+                     " {'path': '" BT_PATH "', 'property': 'x-fcfe-returns',"
+                     " 'value': %" PRId64 "}}", value);
+    ok = qdict_haskey(resp, "return");
+    qobject_unref(resp);
+    return ok;
+}
+
+/*
+ * The answer to the vendor command 0xfcfe: one zero byte after the status at
+ * the start, then as many as x-fcfe-returns says.
+ */
+static void test_fcfe_returns(void)
+{
+    static const uint8_t fcfe[] = { 0x01, 0xfe, 0xfc, 0x01, 0x01 };
+    static const uint8_t one[] = {
+        0x04, 0x0e, 0x05, 0x01, 0xfe, 0xfc, 0x00, 0x00,
+    };
+    static const uint8_t four[] = {
+        0x04, 0x0e, 0x08, 0x01, 0xfe, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    BtPort p;
+
+    if (!bt_port_open(&p)) {
+        return;
+    }
+    g_assert_cmpint(bt_fcfe_returns(&p), ==, 1);
+    bt_send(&p, fcfe, sizeof(fcfe));
+    bt_expect(&p, one, sizeof(one));
+    g_assert(bt_set_fcfe_returns(&p, 4));
+    g_assert_cmpint(bt_fcfe_returns(&p), ==, 4);
+    bt_send(&p, fcfe, sizeof(fcfe));
+    bt_expect(&p, four, sizeof(four));
+    g_assert(!bt_set_fcfe_returns(&p, 252));
+    g_assert_cmpint(bt_fcfe_returns(&p), ==, 4);
+    bt_send(&p, fcfe, sizeof(fcfe));
+    bt_expect(&p, four, sizeof(four));
     bt_port_close(&p);
 }
 
@@ -438,6 +529,7 @@ int main(int argc, char **argv)
                    test_reset_over_the_line);
     qtest_add_func("/reims-bt-uart/uart-reset", test_uart_reset);
     qtest_add_func("/reims-bt-uart/config-space", test_config_space);
+    qtest_add_func("/reims-bt-uart/fcfe-returns", test_fcfe_returns);
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
     return g_test_run();
 }
