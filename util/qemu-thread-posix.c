@@ -424,11 +424,11 @@ static int wake_slice_read(struct wake_slice_attr *attr)
 
 /*
  * The calling thread, one QEMU starts, runs with the kernel's own
- * slice in place of WAKE_SLICE_NS, where it inherited that from the
- * thread that made it: the main loop's threads, made after it asked,
- * keep the kernel's slice as the threads made before it do. A slice
- * the host gave the process otherwise stays, and a kernel that refuses
- * the request leaves the thread as it started.
+ * slice in place of WAKE_SLICE_NS, where it inherited that from a
+ * thread that set it without SCHED_FLAG_RESET_ON_FORK, which
+ * qemu_thread_ask_wake_slice() adds. A slice the host gave the process
+ * otherwise stays, and a kernel that refuses the request leaves the
+ * thread as it started.
  */
 static void wake_slice_drop_inherited(void)
 {
@@ -447,10 +447,16 @@ static void wake_slice_drop_inherited(void)
 
 /*
  * The calling thread, one of @what on the guest's wake path, asks for
- * WAKE_SLICE_NS, keeping its policy, nice and reset-on-fork flag as
- * the kernel reads them (a lower nice would need privilege). The first
- * of @what, by *@logged, logs the slice it reads back, or that the
- * kernel refused the request; nothing else follows from either.
+ * WAKE_SLICE_NS, keeping its policy and nice as the kernel reads them
+ * (a lower nice would need privilege), with SCHED_FLAG_RESET_ON_FORK,
+ * which an unprivileged thread may set and not clear: the kernel starts
+ * each thread it makes at its own slice, with the flag cleared, and a
+ * negative nice at 0. A thread a third party starts from it (GLib's, a
+ * driver's), which qemu_thread_start() never sees, so keeps the
+ * kernel's slice, and a thread that wants WAKE_SLICE_NS asks for it
+ * itself. The first of @what, by *@logged, logs the slice it reads
+ * back, or that the kernel refused the request; nothing else follows
+ * from either.
  */
 void qemu_thread_ask_wake_slice(const char *what, int *logged)
 {
@@ -464,7 +470,7 @@ void qemu_thread_ask_wake_slice(const char *what, int *logged)
     }
     if (!r) {
         attr.size = sizeof(attr);
-        attr.sched_flags &= 0x01; /* SCHED_FLAG_RESET_ON_FORK */
+        attr.sched_flags = 0x01; /* SCHED_FLAG_RESET_ON_FORK */
         attr.sched_runtime = WAKE_SLICE_NS;
         attr.sched_deadline = 0;
         attr.sched_period = 0;
