@@ -16,6 +16,9 @@ system_ss.add(when: 'CONFIG_RTL8139_PCI', if_true: files('rtl8139.c'))
 system_ss.add(when: 'CONFIG_TULIP', if_true: files('tulip.c'))
 system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
 system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
+# reims-vgpu's Wi-Fi chip model; reims-vgpu's Wi-Fi device is its host side.
+system_ss.add(when: [reims_vgpu, 'CONFIG_REIMS_WLAN_PCI'],
+              if_true: files('reims-wlan-pci.c'))
 
 system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
 system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
