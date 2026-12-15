@@ -84,6 +84,7 @@ socket_listen(int num) "backlog: %d"
 qemu_mutex_lock(void *mutex, const char *file, const int line) "waiting on mutex %p (%s:%d)"
 qemu_mutex_locked(void *mutex, const char *file, const int line) "taken mutex %p (%s:%d)"
 qemu_mutex_unlock(void *mutex, const char *file, const int line) "released mutex %p (%s:%d)"
+qemu_thread_wake_slice(const char *what, uint64_t asked_us, uint64_t runs_us, int err) "%s thread asked for a %" PRIu64 " us CPU slice: runs with %" PRIu64 " us, err %d"
 
 # vfio-helpers.c
 qemu_vfio_dma_reset_temporary(void *s) "s %p"
