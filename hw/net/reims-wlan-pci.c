@@ -19,7 +19,11 @@
  *    bases into, RVG_WIRELESS_CONFIG_WINDOW_A and _B, are writable, and every
  *    guest write at 0x40 and up goes on to the library. The capabilities sit
  *    clear of them: power management at 0x48, MSI at 0x58 and, on a PCIe
- *    bus, the PCIe capability at 0xac.
+ *    bus, the PCIe capability at 0xac, an endpoint's (an integrated
+ *    endpoint's on the root complex), the list running 0xac, 0x58, 0x48. Its
+ *    link is QEMU's for an endpoint, x1 at 2.5 GT/s with L0s, the model's
+ *    choice. On a conventional bus the device is a PCI device, with no PCIe
+ *    capability.
  *  - The library's callbacks run on the vCPU, inside those calls, under the
  *    BQL: its DMA through pci_dma_read and pci_dma_write, which honour the
  *    guest's bus mastering, and its interrupt as an MSI at each rise where
@@ -336,8 +340,9 @@ static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
     if (msi_init(dev, REIMS_WLAN_MSI_OFFSET, 1, true, false, errp) < 0) {
         goto fail;
     }
-    if (pci_is_express(dev) &&
-        pcie_endpoint_cap_init(dev, REIMS_WLAN_EXP_OFFSET) < 0) {
+    if (!pci_bus_is_express(pci_get_bus(dev))) {
+        dev->cap_present &= ~QEMU_PCI_CAP_EXPRESS;
+    } else if (pcie_endpoint_cap_init(dev, REIMS_WLAN_EXP_OFFSET) < 0) {
         error_setg(errp, "%s: the PCIe capability", TYPE_REIMS_WLAN_PCI);
         goto fail;
     }
@@ -502,11 +507,22 @@ static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)
     pci->config_write = reims_wlan_pci_write_config;
 }
 
+/*
+ * The device is PCI Express from its start, as config space is sized by it
+ * before realize, which keeps it only on a PCIe bus: QEMU sets it for a
+ * device of both kinds on neither.
+ */
+static void reims_wlan_pci_instance_init(Object *obj)
+{
+    PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
+}
+
 static const TypeInfo reims_wlan_pci_types[] = {
     {
         .name          = TYPE_REIMS_WLAN_PCI,
         .parent        = TYPE_PCI_DEVICE,
         .instance_size = sizeof(ReimsWlanPCIState),
+        .instance_init = reims_wlan_pci_instance_init,
         .class_init    = reims_wlan_pci_class_init,
         .interfaces = (const InterfaceInfo[]) {
             { INTERFACE_PCIE_DEVICE },
