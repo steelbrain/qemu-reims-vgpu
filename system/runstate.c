@@ -1077,6 +1077,19 @@ static bool main_loop_should_exit(int *status)
 int qemu_main_loop(void)
 {
     int status = EXIT_SUCCESS;
+#ifdef CONFIG_LINUX
+    static int slice_logged;
+
+    /*
+     * reims-vgpu: the main loop is on the guest's wake path: its timers
+     * and callbacks, the devices' among them, run here, under the lock
+     * a vCPU's exit may wait for. It asks once the machine is made, so
+     * the threads made before it keep the kernel's slice, and the
+     * threads QEMU makes from it later drop the slice as they start
+     * (qemu_thread_create's).
+     */
+    qemu_thread_ask_wake_slice("main-loop", &slice_logged);
+#endif
 
     while (!main_loop_should_exit(&status)) {
         main_loop_wait(false);
