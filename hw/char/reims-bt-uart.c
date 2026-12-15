@@ -33,13 +33,6 @@
  *    harness stops the VM), the library logs its counts: every command by
  *    opcode, the vendor commands acknowledged without acting by opcode, the
  *    patch's blocks, the controller's restarts and the ACPI methods' calls.
- *  - x-fcfe-returns (RVG_BLUETOOTH_FCFE_RETURNS by default, settable at any
- *    time) is how many zero bytes follow the status in the controller's
- *    answer to the vendor command 0xfcfe
- *    (rvg_bluetooth_device_set_fcfe_returns): a probe of how many the
- *    guest's Bluetooth stack reads, which goes once that is known. 0 makes
- *    the answers walk a list of lengths, one an answer, each the status,
- *    the command's parameter byte echoed, then zeros, and each logged.
  *
  * Its ACPI node, which QEMU builds under the PCI bus's node, is named URT0
  * in place of QEMU's S<devfn>: the guest's driver for this kind of port
@@ -185,7 +178,6 @@ struct ReimsBtUartState {
     bool accessed;
 
     MACAddr address;
-    uint32_t fcfe_returns;
 };
 
 /*
@@ -463,42 +455,6 @@ static void reims_bt_uart_write_config(PCIDevice *dev, uint32_t addr,
     }
 }
 
-static void reims_bt_fcfe_returns_get(Object *obj, Visitor *v,
-                                      const char *name, void *opaque,
-                                      Error **errp)
-{
-    ReimsBtUartState *s = REIMS_BT_UART(obj);
-
-    visit_type_uint32(v, name, &s->fcfe_returns, errp);
-}
-
-static void reims_bt_fcfe_returns_set(Object *obj, Visitor *v,
-                                      const char *name, void *opaque,
-                                      Error **errp)
-{
-    ReimsBtUartState *s = REIMS_BT_UART(obj);
-    RvgStatus status;
-    uint32_t value;
-
-    if (!visit_type_uint32(v, name, &value, errp)) {
-        return;
-    }
-    if (value > RVG_BLUETOOTH_MAX_FCFE_RETURNS) {
-        error_setg(errp, "%s: %s is at most %d", TYPE_REIMS_BT_UART, name,
-                   RVG_BLUETOOTH_MAX_FCFE_RETURNS);
-        return;
-    }
-    if (s->device) {
-        status = rvg_bluetooth_device_set_fcfe_returns(s->device, value);
-        if (status != RVG_OK) {
-            error_setg(errp, "%s: rvg_bluetooth_device_set_fcfe_returns: %s",
-                       TYPE_REIMS_BT_UART, rvg_status_message(status));
-            return;
-        }
-    }
-    s->fcfe_returns = value;
-}
-
 static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
 {
     ReimsBtUartState *s = REIMS_BT_UART(dev);
@@ -516,12 +472,6 @@ static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "%s: rvg_bluetooth_device_create: %s",
                    TYPE_REIMS_BT_UART, rvg_status_message(status));
         return;
-    }
-    status = rvg_bluetooth_device_set_fcfe_returns(s->device, s->fcfe_returns);
-    if (status != RVG_OK) {
-        error_setg(errp, "%s: rvg_bluetooth_device_set_fcfe_returns: %s",
-                   TYPE_REIMS_BT_UART, rvg_status_message(status));
-        goto fail;
     }
 
     s->line = qemu_chardev_new(NULL, TYPE_CHARDEV_REIMS_BT, NULL, NULL,
@@ -692,7 +642,6 @@ static void reims_bt_uart_init(Object *obj)
     ReimsBtUartState *s = REIMS_BT_UART(obj);
 
     object_initialize_child(obj, "serial", &s->serial, TYPE_SERIAL);
-    s->fcfe_returns = RVG_BLUETOOTH_FCFE_RETURNS;
 }
 
 static const VMStateDescription vmstate_reims_bt_uart = {
@@ -722,9 +671,6 @@ static void reims_bt_uart_class_init(ObjectClass *klass, const void *data)
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_bt_write_counts_set, NULL, NULL);
-    object_class_property_add(klass, "x-fcfe-returns", "uint32",
-                              &uint32_type_info, reims_bt_fcfe_returns_get,
-                              reims_bt_fcfe_returns_set, NULL, NULL);
 
     pci->vendor_id = RVG_BLUETOOTH_PCI_VENDOR_ID;
     pci->device_id = RVG_BLUETOOTH_PCI_DEVICE_ID;
