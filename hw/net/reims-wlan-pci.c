@@ -111,6 +111,8 @@ struct ReimsWlanPCIState {
     MemoryRegion memory;
     RvgWirelessDevice *device;
     QEMUTimer *counts;
+    /* The interrupt's level as the library last set it. */
+    bool asserted;
 
     uint32_t device_id;
     uint32_t chip_id;
@@ -198,12 +200,17 @@ static bool reims_wlan_dma_write(void *ctx, uint64_t address,
     return pci_dma_write(PCI_DEVICE(ctx), address, data, len) == MEMTX_OK;
 }
 
-/* The interrupt's level: an MSI at each rise where the guest enabled MSI,
- * else INTx at the level. */
+/*
+ * The interrupt's level: an MSI at each rise where the guest enabled MSI,
+ * else INTx at the level. The level is kept, for the guest's turning MSI off
+ * (reims_wlan_pci_write_config).
+ */
 static void reims_wlan_set_interrupt(void *ctx, bool asserted)
 {
-    PCIDevice *dev = PCI_DEVICE(ctx);
+    ReimsWlanPCIState *s = ctx;
+    PCIDevice *dev = PCI_DEVICE(s);
 
+    s->asserted = asserted;
     if (msi_enabled(dev)) {
         if (asserted) {
             msi_notify(dev, 0);
@@ -237,12 +244,22 @@ static void reims_wlan_write_counts_set(Object *obj, Visitor *v,
     }
 }
 
+/*
+ * A config write. The interrupt's level follows the guest's MSI enable both
+ * ways: turning MSI on lowers INTx (msi_write_config), and turning it off
+ * while the interrupt is asserted raises INTx, as the chip's condition still
+ * stands and INTx is how it signals once MSI is off.
+ */
 static void reims_wlan_pci_write_config(PCIDevice *dev, uint32_t addr,
                                         uint32_t value, int len)
 {
     ReimsWlanPCIState *s = REIMS_WLAN_PCI(dev);
+    bool msi_was = msi_enabled(dev);
 
     pci_default_write_config(dev, addr, value, len);
+    if (msi_was && !msi_enabled(dev) && s->asserted) {
+        pci_set_irq(dev, 1);
+    }
     if (addr >= PCI_CONFIG_HEADER_SIZE && s->device) {
         rvg_wireless_device_config_write(s->device, addr, value, len);
     }
@@ -390,6 +407,7 @@ static void reims_wlan_pci_reset(Object *obj, ResetType type)
     if (s->device) {
         rvg_wireless_device_reset(s->device);
     }
+    s->asserted = false;
     pci_set_irq(dev, 0);
 }
 
