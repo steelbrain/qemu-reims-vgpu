@@ -43,6 +43,9 @@
  * One per bus: realize refuses a second port on a bus, whose ACPI node would
  * take the first's name, and takes a second behind a bridge.
  *
+ * Its register log: the slots read and written since the last log, at most
+ * 16 of each with how many more, logged at x-write-counts.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -738,6 +741,72 @@ static void test_one_per_bus(void)
     qtest_quit(qts);
 }
 
+/*
+ * The register log at x-write-counts names at most 16 slots of each kind,
+ * then how many more, and counts from the last log: after one, the next
+ * names only what came since, and with nothing since, there is no line. The
+ * log goes to QEMU's stderr, here into a file through the shell's
+ * redirection, which a Windows host's QEMU start has not.
+ */
+static void test_slot_log(void)
+{
+#ifdef _WIN32
+    g_test_skip("the stderr redirection is a POSIX shell's");
+#else
+    g_autofree char *dir = NULL;
+    g_autofree char *log_path = NULL;
+    g_autofree char *args = NULL;
+    g_autofree char *log = NULL;
+    g_autoptr(GString) first = g_string_new("registers read:");
+    const char *at;
+    BtPort p;
+    int slot, lines = 0;
+
+    if (!qtest_has_device(BT_DEVICE)) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    dir = g_dir_make_tmp("reims-bt-uart-test-XXXXXX", NULL);
+    g_assert(dir);
+    log_path = g_build_filename(dir, "stderr.log", NULL);
+    args = g_strdup_printf("-M q35 -nodefaults -device " BT_DEVICE
+                           ",id=bt,addr=1e.0 2> %s", log_path);
+    p.qts = qtest_init(args);
+    p.bus = qpci_new_pc(p.qts, NULL);
+    p.dev = qpci_device_find(p.bus, QPCI_DEVFN(BT_SLOT, 0));
+    g_assert(p.dev);
+    qpci_device_enable(p.dev);
+    p.bar = qpci_iomap(p.dev, 0, NULL);
+
+    for (slot = 0; slot < 0x1000 / 4; slot++) {
+        qpci_io_readl(p.dev, p.bar, slot * 4);
+    }
+    qtest_qom_set_bool(p.qts, "/machine/peripheral/bt", "x-write-counts",
+                       true);
+    qtest_qom_set_bool(p.qts, "/machine/peripheral/bt", "x-write-counts",
+                       true);
+    qpci_io_readl(p.dev, p.bar, BT_USR);
+    qtest_qom_set_bool(p.qts, "/machine/peripheral/bt", "x-write-counts",
+                       true);
+    bt_port_close(&p);
+
+    g_assert(g_file_get_contents(log_path, &log, NULL, NULL));
+    for (slot = 0; slot < 16; slot++) {
+        g_string_append_printf(first, " 0x%03x x1", slot * 4);
+    }
+    g_string_append(first, " and 1008 more; written: none\n");
+    for (at = strstr(log, "registers read:"); at;
+         at = strstr(at + 1, "registers read:")) {
+        lines++;
+    }
+    g_assert_cmpint(lines, ==, 2);
+    g_assert(strstr(log, first->str));
+    g_assert(strstr(log, "registers read: 0x07c x1; written: none\n"));
+    unlink(log_path);
+    rmdir(dir);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -753,5 +822,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-bt-uart/byte-lanes", test_byte_lanes);
     qtest_add_func("/reims-bt-uart/bus-reset", test_bus_reset);
     qtest_add_func("/reims-bt-uart/one-per-bus", test_one_per_bus);
+    qtest_add_func("/reims-bt-uart/slot-log", test_slot_log);
     return g_test_run();
 }
