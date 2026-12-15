@@ -895,6 +895,7 @@ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus)
 {
     int devfn;
     Aml *dev;
+    const char *name;
 
     for (devfn = 0; devfn < ARRAY_SIZE(bus->devices); devfn++) {
         /* ACPI spec: 1.0b: Table 6-2 _ADR Object Bus Types, PCI type */
@@ -905,8 +906,18 @@ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus)
             continue;
         }
 
-        /* start to compose PCI device descriptor */
-        dev = aml_device("S%.02X", devfn);
+        /*
+         * start to compose PCI device descriptor, under the name the device
+         * gives its node where it gives one: the hotplug slots refer to
+         * S<devfn>, so such a device is not hotpluggable
+         */
+        name = get_dev_aml_name(DEVICE(pdev));
+        if (name) {
+            assert(!DEVICE_GET_CLASS(pdev)->hotpluggable);
+            dev = aml_device("%s", name);
+        } else {
+            dev = aml_device("S%.02X", devfn);
+        }
         aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
 
         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);
