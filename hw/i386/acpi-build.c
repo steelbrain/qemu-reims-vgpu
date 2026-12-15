@@ -909,6 +909,9 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
          * The host bridge's address, slot 0 function 0: the path of a device
          * below it then names PCI0@0, the form by which the guest's
          * Bluetooth stack finds the ACPI methods of reims-bt-uart's node.
+         * The node then holds both _HID and _ADR, where ACPI says a device
+         * should hold one, and iasl warns about it. It is kept: the guest
+         * needs the path, and boots with both there reach the methods.
          */
         aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
         aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
