@@ -27,6 +27,10 @@
  *
  * Its MAC: realize refuses a group address.
  *
+ * The ACPI methods' calls: a stub's writes to the method registers, the
+ * count, the arguments, the returned value and the name, reach the library,
+ * which reports each call by name and arguments in its counts.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -703,6 +707,65 @@ static void test_multicast_mac(void)
                    "mac=01:00:5e:00:00:01," WLAN_IDENTITY);
 }
 
+/*
+ * The stubs' writes for DPWR(1), which echoes, and DWAK(), through the
+ * method registers, reach the library's count of the ACPI methods' calls,
+ * which it logs at x-write-counts: the line a boot's log is read for. Its
+ * log goes to stderr with REIMS_VGPU_LOG set, here into a file through the
+ * shell's redirection, which a Windows host's QEMU start has not.
+ */
+static void test_acpi_method_count(void)
+{
+#ifdef _WIN32
+    g_test_skip("the stderr redirection is a POSIX shell's");
+#else
+    g_autofree char *dir = NULL;
+    g_autofree char *log_path = NULL;
+    g_autofree char *args = NULL;
+    g_autofree char *log = NULL;
+    QTestState *qts;
+    QPCIBus *bus;
+    QPCIDevice *dev;
+
+    if (!qtest_has_device(WLAN_DEVICE)) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    dir = g_dir_make_tmp("reims-wlan-pci-test-XXXXXX", NULL);
+    g_assert(dir);
+    log_path = g_build_filename(dir, "stderr.log", NULL);
+    args = g_strdup_printf("-M q35 -nodefaults -device " WLAN_DEVICE
+                           ",id=wlan,addr=1c.0," WLAN_IDENTITY " 2> %s",
+                           log_path);
+    g_setenv("REIMS_VGPU_LOG", "info", true);
+    qts = qtest_init(args);
+    g_unsetenv("REIMS_VGPU_LOG");
+    bus = qpci_new_pc(qts, NULL);
+    dev = qpci_device_find(bus, QPCI_DEVFN(WLAN_SLOT, 0));
+    g_assert(dev);
+
+    /* DPWR(1): the count, the argument, the echoed value, the name. */
+    qpci_config_writel(dev, WLAN_METHOD_REGS, 1);
+    qpci_config_writel(dev, WLAN_METHOD_REGS + 4, 1);
+    qpci_config_writel(dev, WLAN_METHOD_REGS + 16, 1);
+    qpci_config_writel(dev, WLAN_METHOD_REGS + 20, ldl_le_p("DPWR"));
+    /* DWAK(): the count, the name. */
+    qpci_config_writel(dev, WLAN_METHOD_REGS, 0);
+    qpci_config_writel(dev, WLAN_METHOD_REGS + 20, ldl_le_p("DWAK"));
+    qtest_qom_set_bool(qts, "/machine/peripheral/wlan", "x-write-counts",
+                       true);
+
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(qts);
+    g_assert(g_file_get_contents(log_path, &log, NULL, NULL));
+    g_assert(strstr(log, "wireless: ACPI methods: DPWR called with (0x1) "
+                    "returned 0x1 x1, DWAK called x1"));
+    unlink(log_path);
+    rmdir(dir);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -716,5 +779,7 @@ int main(int argc, char **argv)
                    test_msi_off_while_asserted);
     qtest_add_func("/reims-wlan-pci/one-per-bus", test_one_per_bus);
     qtest_add_func("/reims-wlan-pci/multicast-mac", test_multicast_mac);
+    qtest_add_func("/reims-wlan-pci/acpi-method-count",
+                   test_acpi_method_count);
     return g_test_run();
 }
