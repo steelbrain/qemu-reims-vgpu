@@ -16,6 +16,12 @@
  * and defining in the port's node the stubs DPWR and DISO, which return their
  * argument, and DWAK.
  *
+ * Its interrupt: once the chip's firmware is up and its mailbox interrupt
+ * unmasked, the driver's mailbox data raises it, and its write-1-to-clear
+ * lowers it. MSI off, it is INTx at its level; MSI on, an MSI at its rise and
+ * INTx low. Turning MSI on while it is raised lowers INTx, and turning MSI
+ * off while it is raised raises INTx again.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -41,6 +47,32 @@
 /* The chip's identity has no default; any will do for its PCI side. */
 #define WLAN_ARGS "-M q35 -nodefaults -device " WLAN_DEVICE ",addr=1c.0," \
                   "x-device-id=0x1234,x-chip-id=0x4364"
+
+/*
+ * The chip's bring-up, as reims-vgpu-wireless's tests make it: the first
+ * register window on the ARM core's wrapper, the core halted, a 64-byte
+ * image and its last RAM word written, then the core released.
+ */
+#define WLAN_CONFIG_WINDOW_A 0x80
+#define WLAN_ARM_WRAPPER 0x18102000
+#define WLAN_IO_CONTROL 0x408
+#define WLAN_RESET_CONTROL 0x800
+#define WLAN_RAM_BASE 0x160000
+#define WLAN_RAM_LAST_WORD 0x31fffc
+
+/* The PCIe core's mailbox, at BAR 0's 0x2000, and the driver's data word. */
+#define WLAN_MAILBOX_STATUS 0x2048
+#define WLAN_MAILBOX_MASK 0x204c
+#define WLAN_DOORBELL_1 0x2144
+#define WLAN_MAILBOX_UNMASKED 0x00ff0300
+#define WLAN_STATUS_MAILBOX_DATA 0x100
+#define WLAN_HOST_MAILBOX_DATA 0x1700a0
+
+/* The MSI capability, 64-bit, one vector. */
+#define WLAN_MSI 0x58
+/* Guest RAM the MSI message is aimed at, so the test reads what it wrote. */
+#define WLAN_MSI_TARGET 0x100000
+#define WLAN_MSI_DATA 0x4567
 
 /* The offset of the device's capability of the given ID, or 0. */
 static uint8_t find_capability(QPCIDevice *dev, uint8_t id)
@@ -451,6 +483,170 @@ static void test_acpi_name(void)
     qtest_quit(qts);
 }
 
+typedef struct WlanChip {
+    QTestState *qts;
+    QPCIBus *bus;
+    QPCIDevice *dev;
+    QPCIBar regs;
+    QPCIBar mem;
+} WlanChip;
+
+/*
+ * The chip at 1c.0 with its BARs mapped, its firmware up and its mailbox
+ * interrupt unmasked, MSI aimed at WLAN_MSI_TARGET and off.
+ */
+static bool wlan_chip_up(WlanChip *c)
+{
+    int i;
+
+    if (!qtest_has_device(WLAN_DEVICE)) {
+        g_test_skip("the device is not built");
+        return false;
+    }
+    c->qts = qtest_init(WLAN_ARGS);
+    c->bus = qpci_new_pc(c->qts, NULL);
+    c->dev = qpci_device_find(c->bus, QPCI_DEVFN(WLAN_SLOT, 0));
+    g_assert(c->dev);
+    qpci_device_enable(c->dev);
+    c->regs = qpci_iomap(c->dev, 0, NULL);
+    c->mem = qpci_iomap(c->dev, 2, NULL);
+
+    qpci_config_writel(c->dev, WLAN_CONFIG_WINDOW_A, WLAN_ARM_WRAPPER);
+    qpci_io_writel(c->dev, c->regs, WLAN_IO_CONTROL, 0x23);
+    qpci_io_writel(c->dev, c->regs, WLAN_RESET_CONTROL, 1);
+    for (i = 0; i < 16; i++) {
+        qpci_io_writel(c->dev, c->mem, WLAN_RAM_BASE + i * 4, 0xdeadbeef);
+    }
+    qpci_io_writel(c->dev, c->mem, WLAN_RAM_LAST_WORD, 0xffff0000);
+    qpci_io_writel(c->dev, c->regs, WLAN_IO_CONTROL, 0x3);
+    qpci_io_writel(c->dev, c->regs, WLAN_RESET_CONTROL, 0);
+    qpci_io_writel(c->dev, c->regs, WLAN_IO_CONTROL, 0x1);
+    qpci_io_writel(c->dev, c->regs, WLAN_MAILBOX_MASK, WLAN_MAILBOX_UNMASKED);
+
+    g_assert(qpci_config_readw(c->dev, WLAN_MSI + PCI_MSI_FLAGS) &
+             PCI_MSI_FLAGS_64BIT);
+    qpci_config_writel(c->dev, WLAN_MSI + PCI_MSI_ADDRESS_LO,
+                       WLAN_MSI_TARGET);
+    qpci_config_writel(c->dev, WLAN_MSI + PCI_MSI_ADDRESS_HI, 0);
+    qpci_config_writew(c->dev, WLAN_MSI + PCI_MSI_DATA_64, WLAN_MSI_DATA);
+    qtest_writel(c->qts, WLAN_MSI_TARGET, 0);
+    return true;
+}
+
+static void wlan_chip_down(WlanChip *c)
+{
+    qpci_iounmap(c->dev, c->regs);
+    qpci_iounmap(c->dev, c->mem);
+    g_free(c->dev);
+    qpci_free_pc(c->bus);
+    qtest_quit(c->qts);
+}
+
+/* The driver's mailbox data, which raises the chip's interrupt. */
+static void wlan_raise(WlanChip *c)
+{
+    qpci_io_writel(c->dev, c->mem, WLAN_HOST_MAILBOX_DATA, 1);
+    qpci_io_writel(c->dev, c->regs, WLAN_DOORBELL_1, 1);
+    g_assert_cmphex(qpci_io_readl(c->dev, c->regs, WLAN_MAILBOX_STATUS) &
+                    WLAN_STATUS_MAILBOX_DATA, ==, WLAN_STATUS_MAILBOX_DATA);
+}
+
+/* The driver's write-1-to-clear, which lowers it. */
+static void wlan_lower(WlanChip *c)
+{
+    qpci_io_writel(c->dev, c->regs, WLAN_MAILBOX_STATUS,
+                   WLAN_STATUS_MAILBOX_DATA);
+    g_assert_cmphex(qpci_io_readl(c->dev, c->regs, WLAN_MAILBOX_STATUS) &
+                    WLAN_STATUS_MAILBOX_DATA, ==, 0);
+}
+
+/* MSI on or off, as the guest's driver writes the enable bit. */
+static void wlan_msi(WlanChip *c, bool on)
+{
+    uint16_t flags = qpci_config_readw(c->dev, WLAN_MSI + PCI_MSI_FLAGS);
+
+    flags = on ? flags | PCI_MSI_FLAGS_ENABLE : flags & ~PCI_MSI_FLAGS_ENABLE;
+    qpci_config_writew(c->dev, WLAN_MSI + PCI_MSI_FLAGS, flags);
+}
+
+/* INTx's level, as the config status's interrupt bit shows it. */
+static bool wlan_intx(WlanChip *c)
+{
+    return qpci_config_readw(c->dev, PCI_STATUS) & PCI_STATUS_INTERRUPT;
+}
+
+/* What the MSI target holds: the message's data after an MSI, else 0. */
+static uint32_t wlan_msi_sent(WlanChip *c)
+{
+    uint32_t v = qtest_readl(c->qts, WLAN_MSI_TARGET);
+
+    qtest_writel(c->qts, WLAN_MSI_TARGET, 0);
+    return v;
+}
+
+/*
+ * The interrupt raised with MSI off, then MSI on: INTx goes low, and stays
+ * low through the lowering and MSI's turning off; with MSI on, a rise sends
+ * the MSI and leaves INTx low.
+ */
+static void test_msi_on_while_asserted(void)
+{
+    WlanChip c;
+
+    if (!wlan_chip_up(&c)) {
+        return;
+    }
+    g_assert(!wlan_intx(&c));
+    wlan_raise(&c);
+    g_assert(wlan_intx(&c));
+    g_assert_cmphex(wlan_msi_sent(&c), ==, 0);
+    wlan_msi(&c, true);
+    g_assert(!wlan_intx(&c));
+    wlan_lower(&c);
+    g_assert(!wlan_intx(&c));
+    wlan_raise(&c);
+    g_assert_cmphex(wlan_msi_sent(&c), ==, WLAN_MSI_DATA);
+    g_assert(!wlan_intx(&c));
+    wlan_lower(&c);
+    wlan_msi(&c, false);
+    g_assert(!wlan_intx(&c));
+    g_assert_cmphex(wlan_msi_sent(&c), ==, 0);
+    wlan_chip_down(&c);
+}
+
+/*
+ * MSI turned off while the interrupt is raised raises INTx, whether the
+ * interrupt rose with MSI on or before MSI was turned on; the lowering then
+ * lowers INTx.
+ */
+static void test_msi_off_while_asserted(void)
+{
+    WlanChip c;
+
+    if (!wlan_chip_up(&c)) {
+        return;
+    }
+    wlan_msi(&c, true);
+    wlan_raise(&c);
+    g_assert_cmphex(wlan_msi_sent(&c), ==, WLAN_MSI_DATA);
+    g_assert(!wlan_intx(&c));
+    wlan_msi(&c, false);
+    g_assert(wlan_intx(&c));
+    wlan_lower(&c);
+    g_assert(!wlan_intx(&c));
+
+    wlan_raise(&c);
+    g_assert(wlan_intx(&c));
+    wlan_msi(&c, true);
+    g_assert(!wlan_intx(&c));
+    wlan_msi(&c, false);
+    g_assert(wlan_intx(&c));
+    wlan_lower(&c);
+    g_assert(!wlan_intx(&c));
+    g_assert_cmphex(wlan_msi_sent(&c), ==, 0);
+    wlan_chip_down(&c);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -458,5 +654,9 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-wlan-pci/config-space", test_config_space);
     qtest_add_func("/reims-wlan-pci/pcie", test_pcie);
     qtest_add_func("/reims-wlan-pci/acpi-name", test_acpi_name);
+    qtest_add_func("/reims-wlan-pci/msi-on-while-asserted",
+                   test_msi_on_while_asserted);
+    qtest_add_func("/reims-wlan-pci/msi-off-while-asserted",
+                   test_msi_off_while_asserted);
     return g_test_run();
 }
