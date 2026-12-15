@@ -905,6 +905,9 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A08")));
         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
         aml_append(dev, aml_name_decl("_UID", aml_int(pcmc->pci_root_uid)));
+        if (pcms->pci0_adr) {
+            aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
+        }
         aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
         aml_append(dev, build_pci_bridge_edsm());
         aml_append(sb_scope, dev);
