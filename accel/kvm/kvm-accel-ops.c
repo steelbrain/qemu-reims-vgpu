@@ -32,8 +32,11 @@ static void *kvm_vcpu_thread_fn(void *arg)
 {
     CPUState *cpu = arg;
     int r;
+    static int slice_logged;
 
     rcu_register_thread();
+    /* reims-vgpu: every vCPU is on the guest's wake path. */
+    qemu_thread_ask_wake_slice("vCPU", &slice_logged);
 
     bql_lock();
     qemu_thread_get_self(cpu->thread);

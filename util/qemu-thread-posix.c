@@ -17,6 +17,11 @@
 #include "qemu-thread-common.h"
 #include "qemu/tsan.h"
 #include "qemu/bitmap.h"
+#include "qemu/error-report.h"
+
+#ifdef CONFIG_LINUX
+#include <sys/syscall.h>
+#endif
 
 #if defined(CONFIG_PTHREAD_SET_NAME_NP) || defined(CONFIG_PTHREAD_GET_NAME_NP)
 #include <pthread_np.h>
@@ -381,6 +386,110 @@ typedef struct {
     char *name;
 } QemuThreadArgs;
 
+#ifdef CONFIG_LINUX
+/*
+ * reims-vgpu: the CPU slice a thread on the guest's wake path asks
+ * Linux for, in nanoseconds: the shortest the kernel grants a fair
+ * task (__setparam_fair, kernel/sched/fair.c, clamps sched_attr's
+ * sched_runtime to 0.1 to 100 ms). A waking task of a shorter slice
+ * than the running one's preempts it at once where it is eligible, so
+ * a wake waits for no other task's slice; its share of the CPU stays
+ * what its weight and its cgroup's give it. The library's threads on
+ * the same path ask the same (reims-vgpu-vulkan's os/linux/hints.rs,
+ * "The wake slice").
+ */
+#define WAKE_SLICE_NS 100000ULL
+
+/* struct sched_attr as every kernel with sched_setattr takes it. */
+struct wake_slice_attr {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+};
+
+/* The calling thread's attributes, or -errno. */
+static int wake_slice_read(struct wake_slice_attr *attr)
+{
+    memset(attr, 0, sizeof(*attr));
+    if (syscall(SYS_sched_getattr, 0, attr, sizeof(*attr), 0)) {
+        return -errno;
+    }
+    return 0;
+}
+
+/*
+ * The calling thread, one QEMU starts, runs with the kernel's own
+ * slice in place of WAKE_SLICE_NS, where it inherited that from the
+ * thread that made it: the main loop's threads, made after it asked,
+ * keep the kernel's slice as the threads made before it do. A slice
+ * the host gave the process otherwise stays, and a kernel that refuses
+ * the request leaves the thread as it started.
+ */
+static void wake_slice_drop_inherited(void)
+{
+    struct wake_slice_attr attr;
+
+    if (wake_slice_read(&attr) || attr.sched_runtime != WAKE_SLICE_NS) {
+        return;
+    }
+    attr.size = sizeof(attr);
+    attr.sched_flags &= 0x01; /* SCHED_FLAG_RESET_ON_FORK */
+    attr.sched_runtime = 0;
+    attr.sched_deadline = 0;
+    attr.sched_period = 0;
+    syscall(SYS_sched_setattr, 0, &attr, 0);
+}
+
+/*
+ * The calling thread, one of @what on the guest's wake path, asks for
+ * WAKE_SLICE_NS, keeping its policy, nice and reset-on-fork flag as
+ * the kernel reads them (a lower nice would need privilege). The first
+ * of @what, by *@logged, logs the slice it reads back, or that the
+ * kernel refused the request; nothing else follows from either.
+ */
+void qemu_thread_ask_wake_slice(const char *what, int *logged)
+{
+    struct wake_slice_attr attr;
+    int r = wake_slice_read(&attr);
+
+    if (!r && attr.sched_policy != SCHED_OTHER &&
+        attr.sched_policy != SCHED_BATCH &&
+        attr.sched_policy != SCHED_IDLE) {
+        r = -EINVAL;
+    }
+    if (!r) {
+        attr.size = sizeof(attr);
+        attr.sched_flags &= 0x01; /* SCHED_FLAG_RESET_ON_FORK */
+        attr.sched_runtime = WAKE_SLICE_NS;
+        attr.sched_deadline = 0;
+        attr.sched_period = 0;
+        if (syscall(SYS_sched_setattr, 0, &attr, 0)) {
+            r = -errno;
+        } else {
+            r = wake_slice_read(&attr);
+        }
+    }
+    if (qatomic_xchg(logged, 1)) {
+        return;
+    }
+    if (r) {
+        warn_report("%s threads keep the scheduler's CPU slice: "
+                    "sched_setattr refused %llu us (%s)",
+                    what, WAKE_SLICE_NS / 1000, strerror(-r));
+    } else {
+        info_report("%s threads ask the scheduler for a %llu us CPU "
+                    "slice and run with %llu us", what,
+                    WAKE_SLICE_NS / 1000,
+                    (unsigned long long)attr.sched_runtime / 1000);
+    }
+}
+#endif
+
 static void *qemu_thread_start(void *args)
 {
     QemuThreadArgs *qemu_thread_args = args;
@@ -394,6 +503,9 @@ static void *qemu_thread_start(void *args)
     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
     g_free(qemu_thread_args->name);
     g_free(qemu_thread_args);
+#ifdef CONFIG_LINUX
+    wake_slice_drop_inherited();
+#endif
 
     /*
      * GCC 11 with glibc 2.17 on PowerPC reports
