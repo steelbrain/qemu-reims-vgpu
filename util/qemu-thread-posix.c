@@ -454,9 +454,10 @@ static void wake_slice_drop_inherited(void)
  * negative nice at 0. A thread a third party starts from it (GLib's, a
  * driver's), which qemu_thread_start() never sees, so keeps the
  * kernel's slice, and a thread that wants WAKE_SLICE_NS asks for it
- * itself. The first of @what, by *@logged, logs the slice it reads
- * back, or that the kernel refused the request; nothing else follows
- * from either.
+ * itself. Each thread traces the slice it reads back, or the kernel's
+ * refusal (qemu_thread_wake_slice); the first of @what, by *@logged,
+ * also warns on stderr where the kernel refused the request. Nothing
+ * else follows from either.
  */
 void qemu_thread_ask_wake_slice(const char *what, int *logged)
 {
@@ -480,18 +481,12 @@ void qemu_thread_ask_wake_slice(const char *what, int *logged)
             r = wake_slice_read(&attr);
         }
     }
-    if (qatomic_xchg(logged, 1)) {
-        return;
-    }
-    if (r) {
+    trace_qemu_thread_wake_slice(what, WAKE_SLICE_NS / 1000,
+                                 r ? 0 : attr.sched_runtime / 1000, r);
+    if (r && !qatomic_xchg(logged, 1)) {
         warn_report("%s threads keep the scheduler's CPU slice: "
                     "sched_setattr refused %llu us (%s)",
                     what, WAKE_SLICE_NS / 1000, strerror(-r));
-    } else {
-        info_report("%s threads ask the scheduler for a %llu us CPU "
-                    "slice and run with %llu us", what,
-                    WAKE_SLICE_NS / 1000,
-                    (unsigned long long)attr.sched_runtime / 1000);
     }
 }
 #endif
