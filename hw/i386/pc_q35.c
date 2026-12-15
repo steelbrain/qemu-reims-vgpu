@@ -338,18 +338,6 @@ static void pc_q35_machine_set_wdat(Object *o, bool value, Error **errp)
     pcms->wdat_enabled = value;
 }
 
-static bool pc_q35_machine_get_pci0_adr(Object *o, Error **errp)
-{
-    PCMachineState *pcms = PC_MACHINE(o);
-    return pcms->pci0_adr;
-}
-
-static void pc_q35_machine_set_pci0_adr(Object *o, bool value, Error **errp)
-{
-    PCMachineState *pcms = PC_MACHINE(o);
-    pcms->pci0_adr = value;
-}
-
 #define DEFINE_Q35_MACHINE(major, minor) \
     DEFINE_PC_VER_MACHINE(pc_q35, "pc-q35", pc_q35_init, false, NULL, major, minor);
 
@@ -385,11 +373,6 @@ static void pc_q35_machine_options(MachineClass *m)
         pc_q35_machine_get_wdat, pc_q35_machine_set_wdat);
     object_class_property_set_description(oc, "wdat",
         "Enable WDAT watchdog support. Default: off");
-    object_class_property_add_bool(oc, "x-pci0-adr",
-        pc_q35_machine_get_pci0_adr, pc_q35_machine_set_pci0_adr);
-    object_class_property_set_description(oc, "x-pci0-adr",
-        "Give the PCI host bridge's ACPI node, PCI0, an _ADR of 0 (a probe). "
-        "Default: off");
 
     compat_props_add(m->compat_props,
                      pc_q35_compat_defaults, pc_q35_compat_defaults_len);

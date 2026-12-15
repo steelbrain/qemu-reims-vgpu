@@ -51,8 +51,6 @@ typedef struct PCMachineState {
 
     bool acpi_build_enabled;
     bool wdat_enabled;
-    /* q35's Device (PCI0) carries Name (_ADR, 0): x-pci0-adr, a probe. */
-    bool pci0_adr;
     bool smbus_enabled;
     bool sata_enabled;
     bool hpet_enabled;
