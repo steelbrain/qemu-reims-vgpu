@@ -33,6 +33,9 @@
  * the package of "compatible" and that string as a buffer, its NUL included;
  * for any other UUID, a buffer of 0.
  *
+ * Its reset at its bus's: a bridge's secondary bus reset puts the 16550's
+ * registers back as the machine's reset does, and empties the FIFOs.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -520,6 +523,115 @@ static void test_acpi(void)
     qtest_quit(qts);
 }
 
+/* Config space through the host bridge's ports, on any bus. */
+static uint32_t cfg_address(int bus, int devfn, int offset)
+{
+    return 0x80000000u | (bus << 16) | (devfn << 8) | (offset & 0xfc);
+}
+
+static uint32_t cfg_readl(QTestState *qts, int bus, int devfn, int offset)
+{
+    qtest_outl(qts, 0xcf8, cfg_address(bus, devfn, offset));
+    return qtest_inl(qts, 0xcfc);
+}
+
+static void cfg_writel(QTestState *qts, int bus, int devfn, int offset,
+                       uint32_t value)
+{
+    qtest_outl(qts, 0xcf8, cfg_address(bus, devfn, offset));
+    qtest_outl(qts, 0xcfc, value);
+}
+
+static void cfg_writew(QTestState *qts, int bus, int devfn, int offset,
+                       uint16_t value)
+{
+    qtest_outl(qts, 0xcf8, cfg_address(bus, devfn, offset));
+    qtest_outw(qts, 0xcfc + (offset & 2), value);
+}
+
+/* The bridge at 1c.0 of bus 0, the port at 02.0 behind it, its BAR here. */
+#define BT_BRIDGE_DEVFN QPCI_DEVFN(0x1c, 0)
+#define BT_BEHIND_DEVFN QPCI_DEVFN(0x02, 0)
+#define BT_BEHIND_BAR 0xe1000000u
+
+/* The port behind the bridge: its BAR 0 mapped, memory decoding on. */
+static void bt_behind_map(QTestState *qts)
+{
+    cfg_writel(qts, 1, BT_BEHIND_DEVFN, PCI_BASE_ADDRESS_0, BT_BEHIND_BAR);
+    cfg_writew(qts, 1, BT_BEHIND_DEVFN, PCI_COMMAND,
+               PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+}
+
+static uint8_t bt_behind_read(QTestState *qts, int reg)
+{
+    return qtest_readl(qts, BT_BEHIND_BAR + reg) & 0xff;
+}
+
+static void bt_behind_write(QTestState *qts, int reg, uint8_t value)
+{
+    qtest_writel(qts, BT_BEHIND_BAR + reg, value);
+}
+
+/*
+ * A port behind a PCIe-to-PCI bridge, its 16550 programmed and its receive
+ * FIFO holding the controller's answer: the bridge's secondary bus reset
+ * puts the 16550's registers back at the values the machine's reset gives
+ * them, empties the FIFO and clears the halt-TX register.
+ */
+static void test_bus_reset(void)
+{
+    static const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+    QTestState *qts;
+    size_t i;
+
+    if (!qtest_has_device(BT_DEVICE) ||
+        !qtest_has_device("pcie-pci-bridge")) {
+        g_test_skip("the device or a PCIe-to-PCI bridge is not built");
+        return;
+    }
+    qts = qtest_init("-M q35 -nodefaults "
+                     "-device pcie-pci-bridge,id=br,bus=pcie.0,addr=1c.0 "
+                     "-device " BT_DEVICE ",bus=br,addr=02.0");
+    /* The bridge: bus 1 behind it, its memory window over the port's BAR. */
+    cfg_writel(qts, 0, BT_BRIDGE_DEVFN, PCI_PRIMARY_BUS, 0x00010100);
+    cfg_writel(qts, 0, BT_BRIDGE_DEVFN, PCI_MEMORY_BASE,
+               ((BT_BEHIND_BAR >> 16) << 16) | (BT_BEHIND_BAR >> 16));
+    cfg_writew(qts, 0, BT_BRIDGE_DEVFN, PCI_COMMAND,
+               PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    g_assert_cmphex(cfg_readl(qts, 1, BT_BEHIND_DEVFN, PCI_VENDOR_ID), ==,
+                    0x06a88086);
+    bt_behind_map(qts);
+
+    bt_behind_write(qts, BT_LCR, 0x1b);
+    bt_behind_write(qts, BT_IER, 0x05);
+    bt_behind_write(qts, BT_MCR, 0x03);
+    bt_behind_write(qts, BT_SCR, 0x5a);
+    bt_behind_write(qts, BT_HTX, 0x01);
+    bt_behind_write(qts, BT_FCR, 0x07);
+    for (i = 0; i < ARRAY_SIZE(reset); i++) {
+        bt_behind_write(qts, BT_THR, reset[i]);
+    }
+    g_assert_cmphex(bt_behind_read(qts, BT_SCR), ==, 0x5a);
+    g_assert(bt_behind_read(qts, BT_LSR) & BT_LSR_DR);
+
+    cfg_writew(qts, 0, BT_BRIDGE_DEVFN, PCI_BRIDGE_CONTROL,
+               PCI_BRIDGE_CTL_BUS_RESET);
+    cfg_writew(qts, 0, BT_BRIDGE_DEVFN, PCI_BRIDGE_CONTROL, 0);
+    /* The port's own config went back too: map it again. */
+    g_assert_cmphex(cfg_readl(qts, 1, BT_BEHIND_DEVFN, PCI_BASE_ADDRESS_0),
+                    ==, 0);
+    bt_behind_map(qts);
+
+    g_assert_cmphex(bt_behind_read(qts, BT_IER), ==, 0);
+    g_assert_cmphex(bt_behind_read(qts, BT_LCR), ==, 0);
+    g_assert_cmphex(bt_behind_read(qts, BT_MCR), ==, 0x08);
+    g_assert_cmphex(bt_behind_read(qts, BT_SCR), ==, 0);
+    g_assert_cmphex(bt_behind_read(qts, BT_IIR), ==, 0x01);
+    g_assert_cmphex(bt_behind_read(qts, BT_LSR) & 0x61, ==, 0x60);
+    g_assert_cmphex(qtest_readl(qts, BT_BEHIND_BAR + BT_HTX), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -532,5 +644,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-bt-uart/fcfe", test_fcfe);
     qtest_add_func("/reims-bt-uart/acpi", test_acpi);
     qtest_add_func("/reims-bt-uart/pci0-adr", test_pci0_adr);
+    qtest_add_func("/reims-bt-uart/bus-reset", test_bus_reset);
     return g_test_run();
 }
