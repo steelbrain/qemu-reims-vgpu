@@ -129,7 +129,12 @@ class TestEnv(contextlib.AbstractContextManager['TestEnv']):
             self.tmp_sock_dir = False
             Path(self.sock_dir).mkdir(parents=True, exist_ok=True)
         except KeyError:
-            self.sock_dir = tempfile.mkdtemp(prefix="qemu-iotests-")
+            # A UNIX socket's path holds at most 107 bytes (103 on macOS),
+            # and the tests name their sockets inside this directory, so it
+            # is made short under /tmp rather than under a TMPDIR whose path
+            # may already be long.
+            self.sock_dir = tempfile.mkdtemp(
+                prefix="s-", dir="/tmp" if os.path.isdir("/tmp") else None)
             self.tmp_sock_dir = True
 
         self.sample_img_dir = os.getenv('SAMPLE_IMG_DIR',
