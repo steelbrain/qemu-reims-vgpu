@@ -280,6 +280,20 @@ static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
     if (pci_pm_init(dev, REIMS_WLAN_PM_OFFSET, errp) < 0) {
         goto fail;
     }
+    /*
+     * PCI PM 1.2 with D0 and D3hot: the guest moves the chip between them
+     * (the state field is writable, PME status write-1-to-clear), and a move
+     * back to D0 keeps the chip's state (No_Soft_Reset). QEMU unmaps the BARs
+     * outside D0.
+     */
+    pci_set_word(config + REIMS_WLAN_PM_OFFSET + PCI_PM_PMC,
+                 PCI_PM_CAP_VER_1_2);
+    pci_set_word(config + REIMS_WLAN_PM_OFFSET + PCI_PM_CTRL,
+                 PCI_PM_CTRL_NO_SOFT_RESET);
+    pci_set_word(dev->wmask + REIMS_WLAN_PM_OFFSET + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
+    pci_set_word(dev->w1cmask + REIMS_WLAN_PM_OFFSET + PCI_PM_CTRL,
+                 PCI_PM_CTRL_PME_STATUS);
     if (msi_init(dev, REIMS_WLAN_MSI_OFFSET, 1, true, false, errp) < 0) {
         goto fail;
     }
