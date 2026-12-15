@@ -596,7 +596,13 @@ static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
     return;
 
 fail:
+    /*
+     * The core's frontend lets go of the line before the line goes, and the
+     * line of the port, before the library's device goes.
+     */
+    qemu_chr_fe_deinit(&s->serial.chr, false);
     if (s->line) {
+        CHARDEV_REIMS_BT(s->line)->port = NULL;
         object_unparent(OBJECT(s->line));
         s->line = NULL;
     }
