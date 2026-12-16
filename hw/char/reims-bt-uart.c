@@ -31,6 +31,14 @@
  *    lines read CTS, DSR and DCD asserted, so the guest's flow control never
  *    holds the line; the line's speed and the guest's RTS and DTR are kept
  *    and change nothing, since bytes pass at once.
+ *  - Where the host's own Bluetooth adapter is shared with the guest, the
+ *    library links the controller to the Bluetooth sharing arbiter, and the
+ *    controller's bytes also come on their own, from the arbiter: the
+ *    library's link thread calls bytes_waiting, which schedules a bottom half
+ *    that moves them into the receive FIFO on the main loop. The guest's LE
+ *    identity, which the controller names to the arbiter, is the controller's
+ *    address with its two top bits set, a static random address
+ *    (reims_bt_identity).
  *  - The interrupt is INTx (pin A), the 16550 core's.
  *  - PCI config: every guest write at 0x40 and up goes on to the library,
  *    and the method registers RVG_BLUETOOTH_CONFIG_METHOD_ARGC to _NAME keep
@@ -74,6 +82,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -186,6 +195,8 @@ struct ReimsBtUartState {
     Chardev *line;
     RvgBluetoothDevice *device;
     QEMUTimer *counts;
+    /* Moves the arbiter's bytes into the receive FIFO (bytes_waiting). */
+    QEMUBH *waiting;
 
     uint32_t htx;
     uint32_t private_block[REIMS_BT_PRIVATE_SIZE / 4];
@@ -218,6 +229,53 @@ static void reims_bt_pull(ReimsBtChardev *line)
             break;
         }
         qemu_chr_be_write(chr, buf, n);
+    }
+}
+
+/*
+ * The library's link thread: bytes came from the Bluetooth sharing arbiter.
+ * It runs off QEMU's threads, so it schedules the bottom half and does
+ * nothing else.
+ */
+static void reims_bt_bytes_waiting(void *ctx)
+{
+    ReimsBtUartState *s = ctx;
+
+    qemu_bh_schedule(s->waiting);
+}
+
+/* The arbiter's bytes into the 16550 core's receive FIFO, on the main loop. */
+static void reims_bt_waiting_bh(void *opaque)
+{
+    ReimsBtUartState *s = opaque;
+
+    if (s->line) {
+        reims_bt_pull(CHARDEV_REIMS_BT(s->line));
+    }
+}
+
+/*
+ * The guest's LE identity, which the controller names to the Bluetooth
+ * sharing arbiter: `address` (least significant byte first) with the two top
+ * bits of its last byte set, a static random address; none (all zeros) where
+ * its other 46 bits are all zeros or all ones, which no such address has.
+ */
+static void reims_bt_identity(const uint8_t address[6], uint8_t identity[6])
+{
+    bool zeros = true;
+    bool ones = true;
+    int i;
+
+    memcpy(identity, address, 6);
+    identity[5] |= 0xc0;
+    for (i = 0; i < 6; i++) {
+        uint8_t mask = i == 5 ? 0x3f : 0xff;
+
+        zeros = zeros && (identity[i] & mask) == 0;
+        ones = ones && (identity[i] & mask) == mask;
+    }
+    if (zeros || ones) {
+        memset(identity, 0, 6);
     }
 }
 
@@ -547,7 +605,15 @@ static bool reims_bt_uart_bus_has_another(PCIDevice *dev)
 static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
 {
     ReimsBtUartState *s = REIMS_BT_UART(dev);
-    RvgBluetoothDeviceConfig c = { .struct_size = sizeof(c) };
+    RvgBluetoothCallbacks cb = {
+        .struct_size = sizeof(cb),
+        .ctx = s,
+        .bytes_waiting = reims_bt_bytes_waiting,
+    };
+    RvgBluetoothDeviceConfig c = {
+        .struct_size = sizeof(c),
+        .callbacks = &cb,
+    };
     RvgStatus status;
     int i;
 
@@ -563,10 +629,15 @@ static void reims_bt_uart_realize(PCIDevice *dev, Error **errp)
     for (i = 0; i < 6; i++) {
         c.address[i] = s->address.a[5 - i];
     }
+    reims_bt_identity(c.address, c.identity);
+    /* Made first: the library may link, and call bytes_waiting, at once. */
+    s->waiting = qemu_bh_new(reims_bt_waiting_bh, s);
     status = rvg_bluetooth_device_create(&c, &s->device);
     if (status != RVG_OK) {
         error_setg(errp, "%s: rvg_bluetooth_device_create: %s",
                    TYPE_REIMS_BT_UART, rvg_status_message(status));
+        qemu_bh_delete(s->waiting);
+        s->waiting = NULL;
         return;
     }
 
@@ -609,8 +680,11 @@ fail:
         object_unparent(OBJECT(s->line));
         s->line = NULL;
     }
+    /* The release waits for the link's thread: no bytes_waiting after it. */
     rvg_bluetooth_device_release(s->device);
     s->device = NULL;
+    qemu_bh_delete(s->waiting);
+    s->waiting = NULL;
 }
 
 static void reims_bt_uart_exit(PCIDevice *dev)
@@ -630,8 +704,13 @@ static void reims_bt_uart_exit(PCIDevice *dev)
     }
     if (s->device) {
         reims_bt_write_counts(s);
+        /* It waits for the link's thread: no bytes_waiting after it. */
         rvg_bluetooth_device_release(s->device);
         s->device = NULL;
+    }
+    if (s->waiting) {
+        qemu_bh_delete(s->waiting);
+        s->waiting = NULL;
     }
 }
 
