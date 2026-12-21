@@ -18,9 +18,28 @@ static void test_reserve(void)
 {
     g_assert_cmpuint(dsound_reserve(44100, 4, 32768, 1000), ==, 2646 * 4);
     g_assert_cmpuint(dsound_reserve(48000, 4, 32768, 0), ==, 2880 * 4);
-    /* A buffer too short for it: up to the play cursor, in whole frames. */
-    g_assert_cmpuint(dsound_reserve(48000, 6, 6000, 1001), ==, 4998);
-    g_assert_cmpuint(dsound_reserve(44100, 4, 32768, 32764), ==, 4);
+    /* A buffer too short for it: a frame short of the play cursor. */
+    g_assert_cmpuint(dsound_reserve(48000, 6, 6000, 1002), ==, 4992);
+    g_assert_cmpuint(dsound_reserve(44100, 4, 32768, 32764), ==, 0);
+}
+
+/*
+ * Whatever the write cursor's lead, a buffer shorter than the reserve leaves
+ * the voice a frame to write at least: 16-bit stereo at 48000 Hz in buffers
+ * of 5.33, 10.67, 21.33 and 90 ms. A buffer the reserve filled to the play
+ * cursor had none free, and was never written.
+ */
+static void test_reserve_room(void)
+{
+    static const size_t sizes[] = { 1024, 2048, 4096, 17280 };
+    size_t i, lead;
+
+    for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+        for (lead = 0; lead < sizes[i]; lead += 4) {
+            g_assert_cmpuint(lead + dsound_reserve(48000, 4, sizes[i], lead),
+                             <=, sizes[i] - 4);
+        }
+    }
 }
 
 /*
@@ -231,6 +250,7 @@ int main(int argc, char **argv)
     /* Each computation says its own failure. */
     g_test_set_nonfatal_assertions();
     g_test_add_func("/dsound-ring/reserve", test_reserve);
+    g_test_add_func("/dsound-ring/reserve_room", test_reserve_room);
     g_test_add_func("/dsound-ring/cursor_frames", test_cursor_frames);
     g_test_add_func("/dsound-ring/filled_after", test_filled_after);
     g_test_add_func("/dsound-ring/trim_level", test_trim_level);

@@ -24,7 +24,10 @@
 /*
  * The reserve in bytes of a voice of @freq frames a second and @bpf bytes a
  * frame in a buffer of @size_emul bytes, where the write cursor leads the
- * play cursor by @lead bytes: whole frames, as far as the play cursor at most.
+ * play cursor by @lead bytes, below @size_emul, each whole frames: whole
+ * frames, a frame short of the play cursor at least. A reserve that reached
+ * the play cursor would leave the voice no room to write, and a voice never
+ * written is placed again at each read, silent.
  */
 static inline size_t dsound_reserve(int freq, size_t bpf, size_t size_emul,
                                     size_t lead)
@@ -32,7 +35,7 @@ static inline size_t dsound_reserve(int freq, size_t bpf, size_t size_emul,
     size_t reserve = (size_t)muldiv64(freq, DSOUND_RESERVE_US,
                                       1000000) * bpf;
 
-    return MIN(reserve, size_emul - lead) / bpf * bpf;
+    return MIN(reserve, size_emul - lead - 1) / bpf * bpf;
 }
 
 /* The play cursor @ppos at its frame's start. */

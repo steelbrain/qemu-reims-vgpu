@@ -408,7 +408,8 @@ static void dsound_trim_apply(HWVoiceOut *hw)
 /*
  * Place the write position DSOUND_RESERVE_US past the write cursor @wpos, with
  * silence from the write cursor to it. Where the buffer is too short for that,
- * the write position goes as far as the play cursor.
+ * the write position stops a frame short of the play cursor, so the voice
+ * still has room to write.
  */
 static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 {
