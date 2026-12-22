@@ -32,6 +32,7 @@
 #include "qemu/audio.h"
 #include "qemu/audio-capture.h"
 #include "mixeng.h"
+#include "trim.h"
 
 struct audio_callback {
     void *opaque;
@@ -76,6 +77,8 @@ typedef struct HWVoiceOut {
      */
     bool trimmed;
     int64_t trim_mhz;
+    /* The trim of a voice whose driver tells audio_pcm_hw_held_out(). */
+    AudioTrim trim;
 
     QLIST_HEAD (sw_out_listhead, SWVoiceOut) sw_head;
     QLIST_HEAD (sw_cap_listhead, SWVoiceCap) cap_head;
@@ -270,6 +273,13 @@ void audio_run(AudioMixengBackend *s, const char *msg);
  * st_rate_prepare_trim().
  */
 void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz);
+
+/*
+ * The host holds @held frames of the voice still to play, now that the driver
+ * is asked for its free space. The voice's rate is trimmed by them once its
+ * guest's clock and its host's part (trim.h).
+ */
+void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held);
 
 typedef struct RateCtl {
     int64_t start_ticks;

@@ -608,6 +608,7 @@ static size_t alsa_buffer_get_free(HWVoiceOut *hw)
             avail = 0;
         }
     }
+    audio_pcm_hw_held_out(hw, avail < hw->samples ? hw->samples - avail : 0);
 
     alsa_free = avail * hw->info.bytes_per_frame;
     generic_free = audio_generic_buffer_get_free(hw);
