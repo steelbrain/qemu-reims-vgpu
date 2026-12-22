@@ -85,10 +85,12 @@
  * as its mode, or its shape's opening size, at 60 Hz (the config's headless
  * mode, or with several sizes each display's own).
  * A window's input reaches the guest through its display's console. A
- * console shows what its display shows, read back from the library on a
- * thread of the device's pool at each of its updates
- * (rvg_graphics_device_read_display_at): QEMU's own displays and its
- * screendump of the console's head read it there. A
+ * console shows what its display shows: at each of its updates a thread of
+ * the device's pool asks the library for the display's frame
+ * (rvg_graphics_device_display_frame_at), memory of the library's the GPU
+ * copied it into, and the console's surface is that memory ("The consoles",
+ * below). QEMU's own displays and its screendump of the console's head read
+ * it there. A
  * read waits for its draw on the GPU; one still waiting 3 s after it started
  * is late, and a screendump is answered then with what the console shows, so
  * that the QMP monitors, which wait for the screendump's command, go on. Each
@@ -258,9 +260,8 @@ typedef struct ReimsGraphicsHead {
     bool reading;           /* a read of the display is under way */
     bool read_late;         /* it ran past REIMS_GRAPHICS_PCI_READ_LATE_MS */
     QEMUTimer *read_bound;  /* fires that long after a read starts */
-    DisplaySurface *surface; /* the console's, which the reads fill */
-    uint8_t *pixels;        /* the last read's buffer, kept for the next */
-    size_t pixels_length;
+    uint64_t frame;         /* the count of the frame the console shows */
+    struct ReimsGraphicsReadJob *job; /* the read under way, to its BH */
 } ReimsGraphicsHead;
 
 struct ReimsGraphicsPCIState {
@@ -2425,13 +2426,44 @@ static void reims_graphics_stop_request_set(Object *obj, Visitor *v,
 
 /* ------ The consoles: what each display shows, read back ------ */
 
+/*
+ * A console's surface is a frame of the library's (RvgDisplayFrame): the GPU
+ * draws the display and copies it into the frame's memory, which QEMU's
+ * displays read as they read any surface, so no CPU copies it on the way. The
+ * console flips to each new frame, and the surface it leaves gives its frame
+ * back as the last holder of its image lets go of it
+ * (reims_graphics_pci_frame_gone).
+ *
+ * The GPU never writes a frame QEMU holds, so no surface changes under its
+ * readers:
+ *  - A display's refresh (VNC's compare with what its clients have, SPICE's)
+ *    starts the next read and then reads the surface, while the GPU draws: it
+ *    reads one whole frame, never parts of two.
+ *  - A screendump is one whole frame too, one answered while its read is late
+ *    among them (reims_graphics_pci_read_bound).
+ *  - A mode of another size comes as a frame of that size. The surface of the
+ *    old size stays as it is until the console flips.
+ *  - The teardown closes the consoles, whose surfaces go, and gives back the
+ *    frame of a read whose BH has not run, before the library's release of
+ *    the device, which waits for every frame. A read still waiting for the
+ *    GPU keeps the device, and its frame with it, to the exit.
+ *  - A save holds nothing of a frame, and a load makes the next one new. A
+ *    device made for a load gives black frames until it.
+ *  - A lost GPU device leaves the frames' memory mapped: the console shows
+ *    the last frame, and each read fails with a log line.
+ *
+ * Where the display still shows the console's frame the library gives none,
+ * with no use of the GPU, and nothing is told to QEMU's displays. Where it has
+ * no such memory for a frame, it copies the frame into memory of its own.
+ */
 typedef struct ReimsGraphicsReadJob {
     ReimsGraphicsHead *head;
     RvgGraphicsDevice *device;
-    /* length bytes; the read fills height rows of width * 4, x8r8g8b8 */
+    /* The count of the console's frame, then of what the display shows */
+    uint64_t count;
+    /* The new frame, or NULL: its pixels, x8r8g8b8, rows of width * 4 bytes */
+    RvgDisplayFrame *frame;
     uint8_t *pixels;
-    size_t length;
-    /* The display's mode when the read ran */
     uint32_t width;
     uint32_t height;
     RvgStatus status;
@@ -2447,25 +2479,15 @@ static int reims_graphics_pci_do_read(void *opaque)
 
     /*
      * This runs on a pool thread, not under the BQL: the read waits for its
-     * draw on the GPU. The library gives the mode's size whatever it answers,
-     * so a buffer too small for the mode is made its size, and the read runs
-     * once more.
+     * draw on the GPU.
      */
-    job->status = rvg_graphics_device_read_display_at(job->device, head->index,
-                                                      job->pixels, job->length,
-                                                      &job->width,
-                                                      &job->height);
-    if (job->status == RVG_ERR_INVALID_ARGUMENT &&
-        (size_t)job->width * job->height * 4 > job->length) {
-        job->length = (size_t)job->width * job->height * 4;
-        job->pixels = g_realloc(job->pixels, job->length);
-        job->status = rvg_graphics_device_read_display_at(job->device,
-                                                          head->index,
-                                                          job->pixels,
-                                                          job->length,
-                                                          &job->width,
-                                                          &job->height);
-    }
+    job->status = rvg_graphics_device_display_frame_at(job->device,
+                                                       head->index,
+                                                       &job->count,
+                                                       &job->frame,
+                                                       &job->pixels,
+                                                       &job->width,
+                                                       &job->height);
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = false;
         qemu_cond_broadcast(&s->read_ended);
@@ -2475,44 +2497,45 @@ static int reims_graphics_pci_do_read(void *opaque)
     return 0;
 }
 
+/* Nothing holds a surface's image any more: its frame goes back. */
+static void reims_graphics_pci_frame_gone(pixman_image_t *image, void *frame)
+{
+    rvg_display_frame_release(frame);
+}
+
 static void reims_graphics_pci_read_done_bh(void *opaque)
 {
     ReimsGraphicsReadJob *job = opaque;
     ReimsGraphicsHead *head = job->head;
-    DisplaySurface *surface = head->surface;
-    size_t stride = (size_t)job->width * 4;
-    uint32_t y;
+    DisplaySurface *surface;
 
     assert(bql_locked());
     head->reading = false;
     head->read_late = false;
+    head->job = NULL;
     if (head->read_bound) {
         timer_del(head->read_bound);
     }
     if (job->status != RVG_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: rvg_graphics_device_read_display_at %u: %s\n",
+                      "%s: rvg_graphics_device_display_frame_at %u: %s\n",
                       TYPE_REIMS_GRAPHICS_PCI, head->index,
                       rvg_status_message(job->status));
-    } else if (head->con) {
-        if (!surface || surface_width(surface) != job->width ||
-            surface_height(surface) != job->height) {
-            /* The console frees the surface it had. */
-            surface = qemu_create_displaysurface(job->width, job->height);
-            head->surface = surface;
-            qemu_console_set_surface(head->con, surface);
-        }
-        /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
-        for (y = 0; y < job->height; y++) {
-            memcpy((uint8_t *)surface_data(surface) +
-                   (size_t)y * surface_stride(surface),
-                   job->pixels + y * stride, stride);
-        }
+    } else if (job->frame && head->con) {
+        surface = qemu_create_displaysurface_from(job->width, job->height,
+                                                  PIXMAN_LE_x8r8g8b8,
+                                                  job->width * 4, job->pixels);
+        pixman_image_set_destroy_function(surface->image,
+                                          reims_graphics_pci_frame_gone,
+                                          job->frame);
+        head->frame = job->count;
+        /* The console frees the surface it had. */
+        qemu_console_set_surface(head->con, surface);
         qemu_console_update_full(head->con);
+    } else {
+        /* No new frame, or no console to show it. */
+        rvg_display_frame_release(job->frame);
     }
-    g_free(head->pixels);
-    head->pixels = job->pixels;
-    head->pixels_length = job->length;
     g_free(job);
     /*
      * The update gfx_update asked for, if one did, read or not: an update
@@ -2576,10 +2599,8 @@ static bool reims_graphics_pci_gfx_update(void *opaque)
     job = g_new0(ReimsGraphicsReadJob, 1);
     job->head = head;
     job->device = s->device;
-    job->pixels = head->pixels;
-    job->length = head->pixels_length;
-    head->pixels = NULL;
-    head->pixels_length = 0;
+    job->count = head->frame;
+    head->job = job;
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = true;
     }
@@ -2722,7 +2743,6 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
             qemu_console_hw_update_done(head->con);
             qemu_graphic_console_close(head->con);
             head->con = NULL;
-            head->surface = NULL;
         }
         /* The bound serves the console's updates, which have ended. */
         timer_free(head->read_bound);
@@ -2742,9 +2762,11 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         head = &s->heads[i];
-        g_free(head->pixels);
-        head->pixels = NULL;
-        head->pixels_length = 0;
+        /* A read that ended and whose BH has not run: its frame goes too. */
+        if (head->job) {
+            rvg_display_frame_release(head->job->frame);
+            head->job->frame = NULL;
+        }
     }
     reims_graphics_routes_close(s);
     if (s->doorbell_added) {
