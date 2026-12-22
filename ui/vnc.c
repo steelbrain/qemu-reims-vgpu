@@ -3558,6 +3558,12 @@ void vnc_display_free(VncDisplay *vd)
 
     vnc_stop_worker_thread(vd);
     qemu_console_unregister_listener(&vd->dcl);
+    /*
+     * The guest surface's image can be memory of its device's, which a
+     * device torn down after the displays waits for.
+     */
+    qemu_pixman_image_unref(vd->guest.fb);
+    qemu_pixman_image_unref(vd->server);
     qkbd_state_free(vd->kbd);
     qemu_del_vm_change_state_handler(vd->vmstate_handler_entry);
     kbd_layout_free(vd->kbd_layout);
