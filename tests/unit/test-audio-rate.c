@@ -144,6 +144,54 @@ static void test_trim_equal_rates(void)
 }
 
 /*
+ * A voice that copies its input and is trimmed after a second goes on with no
+ * step: the frame after the last it copied comes next. Only the output made
+ * falls short, once, by the frames the filter takes past the one it makes.
+ */
+static void test_trim_midway(void)
+{
+    const size_t piece = 480, pieces = 300;
+    static const int64_t out_mhz[] = { 48000000 + 5000, 48000000 - 5000 };
+    size_t r;
+
+    for (r = 0; r < ARRAY_SIZE(out_mhz); r++) {
+        g_autofree struct st_sample *in = tone(48000, piece * pieces);
+        g_autofree struct st_sample *out = g_new0(struct st_sample, piece * 2);
+        void *rate = st_rate_start(48000, 48000);
+        double pos = 0, inc = 1, worst = 0, made = 0;
+        size_t k, i;
+
+        for (k = 0; k < pieces; k++) {
+            size_t isamp = piece, osamp = piece * 2;
+
+            if (k == 100) {
+                g_assert_cmpfloat(made, ==, piece * k);
+                g_assert_cmpfloat(worst, <, 1e-6);
+                st_rate_set_out_mhz(rate, 48000, out_mhz[r]);
+                inc = (double)((48000ULL << 32) * 1000 /
+                               (uint64_t)out_mhz[r]) / 4294967296.0;
+            }
+            g_assert_cmpuint(st_rate_frames_out(rate, piece), >=,
+                             k == 100 ? piece - DELAY - 3 : piece - 1);
+            st_rate_flow(rate, in + piece * k, out, &isamp, &osamp);
+            g_assert_cmpuint(isamp, ==, piece);
+            for (i = 0; i < osamp; i++) {
+                double at = AMPLITUDE * sin(2 * M_PI * TONE_HZ * pos / 48000);
+
+                worst = MAX(worst, fabs((double)out[i].l - at) / AMPLITUDE);
+                worst = MAX(worst, fabs((double)out[i].r + at) / AMPLITUDE);
+                pos += inc;
+            }
+            made += osamp;
+        }
+        g_assert_cmpfloat(worst, <, 0.00005);
+        g_assert_cmpfloat(fabs(made + DELAY - piece * 100 -
+                               piece * 200 / inc), <=, 3);
+        st_rate_stop(rate);
+    }
+}
+
+/*
  * The part of @out's frames, @n of them, a second's, that is the tone of @hz,
  * as its level against AMPLITUDE in dB, and what is not, in dB of the tone.
  */
@@ -581,6 +629,7 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/rate/trim-48k", test_trim_48k);
     g_test_add_func("/audio/rate/trim-equal-rates", test_trim_equal_rates);
     g_test_add_func("/audio/rate/untrimmed-copies", test_untrimmed_copies);
+    g_test_add_func("/audio/rate/trim-midway", test_trim_midway);
     g_test_add_func("/audio/rate/tones", test_tones);
     g_test_add_func("/audio/rate/over-full-scale", test_over_full_scale);
     g_test_add_func("/audio/mixeng/cut-formats", test_cut_formats);
