@@ -57,9 +57,9 @@ static inline mixeng_real glue (conv_, ET) (IN_T v)
 static inline IN_T glue (clip_, ET) (mixeng_real v)
 {
     if (v >= 1.f) {
-        return IN_MAX;
+        return ENDIAN_CONVERT((IN_T)IN_MAX);
     } else if (v < -1.f) {
-        return IN_MIN;
+        return ENDIAN_CONVERT((IN_T)IN_MIN);
     }
 
 #ifdef SIGNED
@@ -84,9 +84,9 @@ static inline int64_t glue (conv_, ET) (IN_T v)
 static inline IN_T glue (clip_, ET) (int64_t v)
 {
     if (v >= 0x7fffffffLL) {
-        return IN_MAX;
+        return ENDIAN_CONVERT((IN_T)IN_MAX);
     } else if (v < -2147483648LL) {
-        return IN_MIN;
+        return ENDIAN_CONVERT((IN_T)IN_MIN);
     }
 
 #ifdef SIGNED
