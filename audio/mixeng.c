@@ -525,6 +525,8 @@ struct rate {
     float r[2 * RATE_TAPS];
     /* Set by st_rate_set_out_mhz(): the rate interpolates from then on. */
     bool trimmed;
+    /* The rate has copied input, whose last frames it kept. */
+    bool copied;
 };
 
 /* Whether @rate copies its input, its rates being equal and never trimmed. */
@@ -591,6 +593,21 @@ static inline void rate_keep(struct rate *rate, const struct st_sample *in)
     rate->l[i] = rate->l[i + RATE_TAPS] = in->l;
     rate->r[i] = rate->r[i + RATE_TAPS] = in->r;
     rate->oldest = (i + 1) % RATE_TAPS;
+}
+
+/*
+ * The rate copied @n frames from @in: it keeps their last, for a trim that
+ * starts later (st_rate_set_out_mhz).
+ */
+static inline void rate_copied(struct rate *rate, const struct st_sample *in,
+                               size_t n)
+{
+    size_t i;
+
+    for (i = n > RATE_TAPS ? n - RATE_TAPS : 0; i < n; i++) {
+        rate_keep(rate, &in[i]);
+    }
+    rate->copied |= n > 0;
 }
 
 /*
@@ -681,14 +698,21 @@ void st_rate_stop (void *opaque)
  * millihertz of output. The interpolation goes on from where it stands, so
  * the output has no step where the rate changes. A rate set this way
  * interpolates from then on, even where its rates come out equal: going back
- * to copying would drop the input frames the filter delays. For the same
- * reason a rate that copies is first set before its audio starts: set later,
- * the output starts again from RATE_DELAY frames of silence.
+ * to copying would drop the input frames the filter delays.
+ *
+ * A rate that has copied its input goes on from the input frame after the
+ * last it copied, with no step. The filter takes RATE_DELAY frames past that
+ * one, so the output falls short by as many, once.
  */
 void st_rate_set_out_mhz(void *opaque, int inrate, int64_t outrate_mhz)
 {
     struct rate *rate = opaque;
 
+    if (st_rate_copies(rate) && rate->copied) {
+        /* The output's position is RATE_DELAY frames past the frame it is. */
+        rate->ipos = 1;
+        rate->opos = (uint64_t)(1 + RATE_DELAY) << 32;
+    }
     rate->opos_inc = ((uint64_t)inrate << 32) * 1000 / (uint64_t)outrate_mhz;
     rate->trimmed = true;
     if (!rate->filter) {

@@ -47,6 +47,7 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
             OP (obuf[i].l, ibuf[i].l);
             OP (obuf[i].r, ibuf[i].r);
         }
+        rate_copied(rate, ibuf, n);
         *isamp = n;
         *osamp = n;
         return;
