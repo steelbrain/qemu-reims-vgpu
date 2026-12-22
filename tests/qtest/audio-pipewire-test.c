@@ -22,7 +22,8 @@
  * A watcher process kills each daemon and removes its directory however the
  * test ends, a SIGKILL included; the daemons read no system or user
  * configuration and reach no D-Bus. Without a pipewire binary on PATH every
- * case is skipped, and the test says SKIPPED.
+ * case is skipped, and the test says SKIPPED, but for the one of virtio-sound
+ * capture on a backend that opens no voice for it, which needs no daemon.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -619,7 +620,7 @@ static void snd_pcm(Snd *s, uint32_t code)
     snd_ctrl(s, &req, sizeof(req));
 }
 
-static void snd_start(Snd *s)
+static void snd_start(Snd *s, const char *driver)
 {
     QTestState *qts;
     QPCIAddress addr = { .devfn = QPCI_DEVFN(8, 0) };
@@ -633,10 +634,10 @@ static void snd_start(Snd *s)
         .rate = VIRTIO_SND_PCM_RATE_48000,
     };
 
-    s->qs = qtest_pc_boot("-machine q35 -audiodev pipewire,id=snd0 "
+    s->qs = qtest_pc_boot("-machine q35 -audiodev %s,id=snd0 "
                           "-device virtio-sound-pci,id=audioin,"
                           "audiodev=snd0,addr=0x8,streams=1,"
-                          "input-streams=1");
+                          "input-streams=1", driver);
     qts = s->qs->qts;
     s->dev = virtio_pci_new(s->qs->pcibus, &addr);
     g_assert_nonnull(s->dev);
@@ -734,7 +735,7 @@ static void test_snd_capture(void)
         g_test_skip("no pipewire binary on PATH");
         return;
     }
-    snd_start(&s);
+    snd_start(&s, "pipewire");
 
     snd_step(&s, GRACE_MS - 100);
     at_1900 = s.completed;
@@ -764,6 +765,26 @@ static void test_snd_capture(void)
     snd_end(&s);
 }
 
+/*
+ * A backend that opens no voice for the capture, as wav, which records
+ * nothing: the guest's buffers complete with silence at the rate all the same.
+ */
+static void test_snd_no_host_voice(void)
+{
+    Snd s = { 0 };
+
+    snd_start(&s, "wav");
+    snd_step(&s, 1000);
+    g_printerr(TEST ": no host voice: %" PRId64 " bytes in 1 s (%" PRId64
+               " at the rate), %s\n", s.total, rate_bytes(1000),
+               s.silent ? "all silence" : "NOT SILENCE");
+    g_assert_cmpint(s.total, >=, rate_bytes(1000) * 9 / 10 - SND_PERIOD);
+    g_assert_cmpint(s.total, <=, rate_bytes(1000) * 11 / 10);
+    g_assert_true(s.silent);
+
+    snd_end(&s);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -786,6 +807,8 @@ int main(int argc, char **argv)
         if (qtest_has_device("virtio-sound-pci")) {
             qtest_add_func("/audio-pipewire/virtio-sound/capture",
                            test_snd_capture);
+            qtest_add_func("/audio-pipewire/virtio-sound/no-host-voice",
+                           test_snd_no_host_voice);
         }
     }
     ret = g_test_run();
