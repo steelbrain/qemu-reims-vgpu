@@ -71,6 +71,31 @@ static AudioMixengBackend *audio_get_silent(AudioMixengBackend *s)
 }
 
 /*
+ * Say that the voice name has no host sound, or has it again: once each time,
+ * as a guest can open a voice for every sound it plays.
+ */
+static void audio_note_silent(AudioMixengBackend *s, const char *name,
+                              bool out, bool silent)
+{
+    if (!s->silent_names) {
+        s->silent_names = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    }
+
+    if (silent) {
+        if (g_hash_table_add(s->silent_names, g_strdup(name))) {
+            warn_report("audio: the host's sound device didn't open: the "
+                        "guest's '%s' %s until it does (it is tried again "
+                        "each time the guest opens it)", name,
+                        out ? "plays to nothing" : "records silence");
+        }
+    } else if (g_hash_table_remove(s->silent_names, name)) {
+        info_report("audio: the host's sound device opened: the guest's '%s' "
+                    "%s it again", name, out ? "plays on" : "records from");
+    }
+}
+
+/*
  * Convert audio format to mixeng_clip index. Used by audio_pcm_sw_init_ and
  * audio_mixeng_backend_add_capture()
  */
@@ -1551,6 +1576,7 @@ static void audio_mixeng_backend_finalize(Object *obj)
         object_unref(s->silent);
         s->silent = NULL;
     }
+    g_clear_pointer(&s->silent_names, g_hash_table_destroy);
 
     if (s->dev) {
         qapi_free_Audiodev(s->dev);

@@ -80,6 +80,9 @@ struct alsa_params_obt {
     snd_pcm_uframes_t samples;
 };
 
+/* Whether a device that didn't open, and said why, is being tried again */
+static bool alsa_retrying;
+
 static void G_GNUC_PRINTF(2, 3) alsa_logerr(int err, const char *fmt, ...)
 {
     va_list ap;
@@ -97,12 +100,28 @@ static void G_GNUC_PRINTF(3, 4) alsa_logerr2(int err, const char *typ,
 {
     va_list ap;
 
+    if (alsa_retrying) {
+        return;
+    }
+
     error_printf("alsa: Could not initialize %s:", typ);
     va_start(ap, fmt);
     error_vprintf(fmt, ap);
     va_end(ap);
     error_printf(" Reason: %s", snd_strerror(err));
     error_printf("\n");
+}
+
+static void alsa_lib_no_error(const char *file, int line, const char *function,
+                              int err, const char *fmt, va_list ap)
+{
+}
+
+/* The log of the voice's opening, ALSA's own library's with it, is left out. */
+static void alsa_set_retrying(bool retrying)
+{
+    alsa_retrying = retrying;
+    snd_lib_error_set_local(retrying ? alsa_lib_no_error : NULL);
 }
 
 static void alsa_fini_poll (struct pollhlp *hlp)
@@ -707,12 +726,16 @@ static int alsa_init_out(HWVoiceOut *hw, struct audsettings *as)
     snd_pcm_t *handle;
     struct audsettings obt_as;
     Audiodev *dev = hw->s->dev;
+    int err;
 
     req.fmt = aud_to_alsafmt (as->fmt, as->big_endian);
     req.freq = as->freq;
     req.nchannels = as->nchannels;
 
-    if (alsa_open(0, &req, &obt, &handle, dev)) {
+    alsa_set_retrying(hw->s->retrying);
+    err = alsa_open(0, &req, &obt, &handle, dev);
+    alsa_set_retrying(false);
+    if (err) {
         return -1;
     }
 
@@ -793,12 +816,16 @@ static int alsa_init_in(HWVoiceIn *hw, struct audsettings *as)
     snd_pcm_t *handle;
     struct audsettings obt_as;
     Audiodev *dev = hw->s->dev;
+    int err;
 
     req.fmt = aud_to_alsafmt (as->fmt, as->big_endian);
     req.freq = as->freq;
     req.nchannels = as->nchannels;
 
-    if (alsa_open(1, &req, &obt, &handle, dev)) {
+    alsa_set_retrying(hw->s->retrying);
+    err = alsa_open(1, &req, &obt, &handle, dev);
+    alsa_set_retrying(false);
+    if (err) {
         return -1;
     }
 
