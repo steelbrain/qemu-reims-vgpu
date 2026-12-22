@@ -3279,8 +3279,13 @@ static bool reims_graphics_vgpu_snapshot_load(QEMUFile *f, void *pv,
     bool saved = qemu_get_byte(f);
     RvgStatus status;
 
-    if (!saved) {
+    if (!saved && !s->device) {
         return true;
+    }
+    if (!saved) {
+        error_setg(errp, "%s: the VM was saved without its GPU device, and "
+                   "this one has it", TYPE_REIMS_GRAPHICS_PCI);
+        return false;
     }
     if (!s->device) {
         error_setg(errp, "%s: the VM was saved with its GPU device, and this "
@@ -3461,6 +3466,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     config.display_count = s->displays;
     /* Which displays are plugged in, where they have a connected state. */
     config.connected_displays = s->connected;
+    /*
+     * With an incoming migration, a VM's saved state among them, the device
+     * takes nothing of the GPU before its load has the guest's memory again.
+     */
+    config.loads_snapshot = runstate_check(RUN_STATE_INMIGRATE);
     if (window) {
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
