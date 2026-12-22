@@ -875,7 +875,17 @@ static void reims_graphics_event_bh(void *opaque)
                                      event->key.down);
             break;
         case REIMS_GRAPHICS_EVENT_CLOSE:
-            /* As QEMU's own windows do: closing one powers the VM off. */
+            /*
+             * As QEMU's own windows do: closing one powers the VM off. Not
+             * while the VM is saved, which ends it once it is saved; the
+             * library asks nothing then, but a Turn Off may cross the save's
+             * start.
+             */
+            if (migration_is_running()) {
+                warn_report("reims-graphics-pci: the VM is being saved: its "
+                            "window's close does not turn it off");
+                break;
+            }
             shutdown_action = SHUTDOWN_ACTION_POWEROFF;
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
             break;

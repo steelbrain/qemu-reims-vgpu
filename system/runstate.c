@@ -1015,6 +1015,56 @@ void qemu_system_debug_request(void)
     qemu_notify_event();
 }
 
+/*
+ * How long a shutdown asked for while a VM is saved waits once the save is
+ * whole, in ms: who asked for the save (reims-ctl's suspend, over QMP) reads
+ * that it is, and ends QEMU with a quit, well within this.
+ */
+#define SAVED_WAITS_MS 10000
+
+static void shutdown_look_again(void *opaque)
+{
+    qemu_notify_event();
+}
+
+/*
+ * Whether a shutdown asked for waits. While a migration runs, a VM's save to a
+ * file among them, one ends nothing: QEMU's exit would drop the save, and what
+ * the guest had not written to its disk with it. It waits for the migration's
+ * end: where that fails or is cancelled it is carried out then, and where the
+ * save is whole QEMU stays up to SAVED_WAITS_MS longer for the quit of who
+ * asked for it. QMP's quit waits for nothing: its client chose it.
+ */
+static bool shutdown_waits_for_save(ShutdownCause cause)
+{
+    static QEMUTimer *look;
+    static int64_t saved_at;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    if (cause == SHUTDOWN_CAUSE_HOST_QMP_QUIT) {
+        return false;
+    }
+    if (migration_is_running()) {
+        saved_at = 0;
+    } else if (runstate_check(RUN_STATE_POSTMIGRATE)) {
+        if (!saved_at) {
+            saved_at = now;
+        }
+        if (now - saved_at >= SAVED_WAITS_MS) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if (!look) {
+        look = timer_new_ms(QEMU_CLOCK_REALTIME, shutdown_look_again, NULL);
+    }
+    if (!timer_pending(look)) {
+        timer_mod(look, now + 500);
+    }
+    return true;
+}
+
 static bool main_loop_should_exit(int *status)
 {
     RunState r;
@@ -1026,8 +1076,9 @@ static bool main_loop_should_exit(int *status)
     if (qemu_suspend_requested()) {
         qemu_system_suspend();
     }
-    request = qemu_shutdown_requested();
-    if (request) {
+    request = qemu_shutdown_requested_get();
+    if (request && !shutdown_waits_for_save(request)) {
+        request = qemu_shutdown_requested();
         qemu_kill_report();
         qemu_system_shutdown(request);
         if (shutdown_action == SHUTDOWN_ACTION_PAUSE) {
