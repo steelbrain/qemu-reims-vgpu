@@ -225,6 +225,8 @@ struct AudioMixengBackend {
     AudioBackend parent_obj;
 
     Audiodev *dev;
+    /* Holds the voices the host's device didn't open for: audio_get_silent */
+    AudioMixengBackend *silent;
 
     QEMUTimer *ts;
     GTimer *run_timer;

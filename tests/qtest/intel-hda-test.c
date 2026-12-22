@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest-single.h"
+#include <glib/gstdio.h>
 
 #define HDA_ID "hda0"
 #define AUDIODEV " -audiodev driver=none,id=audio0 "
@@ -67,6 +68,111 @@ static void test_issue542_ich6(void)
     qtest_quit(s);
 }
 
+/* The controller's registers, where the test maps them, and its guest memory */
+#define HDA_BAR         0xe0000000
+#define HDA_GCTL        (HDA_BAR + 0x08)
+#define HDA_ICW         (HDA_BAR + 0x60)
+#define HDA_ICS         (HDA_BAR + 0x68)
+#define HDA_IN0         (HDA_BAR + 0x80)
+#define HDA_OUT0        (HDA_BAR + 0x100)
+#define SD_CTL          0x00
+#define SD_LPIB         0x04
+#define SD_CBL          0x08
+#define SD_LVI          0x0c
+#define SD_BDLPL        0x18
+#define BDL_ADDR        0x100000
+#define BUF_ADDR        0x200000
+#define BUF_LEN         0x40000
+
+#define HDA_DAC         2
+#define HDA_ADC         4
+/* 16-bit stereo at 48 kHz, 192000 bytes a second */
+#define HDA_FMT_48K     0x0011
+#define BYTES_PER_SEC   192000
+
+static void hda_verb(QTestState *s, unsigned nid, unsigned verb, unsigned arg)
+{
+    qtest_writel(s, HDA_ICW, nid << 20 | verb << 8 | arg);
+    qtest_writew(s, HDA_ICS, 1);
+}
+
+/* Bytes the stream at sd moves in a second of the guest's clock */
+static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid)
+{
+    uint32_t moved;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        qtest_writeq(s, BDL_ADDR + i * 16, BUF_ADDR + i * BUF_LEN);
+        qtest_writel(s, BDL_ADDR + i * 16 + 8, BUF_LEN);
+        qtest_writel(s, BDL_ADDR + i * 16 + 12, 0);
+    }
+    qtest_writel(s, sd + SD_CBL, 2 * BUF_LEN);
+    qtest_writew(s, sd + SD_LVI, 1);
+    qtest_writel(s, sd + SD_BDLPL, BDL_ADDR);
+
+    hda_verb(s, nid, 0x200, HDA_FMT_48K);
+    hda_verb(s, nid, 0x706, 1 << 4);
+    qtest_writel(s, sd + SD_CTL, 1 << 20 | 2);
+    for (i = 0; i < 1000; i++) {
+        qtest_clock_step(s, 1000000);
+    }
+    moved = qtest_readl(s, sd + SD_LPIB);
+    qtest_writel(s, sd + SD_CTL, 1 << 20);
+
+    return moved;
+}
+
+/*
+ * The host's sound device doesn't open: here a file in a directory that isn't
+ * there, on a backend that records nothing. The codec's streams run on at
+ * their rate, playing to nothing and recording silence, and a guest that waits
+ * for the end of a sound gets there. The device is tried again at the next.
+ */
+static void test_no_host_voice(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("intel-hda-test-XXXXXX", NULL);
+    g_autofree char *sub = g_build_filename(dir, "sub", NULL);
+    g_autofree char *wav = g_build_filename(sub, "out.wav", NULL);
+    g_autofree uint8_t *rec = g_malloc(BUF_LEN);
+    uint32_t moved, i;
+    QTestState *s;
+
+    s = qtest_initf("-nodefaults -M q35 -audiodev wav,id=audio0,path=%s "
+                    "-device ich9-intel-hda,bus=pcie.0,addr=1b.0,id=" HDA_ID
+                    " -device hda-duplex,bus=" HDA_ID ".0,cad=0,"
+                    AUDIODEV_REF, wav);
+    qtest_outl(s, 0xcf8, 0x8000d810);
+    qtest_outl(s, 0xcfc, HDA_BAR);
+    qtest_outl(s, 0xcf8, 0x8000d804);
+    qtest_outw(s, 0xcfc, 0x06);
+    qtest_writel(s, HDA_GCTL, 1);
+
+    moved = hda_run_second(s, HDA_OUT0, HDA_DAC);
+    g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
+    g_assert_cmpuint(moved, <, BYTES_PER_SEC * 105 / 100);
+    g_assert_false(g_file_test(wav, G_FILE_TEST_EXISTS));
+
+    qtest_memset(s, BUF_ADDR, 0xff, BUF_LEN);
+    moved = hda_run_second(s, HDA_IN0, HDA_ADC);
+    g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
+    g_assert_cmpuint(moved, <, BYTES_PER_SEC * 105 / 100);
+    qtest_memread(s, BUF_ADDR, rec, BUF_LEN);
+    for (i = 0; i < moved; i++) {
+        g_assert_cmpuint(rec[i], ==, 0);
+    }
+
+    g_assert_cmpint(g_mkdir(sub, 0700), ==, 0);
+    moved = hda_run_second(s, HDA_OUT0, HDA_DAC);
+    g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
+    g_assert_true(g_file_test(wav, G_FILE_TEST_EXISTS));
+
+    qtest_quit(s);
+    unlink(wav);
+    rmdir(sub);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -75,6 +181,7 @@ int main(int argc, char **argv)
     }
     if (qtest_has_machine("q35")) {
         qtest_add_func("/intel-hda/ich9", ich9_test);
+        qtest_add_func("/intel-hda/no-host-voice", test_no_host_voice);
         qtest_add_func("/intel-hda/fuzz/issue542", test_issue542_ich6);
     }
     return g_test_run();

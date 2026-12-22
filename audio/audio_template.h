@@ -516,9 +516,10 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
         goto fail;
     }
 
-    if (!glue(k->init_, TYPE)) {
-        error_report("audio: Can not open `%s' (no host audio driver)", name);
-        goto fail;
+    /* A voice the host's device didn't open for tries it again. */
+    if (sw && sw->s != s) {
+        glue(audio_be_close_, TYPE)(be, sw);
+        sw = NULL;
     }
 
     if (sw && audio_pcm_info_eq (&sw->info, as)) {
@@ -543,7 +544,15 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
             goto fail;
         }
     } else {
-        sw = glue(audio_pcm_create_voice_pair_, TYPE)(s, name, as);
+        if (glue(k->init_, TYPE)) {
+            sw = glue(audio_pcm_create_voice_pair_, TYPE)(s, name, as);
+        } else {
+            error_report("audio: Can not open `%s' (no host audio driver)", name);
+        }
+        if (!sw) {
+            sw = glue(audio_pcm_create_voice_pair_, TYPE)(audio_get_silent(s),
+                                                          name, as);
+        }
         if (!sw) {
             return NULL;
         }
