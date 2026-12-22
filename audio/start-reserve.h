@@ -34,6 +34,12 @@ typedef struct AudioStartReserve {
     size_t left;
 } AudioStartReserve;
 
+/* The reserve's frames, at @freq frames a second in cycles of @cycle frames. */
+static inline size_t audio_start_reserve_frames(int freq, size_t cycle)
+{
+    return (size_t)freq * AUDIO_START_RESERVE_US / 1000000 + cycle;
+}
+
 /*
  * The frames of silence a voice of @freq frames a second gives next, of the
  * @want its host asks for in a cycle, where the guest's samples it holds are
@@ -51,7 +57,7 @@ static inline size_t audio_start_reserve(AudioStartReserve *r, int freq,
     }
     if (!r->playing) {
         r->playing = true;
-        r->left = (size_t)freq * AUDIO_START_RESERVE_US / 1000000 + want;
+        r->left = audio_start_reserve_frames(freq, want);
     }
     silence = MIN(r->left, want);
     r->left -= silence;
