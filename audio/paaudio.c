@@ -7,6 +7,7 @@
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "audio_int.h"
+#include "start-reserve.h"
 
 #include <pulse/pulseaudio.h>
 
@@ -38,6 +39,11 @@ typedef struct {
     HWVoiceOut hw;
     pa_stream *stream;
     AudioPa *g;
+    /*
+     * The server plays nothing of the voice: before its first samples, and
+     * once it ran out. Under the mainloop's lock.
+     */
+    bool dry;
 } PAVoiceOut;
 
 /*
@@ -242,6 +248,41 @@ unlock_and_fail:
     return 0;
 }
 
+/* The server ran out of the stream's samples, and says so once. */
+static void qpa_underflow_cb(pa_stream *s, void *userdata)
+{
+    PAVoiceOut *p = userdata;
+
+    p->dry = true;
+}
+
+/*
+ * Give the server the silence before the guest's samples (start-reserve.h),
+ * where the voice begins to play or begins again. Its cycle is the least the
+ * server asks for at once. Called with the mainloop locked and the stream
+ * ready, false where the server refuses it.
+ */
+static bool qpa_write_reserve(PAVoiceOut *p)
+{
+    HWVoiceOut *hw = &p->hw;
+    const pa_buffer_attr *ba;
+    g_autofree void *silence = NULL;
+    size_t frames;
+
+    if (!p->dry) {
+        return true;
+    }
+    p->dry = false;
+    ba = pa_stream_get_buffer_attr(p->stream);
+    frames = audio_start_reserve_frames(
+        hw->info.freq, ba ? ba->minreq / hw->info.bytes_per_frame : 0);
+    silence = g_malloc(frames * hw->info.bytes_per_frame);
+    audio_pcm_info_clear_buf(&hw->info, silence, frames);
+    return pa_stream_write(p->stream, silence,
+                           frames * hw->info.bytes_per_frame, NULL, 0LL,
+                           PA_SEEK_RELATIVE) >= 0;
+}
+
 static void *qpa_get_buffer_out(HWVoiceOut *hw, size_t *size)
 {
     PAVoiceOut *p = (PAVoiceOut *)hw;
@@ -253,6 +294,9 @@ static void *qpa_get_buffer_out(HWVoiceOut *hw, size_t *size)
 
     CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
                     "pa_threaded_mainloop_lock failed");
+
+    CHECK_SUCCESS_GOTO(c, qpa_write_reserve(p), unlock_and_fail,
+                       "pa_stream_write failed");
 
     *size = -1;
     r = pa_stream_begin_write(p->stream, &ret, size);
@@ -314,6 +358,11 @@ static size_t qpa_write(HWVoiceOut *hw, void *data, size_t length)
 
     if (l > length) {
         l = length;
+    }
+
+    if (l) {
+        CHECK_SUCCESS_GOTO(c, qpa_write_reserve(p), unlock_and_fail,
+                           "pa_stream_write failed");
     }
 
     r = pa_stream_write(p->stream, data, l, NULL, 0LL, PA_SEEK_RELATIVE);
@@ -573,6 +622,11 @@ static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
         qpa_logerr(error, "pa_simple_new for playback failed");
         goto fail1;
     }
+
+    pa_threaded_mainloop_lock(c->mainloop);
+    pa->dry = true;
+    pa_stream_set_underflow_callback(pa->stream, qpa_underflow_cb, pa);
+    pa_threaded_mainloop_unlock(c->mainloop);
 
     audio_pcm_init_info (&hw->info, &obt_as);
     /* hw->samples counts in frames */

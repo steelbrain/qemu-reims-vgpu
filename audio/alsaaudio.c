@@ -34,6 +34,7 @@
 #pragma GCC diagnostic ignored "-Waddress"
 
 #include "audio_int.h"
+#include "start-reserve.h"
 
 #define TYPE_AUDIO_ALSA "audio-alsa"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioALSA, AUDIO_ALSA)
@@ -605,6 +606,33 @@ static size_t alsa_buffer_get_free(HWVoiceOut *hw)
     return alsa_free;
 }
 
+/*
+ * Give the card the silence before the guest's samples (start-reserve.h),
+ * where it is ready to play and holds nothing: before a sound's first
+ * samples, and after it ran out. Its cycle is its period.
+ */
+static void alsa_write_reserve(HWVoiceOut *hw, snd_pcm_t *handle)
+{
+    snd_pcm_uframes_t buffer, period;
+    snd_pcm_sframes_t avail;
+    g_autofree void *silence = NULL;
+    size_t frames;
+
+    if (snd_pcm_state(handle) != SND_PCM_STATE_PREPARED ||
+        snd_pcm_get_params(handle, &buffer, &period) < 0) {
+        return;
+    }
+    avail = snd_pcm_avail_update(handle);
+    if (avail < 0 || (snd_pcm_uframes_t)avail < buffer) {
+        return;
+    }
+    frames = MIN(audio_start_reserve_frames(hw->info.freq, period),
+                 buffer / 2);
+    silence = g_malloc(frames * hw->info.bytes_per_frame);
+    audio_pcm_info_clear_buf(&hw->info, silence, frames);
+    snd_pcm_writei(handle, silence, frames);
+}
+
 static size_t alsa_write(HWVoiceOut *hw, void *buf, size_t len)
 {
     ALSAVoiceOut *alsa = (ALSAVoiceOut *) hw;
@@ -615,6 +643,7 @@ static size_t alsa_write(HWVoiceOut *hw, void *buf, size_t len)
         char *src = advance(buf, pos);
         snd_pcm_sframes_t written;
 
+        alsa_write_reserve(hw, alsa->handle);
         written = snd_pcm_writei(alsa->handle, src, len_frames);
 
         if (written <= 0) {
