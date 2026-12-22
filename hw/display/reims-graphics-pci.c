@@ -134,7 +134,7 @@
 #include "qapi/qapi-commands-ui.h"
 #include "migration/misc.h"
 #include "migration/vmstate.h"
-#include "migration/qemu-file-types.h"
+#include "migration/qemu-file.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msix.h"
@@ -3097,9 +3097,6 @@ static bool reims_graphics_linux_floor(Error **errp)
     return true;
 }
 
-/* The room for the library's reason of a refused save or load, in words. */
-#define REIMS_GRAPHICS_WHY 1024
-
 /*
  * The error of a save or load the library refused: "reims-graphics-pci: the
  * device <what>: <why>", where @why is the library's reason, or the status's
@@ -3122,7 +3119,7 @@ static void reims_graphics_pci_refused(Error **errp, const char *what,
 static int reims_graphics_pci_save_begin(ReimsGraphicsPCIState *s,
                                          Error **errp)
 {
-    char why[REIMS_GRAPHICS_WHY];
+    char why[RVG_WHY_LENGTH];
     RvgStatus status;
 
     status = rvg_graphics_device_snapshot_check(s->device, why, sizeof(why));
@@ -3204,48 +3201,66 @@ static int reims_graphics_pci_precopy_notify(NotifierWithReturn *notify,
     return 0;
 }
 
-/* Whether @f took or gave all it was asked: else false, with @errp set. */
-static bool reims_graphics_file_ok(QEMUFile *f, Error **errp)
+/* The library's bytes of a save, into the migration's stream @ctx. */
+static bool reims_graphics_pci_snapshot_write(void *ctx, const uint8_t *data,
+                                              size_t length)
+{
+    QEMUFile *f = ctx;
+
+    qemu_put_buffer(f, data, length);
+    return qemu_file_get_error(f) == 0;
+}
+
+/* The library's bytes of a load, from the migration's stream @ctx. */
+static bool reims_graphics_pci_snapshot_read(void *ctx, uint8_t *data,
+                                             size_t length)
+{
+    return qemu_get_buffer(ctx, data, length) == length;
+}
+
+/*
+ * The error of a save or load: the stream's own where it failed, which says
+ * more than the library, whose read or write it refused, can.
+ */
+static void reims_graphics_pci_stream_refused(Error **errp, QEMUFile *f,
+                                              const char *what,
+                                              RvgStatus status,
+                                              const char *why)
 {
     int ret = qemu_file_get_error(f);
 
     if (ret) {
-        error_setg_errno(errp, -ret, "%s: the save's file failed",
-                         TYPE_REIMS_GRAPHICS_PCI);
+        reims_graphics_pci_refused(errp, what, status, strerror(-ret));
+    } else {
+        reims_graphics_pci_refused(errp, what, status, why);
     }
-    return ret == 0;
 }
 
+/*
+ * The vmstate of the library's state: whether there is a device, then the
+ * library's own stream, which knows its end.
+ */
 static bool reims_graphics_vgpu_snapshot_save(QEMUFile *f, void *pv,
                                               size_t size,
                                               const VMStateField *field,
                                               JSONWriter *vmdesc, Error **errp)
 {
     ReimsGraphicsPCIState *s = pv;
-    char why[REIMS_GRAPHICS_WHY];
-    uint8_t *data = NULL;
-    uintptr_t len = 0;
-    uintptr_t off = 0;
+    char why[RVG_WHY_LENGTH];
     RvgStatus status;
 
+    qemu_put_byte(f, s->device != NULL);
     if (!s->device) {
-        qemu_put_be64(f, 0);
         return true;
     }
-    status = rvg_graphics_device_snapshot_save(s->device, &data, &len, why,
-                                               sizeof(why));
+    status = rvg_graphics_device_snapshot_save(
+        s->device, reims_graphics_pci_snapshot_write, f, why, sizeof(why));
     if (status != RVG_OK) {
-        reims_graphics_pci_refused(errp, "was not saved", status, why);
+        reims_graphics_pci_stream_refused(errp, f, "was not saved", status,
+                                          why);
         return false;
     }
-    qemu_put_be64(f, (uint64_t)len);
-    while (off < len) {
-        size_t chunk = (size_t)MIN(len - off, (uintptr_t)(1 * MiB));
-        qemu_put_buffer(f, data + off, chunk);
-        off += chunk;
-    }
-    rvg_graphics_snapshot_free(data, len);
-    return reims_graphics_file_ok(f, errp);
+    return true;
 }
 
 static bool reims_graphics_vgpu_snapshot_load(QEMUFile *f, void *pv,
@@ -3254,50 +3269,33 @@ static bool reims_graphics_vgpu_snapshot_load(QEMUFile *f, void *pv,
                                               Error **errp)
 {
     ReimsGraphicsPCIState *s = pv;
-    char why[REIMS_GRAPHICS_WHY];
-    uint64_t len = qemu_get_be64(f);
-    uint8_t *buf = NULL;
-    uint64_t off = 0;
+    char why[RVG_WHY_LENGTH];
+    bool saved = qemu_get_byte(f);
     RvgStatus status;
 
-    if (!reims_graphics_file_ok(f, errp)) {
-        return false;
-    }
-    if (len == 0) {
+    if (!saved) {
         return true;
     }
-    if (len > (uint64_t)8 * GiB || !s->device) {
-        error_setg(errp, "%s: invalid vgpu snapshot length %" PRIu64,
-                   TYPE_REIMS_GRAPHICS_PCI, len);
+    if (!s->device) {
+        error_setg(errp, "%s: the VM was saved with its GPU device, and this "
+                   "one has none", TYPE_REIMS_GRAPHICS_PCI);
         return false;
     }
-    buf = g_try_malloc(len);
-    if (!buf) {
-        error_setg(errp, "%s: no memory for a vgpu snapshot of %" PRIu64
-                   " bytes", TYPE_REIMS_GRAPHICS_PCI, len);
+    /*
+     * The library reads inside its call, which this coroutine must not leave:
+     * the main loop would run other callers of the device on the same thread.
+     */
+    if (!qemu_file_set_blocking(f, true, errp)) {
         return false;
     }
-    while (off < len) {
-        size_t chunk = (size_t)MIN(len - off, (uint64_t)(1 * MiB));
-        size_t got = qemu_get_buffer(f, buf + off, chunk);
-        if (got != chunk) {
-            g_free(buf);
-            if (reims_graphics_file_ok(f, errp)) {
-                error_setg(errp, "%s: the vgpu snapshot ends early",
-                           TYPE_REIMS_GRAPHICS_PCI);
-            }
-            return false;
-        }
-        off += got;
-    }
-    status = rvg_graphics_device_snapshot_load(s->device, buf, (size_t)len,
-                                               why, sizeof(why));
-    g_free(buf);
+    status = rvg_graphics_device_snapshot_load(
+        s->device, reims_graphics_pci_snapshot_read, f, why, sizeof(why));
     if (status != RVG_OK) {
-        reims_graphics_pci_refused(errp, "was not loaded", status, why);
+        reims_graphics_pci_stream_refused(errp, f, "was not loaded", status,
+                                          why);
         return false;
     }
-    return true;
+    return qemu_file_set_blocking(f, false, errp);
 }
 
 static const VMStateInfo vmstate_info_reims_vgpu_snapshot = {
@@ -3326,8 +3324,8 @@ static int reims_graphics_pci_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_reims_graphics_pci = {
     .name = TYPE_REIMS_GRAPHICS_PCI,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = reims_graphics_pci_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ReimsGraphicsPCIState),
