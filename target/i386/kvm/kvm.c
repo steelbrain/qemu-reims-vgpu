@@ -958,6 +958,83 @@ static int kvm_arch_set_tsc_khz(CPUState *cs)
     return 0;
 }
 
+static struct kvm_device_attr kvm_tsc_offset_attr(uint64_t *offset)
+{
+    return (struct kvm_device_attr) {
+        .group = KVM_VCPU_TSC_CTRL,
+        .attr = KVM_VCPU_TSC_OFFSET,
+        .addr = (uintptr_t)offset,
+    };
+}
+
+/* Whether KVM gives and takes a vCPU's TSC offset: Linux 5.16 and later. */
+static bool kvm_has_tsc_offset(CPUState *cs)
+{
+    struct kvm_device_attr attr = kvm_tsc_offset_attr(NULL);
+
+    return kvm_vcpu_ioctl(cs, KVM_HAS_DEVICE_ATTR, &attr) == 0;
+}
+
+/*
+ * Whether a put gives @cs its TSC by the offset of vCPU 0's
+ * (kvm_put_tsc_offset), rather than by MSR_IA32_TSC: every vCPU but vCPU 0,
+ * which goes first, as a stopped VM's full state is put, at a load above all.
+ *
+ * The vCPUs' TSCs were read one after another, so their values differ by the
+ * time between the reads. KVM takes writes of such values as meant to be one
+ * TSC only by a guess: the value has to be within a second of what the last
+ * one written, on any vCPU, would have come to by now (kvm_synchronize_tsc,
+ * arch/x86/kvm/x86.c). A vCPU made or written to 0 in between, as the
+ * pre-fault helper's is after every put (reims-graphics-pci-kvm.c), breaks
+ * it: each vCPU then keeps the time its own read and write took, and a guest
+ * whose CPUs' TSCs are apart sees time go back. macOS panics of it
+ * ("Non-monotonic time").
+ */
+static bool kvm_tsc_by_offset(CPUState *cs, KvmPutState level)
+{
+    return level == KVM_PUT_FULL_STATE && cs != first_cpu &&
+           !runstate_is_running() && !is_tdx_vm() && kvm_has_tsc_offset(cs);
+}
+
+/*
+ * What vCPU 0's TSC is put as with a VM's full state: the latest that any
+ * vCPU's was read as, so no CPU sees a time before one it saw. A vCPU's
+ * TSC_ADJUST is taken out of its own and vCPU 0's put in: KVM adds to it all
+ * that the guest's own writes of the TSC moved it by.
+ */
+static uint64_t kvm_latest_tsc(CPUX86State *env)
+{
+    uint64_t latest = env->tsc;
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        CPUX86State *other = &X86_CPU(cs)->env;
+        uint64_t tsc = other->tsc - other->tsc_adjust + env->tsc_adjust;
+
+        if (other->tsc && (int64_t)(tsc - latest) > 0) {
+            latest = tsc;
+        }
+    }
+    return latest;
+}
+
+/*
+ * Gives @cpu vCPU 0's TSC, plus what the guest itself put between the two,
+ * which their TSC_ADJUSTs tell: 0 for a guest that never wrote its TSC.
+ */
+static int kvm_put_tsc_offset(X86CPU *cpu)
+{
+    uint64_t offset;
+    struct kvm_device_attr attr = kvm_tsc_offset_attr(&offset);
+    int ret = kvm_vcpu_ioctl(first_cpu, KVM_GET_DEVICE_ATTR, &attr);
+
+    if (ret < 0) {
+        return ret;
+    }
+    offset += cpu->env.tsc_adjust - X86_CPU(first_cpu)->env.tsc_adjust;
+    return kvm_vcpu_ioctl(CPU(cpu), KVM_SET_DEVICE_ATTR, &attr);
+}
+
 static bool tsc_is_stable_and_known(CPUX86State *env)
 {
     if (!env->tsc_khz) {
@@ -1814,6 +1891,7 @@ static int hyperv_init_vcpu(X86CPU *cpu)
 }
 
 static Error *invtsc_mig_blocker;
+static Error *tsc_offset_mig_blocker;
 
 static void kvm_init_xsave(CPUX86State *env)
 {
@@ -2472,8 +2550,20 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
      * An invariant TSC blocks a save only where the TSC's frequency is not
      * known: a save carries env->tsc_khz (vmstate_tsc_khz), and a load that
      * cannot give an invariant TSC that frequency fails
-     * (kvm_arch_put_registers).
+     * (kvm_arch_put_registers). It blocks one too where KVM can't put the
+     * vCPUs' TSCs back in step (kvm_tsc_by_offset).
      */
+    if ((env->features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC) &&
+        tsc_offset_mig_blocker == NULL && !is_tdx_vm() &&
+        !kvm_has_tsc_offset(cs)) {
+        error_setg(&tsc_offset_mig_blocker,
+                   "this computer's Linux can't bring a VM's CPU clocks back "
+                   "in step: that needs Linux 5.16 or newer");
+        r = migrate_add_blocker(&tsc_offset_mig_blocker, errp);
+        if (r < 0) {
+            return r;
+        }
+    }
     if (!env->user_tsc_khz && !env->tsc_khz) {
         if ((env->features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC) &&
             invtsc_mig_blocker == NULL) {
@@ -2539,6 +2629,7 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
 
  fail:
     migrate_del_blocker(&invtsc_mig_blocker);
+    migrate_del_blocker(&tsc_offset_mig_blocker);
 
     return r;
 }
@@ -4256,7 +4347,12 @@ static int kvm_put_msrs(X86CPU *cpu, KvmPutState level)
      * for normal writeback. Limit them to reset or full state updates.
      */
     if (level >= KVM_PUT_RESET_STATE) {
-        kvm_msr_entry_add(cpu, MSR_IA32_TSC, env->tsc);
+        if (!kvm_tsc_by_offset(CPU(cpu), level)) {
+            bool all = level == KVM_PUT_FULL_STATE && !runstate_is_running();
+
+            kvm_msr_entry_add(cpu, MSR_IA32_TSC,
+                              all ? kvm_latest_tsc(env) : env->tsc);
+        }
         if (env->features[FEAT_KVM] & (CPUID_KVM_CLOCK | CPUID_KVM_CLOCK2)) {
             kvm_msr_entry_add(cpu, MSR_KVM_SYSTEM_TIME, env->system_time_msr);
             kvm_msr_entry_add(cpu, MSR_KVM_WALL_CLOCK, env->wall_clock_msr);
@@ -5817,8 +5913,15 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
         error_setg_errno(errp, -ret, "Failed to set MSRs");
         return ret;
     }
+    if (kvm_tsc_by_offset(cpu, level)) {
+        ret = kvm_put_tsc_offset(x86_cpu);
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "Failed to set the TSC offset");
+            return ret;
+        }
+    }
     if (level >= KVM_PUT_RESET_STATE) {
-        /* kvm_put_msrs put MSR_IA32_TSC. */
+        /* kvm_put_msrs or kvm_put_tsc_offset put the TSC. */
         notifier_list_notify(&kvm_tsc_put_notifiers, cpu);
     }
     ret = kvm_put_kvm_regs(x86_cpu);

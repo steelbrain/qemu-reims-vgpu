@@ -116,8 +116,10 @@ static struct {
  * Writes the helper's TSC as the host, to 0, which KVM always takes as
  * synchronizing: the helper joins the TSC generation the VM's vCPUs are
  * in, with no change to theirs (arch/x86/kvm/msrs.c:1630-1632,
- * arch/x86/kvm/x86.c:1314-1319, 1351-1361), and a write to a helper
- * already in it changes nothing (x86.c:1287-1288).
+ * arch/x86/kvm/x86.c:1314-1319, 1351-1361). KVM then has 0 as the last TSC
+ * written, so a guest vCPU's later write joins only within a second of it, as
+ * a reset's 1 does; a load, whose TSCs are far from it, gives the vCPUs after
+ * the first theirs by its offset (kvm_tsc_by_offset, target/i386/kvm/kvm.c).
  */
 static int reims_graphics_kvm_helper_tsc_zero(int fd)
 {
@@ -141,17 +143,33 @@ static int reims_graphics_kvm_helper_tsc_zero(int fd)
  * wrote would be left out, so the master clock would go off for the guest's
  * kvmclock until the next reset (x86.c:1587-1594). The helper joins after
  * each put, so it is in the generation the last put leaves.
+ *
+ * It takes the vCPU's TSC frequency first: a load gives the vCPUs the saved
+ * VM's, which is a few ppm off the host's own after a host reboot, as the
+ * host measures its TSC at each boot. Writes at two frequencies never join,
+ * so the helper's would part the vCPUs' TSCs at the guest's next reset.
  */
 static void reims_graphics_kvm_tsc_put(Notifier *n, void *data)
 {
     CPUState *cpu = data;
     int fd = qatomic_read(&reims_graphics_kvm_helper.fd);
-    int ret;
+    int khz = ioctl(cpu->kvm_fd, KVM_GET_TSC_KHZ);
+    int ret = 0;
 
+    if (khz > 0) {
+        /* The helper made after this put takes it too. */
+        qatomic_set(&reims_graphics_kvm_helper.tsc_khz, khz);
+    }
     if (fd < 0) {
         return;
     }
-    ret = reims_graphics_kvm_helper_tsc_zero(fd);
+    if (khz > 0 && ioctl(fd, KVM_GET_TSC_KHZ) != khz &&
+        ioctl(fd, KVM_SET_TSC_KHZ, khz) < 0) {
+        ret = -errno;
+    }
+    if (ret == 0) {
+        ret = reims_graphics_kvm_helper_tsc_zero(fd);
+    }
     trace_reims_graphics_prefault_tsc_rejoin(cpu->cpu_index, ret);
     if (ret < 0) {
         warn_report_once("reims-graphics-pci: the pre-fault helper's TSC "
@@ -202,7 +220,7 @@ static bool reims_graphics_kvm_prefault_start(Error **errp)
      * from here on rejoins it after each of their puts, whatever comes
      * of the rest: the helper is in the VM for good.
      */
-    khz = reims_graphics_kvm_helper.tsc_khz;
+    khz = qatomic_read(&reims_graphics_kvm_helper.tsc_khz);
     if (khz > 0 && ioctl(fd, KVM_GET_TSC_KHZ) != khz &&
         ioctl(fd, KVM_SET_TSC_KHZ, khz) < 0) {
         error_setg_errno(errp, errno, "reims-graphics-pci: no pre-fault of "
