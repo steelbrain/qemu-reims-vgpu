@@ -591,9 +591,10 @@ static void mach_vmapple_init(MachineState *machine)
         }
 
         /*
-         * macOS's device tree gives every CPU a 24 MHz timebase, the
-         * frequency of Apple silicon's system counter, which HVF passes
-         * through to the guest. Run TCG's counter at that frequency too.
+         * Run TCG's counter at 24 MHz, the frequency of Apple silicon's
+         * system counter, which HVF passes through to the guest. The device
+         * tree's timebase must match it: Ambrosia before 0.1.4 always gives
+         * 24 MHz, and later ones give the counter's own frequency.
          */
         if (tcg_enabled()) {
             object_property_set_uint(cpu, "cntfrq", 24 * 1000 * 1000,
@@ -606,13 +607,17 @@ static void mach_vmapple_init(MachineState *machine)
          * 0xC1000006. Hypervisor.framework answers them itself, without an
          * exit to QEMU, and under TCG QEMU's PSCI code answers them; both
          * answer that they are not supported, and program no key: the
-         * guest runs on the keys each CPU holds. The boot firmware sets
-         * them on the boot CPU only, so start each CPU the guest powers on
-         * with the keys of the CPU that powers it on, and all CPUs share
-         * them.
+         * guest runs on the keys each CPU holds, which all CPUs must share.
+         * Ambrosia 0.1.4 and later has each CPU set the boot CPU's keys at
+         * the kernel's reset vector. Older firmware sets them on the boot
+         * CPU only and needs cpu-on-copies-pauth-keys=on, which starts each
+         * CPU the guest powers on with the keys of the CPU that powers it
+         * on. KVM keeps the copy: no boot under KVM has run without it.
          */
-        object_property_set_bool(cpu, "cpu-on-copies-pauth-keys", true,
-                                 &error_fatal);
+        if (kvm_enabled()) {
+            object_property_set_bool(cpu, "cpu-on-copies-pauth-keys", true,
+                                     &error_fatal);
+        }
 
         /* Secondary CPUs start in PSCI powered-down state */
         if (n > 0) {

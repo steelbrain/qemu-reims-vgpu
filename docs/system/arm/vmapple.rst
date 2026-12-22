@@ -79,8 +79,9 @@ Under TCG
 The machine also runs under TCG, on any host, with ``-accel tcg`` in place of
 ``-accel hvf``. Its CPU type defaults to ``max`` under both; under HVF,
 ``max`` is the host's CPU. Under TCG, the machine's generic timer counts at
-24 MHz, the timebase frequency macOS's device tree gives every CPU, and the
-frequency of Apple silicon's system counter, which HVF passes through. The
+24 MHz, the frequency of Apple silicon's system counter, which HVF passes
+through. Ambrosia before 0.1.4 gives every CPU a 24 MHz timebase whatever
+the timer's frequency; later versions give the timer's own. The
 ``max`` CPU has no SME by default under TCG: macOS 14 sizes each thread's
 SME state from the longest streaming vector, and with TCG's 2048-bit
 vectors it panics as it starts. ``-cpu max,sme=on`` turns SME back on.
@@ -137,6 +138,13 @@ Hypervisor.framework implements the calls only for VMs created with a
 private ISA setting, which needs an entitlement that only Apple-signed
 binaries can hold. QEMU does not use it. So the firmware replaces each of
 those loops with a ``nop``.
+
+All CPUs must hold the same keys. Ambrosia 0.1.4 and later has each CPU set
+the boot CPU's at the kernel's reset vector. A firmware that sets them on
+the boot CPU only needs ``-global arm-cpu.cpu-on-copies-pauth-keys=on``,
+which starts each CPU with the keys of the CPU that powers it on. Under KVM
+the machine always sets it, and has KVM pass the guest's ``CPU_ON`` calls to
+QEMU for it.
 
 Clock
 -----
