@@ -4524,8 +4524,11 @@ foreach target : target_dirs
       # An embedded Info.plist whose bundle identifier gives QEMU a cache of
       # compiled Metal shaders of its own.  Without one it shares the cache of
       # every program with no identifier, where another's lock or reset leaves
-      # QEMU to compile all its shaders again.  It names nothing else: the
-      # Dock's name for QEMU stays the executable's.
+      # QEMU to compile all its shaders again.  It gives no name, so the
+      # Dock's name for QEMU stays the executable's.  Its usage texts are what
+      # macOS shows where it asks the user for the local network or for a
+      # folder a VM's disk is in.  There is none for the microphone, which
+      # macOS wants before a program opens it: coreaudio has no input voice.
       info_plist = files('pc-bios/qemu-Info.plist')
       exe_link_args += ['-Wl,-sectcreate,__TEXT,__info_plist,' +
                         meson.current_source_dir() / 'pc-bios/qemu-Info.plist']
