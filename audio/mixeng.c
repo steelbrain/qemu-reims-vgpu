@@ -480,8 +480,8 @@ void audio_sample_from_uint64(st_sample *sample, int pos,
  * frames instead puts mirror images of the input's upper octaves into the
  * output: a tone of 10 kHz at 48 kHz came out with a distortion of 8 % of its
  * level (-22 dB) and 1.3 dB too quiet, at any output rate but the input's
- * own. Through this filter what is not the tone stays 100 dB below it up to
- * 20 kHz, at 44.1 and at 48 kHz.
+ * own. Through this filter what is not the tone stays 94 dB below it or more
+ * up to 19.5 kHz, at 44.1 and at 48 kHz.
  *
  * The filter is kept at RATE_PHASES positions between two input frames, and
  * taken between the nearest two of them. It delays the output by RATE_DELAY

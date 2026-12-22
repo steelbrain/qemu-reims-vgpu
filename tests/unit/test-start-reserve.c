@@ -124,6 +124,8 @@ static void test_reserve(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    /* Each check says its own failure. */
+    g_test_set_nonfatal_assertions();
     g_test_add_func("/audio/start-reserve/reserve", test_reserve);
     g_test_add_func("/audio/start-reserve/no-break", test_no_break);
     return g_test_run();
