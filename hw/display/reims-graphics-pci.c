@@ -3098,15 +3098,20 @@ static bool reims_graphics_linux_floor(Error **errp)
 }
 
 /*
- * The error of a save or load the library refused: "reims-graphics-pci: the
- * device <what>: <why>", where @why is the library's reason, or the status's
- * message where it gave none. A user reads it: reims-ctl shows it.
+ * The error of a save or load the library refused: "reims-graphics-pci: "
+ * and its reason @why, a sentence of its own, or where it gave none, that the
+ * device @what and the status's message. A user reads it: reims-ctl shows
+ * what follows the device's name.
  */
 static void reims_graphics_pci_refused(Error **errp, const char *what,
                                        RvgStatus status, const char *why)
 {
-    error_setg(errp, "%s: the device %s: %s", TYPE_REIMS_GRAPHICS_PCI, what,
-               why[0] ? why : rvg_status_message(status));
+    if (why[0]) {
+        error_setg(errp, "%s: %s", TYPE_REIMS_GRAPHICS_PCI, why);
+    } else {
+        error_setg(errp, "%s: the device %s: %s", TYPE_REIMS_GRAPHICS_PCI,
+                   what, rvg_status_message(status));
+    }
 }
 
 /*
@@ -3230,7 +3235,8 @@ static void reims_graphics_pci_stream_refused(Error **errp, QEMUFile *f,
     int ret = qemu_file_get_error(f);
 
     if (ret) {
-        reims_graphics_pci_refused(errp, what, status, strerror(-ret));
+        error_setg(errp, "%s: the device %s: %s", TYPE_REIMS_GRAPHICS_PCI,
+                   what, strerror(-ret));
     } else {
         reims_graphics_pci_refused(errp, what, status, why);
     }
