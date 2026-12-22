@@ -20,6 +20,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/queue.h"
 #include "qemu/thread.h"
+#include "qemu/timer.h"
 #include "hw/core/boards.h"
 #include "hw/intc/ioapic.h"
 #include "qemu/error-report.h"
@@ -476,7 +477,8 @@ int whpx_populate(uint64_t gpa, uint64_t size)
 
 /*
  * Whether @section's pages are to be tracked: its region logs for a display
- * (DIRTY_MEMORY_VGA), it is RAM the guest writes, and the host can track.
+ * (DIRTY_MEMORY_VGA), it is RAM the guest writes, and the host can track and
+ * says in time what it tracked.
  * Migration's log asks for no tracking: it covers all of the guest's RAM, and
  * a VM on WHPX migrates only while it is stopped.
  */
@@ -484,7 +486,8 @@ static bool whpx_tracks(MemoryRegionSection *section)
 {
     MemoryRegion *mr = section->mr;
 
-    return whpx_global.dirty_tracking && memory_region_is_ram(mr) &&
+    return whpx_global.dirty_tracking && !whpx_global.dirty_queries_stopped &&
+           memory_region_is_ram(mr) &&
            !mr->readonly && !mr->rom_device &&
            memory_region_is_logging(mr, DIRTY_MEMORY_VGA);
 }
@@ -599,7 +602,9 @@ static void whpx_set_tracking(MemoryRegionSection *section, bool track)
     uint64_t gpa = section->offset_within_address_space;
     uint64_t size = int128_get64(section->size);
 
-    if (!whpx_global.dirty_tracking || !memory_region_is_ram(mr) ||
+    if (!whpx_global.dirty_tracking ||
+        (track && whpx_global.dirty_queries_stopped) ||
+        !memory_region_is_ram(mr) ||
         mr->readonly || mr->rom_device ||
         !QEMU_IS_ALIGNED(size, page_size) || !QEMU_IS_ALIGNED(gpa, page_size)) {
         return;
@@ -655,6 +660,11 @@ static void whpx_log_stop(MemoryListener *listener,
 /*
  * Marks the pages of @section the guest wrote since the last query, which the
  * query clears in Hyper-V. False where Hyper-V tracks none of them.
+ *
+ * Where queries cost the host too much, this one's answer still counts and no
+ * other is asked for: from the next sync on every page counts as written, as
+ * on a host that tracks none, so no write goes missing between the two. The
+ * mapping keeps its flag until the log stops, as nothing reads it any more.
  */
 static bool whpx_sync_tracked(MemoryRegionSection *section)
 {
@@ -664,6 +674,7 @@ static bool whpx_sync_tracked(MemoryRegionSection *section)
     uint64_t bytes = DIV_ROUND_UP(pages, 64) * sizeof(uint64_t);
     uint64_t first, end = 0;
     g_autofree uint64_t *bitmap = NULL;
+    int64_t now, took;
     HRESULT hr;
 
     if (!whpx_tracks(section)) {
@@ -671,9 +682,19 @@ static bool whpx_sync_tracked(MemoryRegionSection *section)
     }
 
     bitmap = g_malloc0(bytes);
+    took = get_clock();
     hr = whp_dispatch.WHvQueryGpaRangeDirtyBitmap(
         whpx_global.partition, section->offset_within_address_space, size,
         bitmap, bytes);
+    now = get_clock();
+    took = now - took;
+    if (whpx_dirty_query_too_slow(&whpx_global.dirty_query_last_slow, now,
+                                  took)) {
+        whpx_global.dirty_queries_stopped = true;
+        warn_report("WHPX: Hyper-V took %.1f ms to say which pages of the "
+                    "screen the guest wrote, not for the first time: every "
+                    "page counts as written from now on", took / 1e6);
+    }
     if (FAILED(hr)) {
         warn_report_once("WHPX: failed to query the pages the guest wrote, "
                          "hr=%08lx; every page counts as written", hr);

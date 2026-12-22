@@ -61,6 +61,13 @@ struct whpx_state {
     bool tsc_deadline_refused;
     /* Hyper-V can track the pages of a mapping the guest writes */
     bool dirty_tracking;
+    /*
+     * Its answers took too long (whpx_dirty_query_too_slow), and it is asked
+     * no more: every page of a display's region counts as written
+     */
+    bool dirty_queries_stopped;
+    /* When the last slow answer came, 0 before the first */
+    int64_t dirty_query_last_slow;
 };
 
 extern struct whpx_state whpx_global;

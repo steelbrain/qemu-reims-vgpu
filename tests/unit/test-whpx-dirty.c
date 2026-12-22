@@ -104,6 +104,29 @@ static void test_last_word(void)
     g_assert_false(whpx_dirty_next_run(bitmap, 70, 0, &first, &end));
 }
 
+/* Two slow queries within the span end the queries; fast ones never do */
+static void test_slow(void)
+{
+    const int64_t slow = WHPX_DIRTY_QUERY_SLOW_NS;
+    const int64_t span = WHPX_DIRTY_QUERY_SPAN_NS;
+    int64_t last = 0, now = 5;
+
+    for (int i = 0; i < 1000; i++) {
+        now += 1000;
+        g_assert_false(whpx_dirty_query_too_slow(&last, now, slow - 1));
+    }
+
+    /* The first slow one, then one each time the span has passed */
+    for (int i = 0; i < 3; i++) {
+        now += span + 1;
+        g_assert_false(whpx_dirty_query_too_slow(&last, now, 200 * slow));
+    }
+
+    /* Fast ones between two slow ones do not part them */
+    g_assert_false(whpx_dirty_query_too_slow(&last, now + 1, 1));
+    g_assert_true(whpx_dirty_query_too_slow(&last, now + span, slow));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -111,5 +134,6 @@ int main(int argc, char **argv)
     g_test_add_func("/whpx-dirty/one-page", test_one_page);
     g_test_add_func("/whpx-dirty/runs", test_runs);
     g_test_add_func("/whpx-dirty/last-word", test_last_word);
+    g_test_add_func("/whpx-dirty/slow", test_slow);
     return g_test_run();
 }
