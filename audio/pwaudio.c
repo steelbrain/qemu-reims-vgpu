@@ -24,6 +24,7 @@
 #include <pipewire/pipewire.h>
 
 #include "audio_int.h"
+#include "start-reserve.h"
 #include "trace.h"
 
 #define RINGBUFFER_SIZE    (1u << 22)
@@ -109,6 +110,11 @@ typedef struct PWVoice {
     /* The voice plays (an output's) rather than records (an input's). */
     bool playback;
     /*
+     * Playback: the silence before the guest's first samples. PipeWire's
+     * data thread's alone.
+     */
+    AudioStartReserve reserve;
+    /*
      * The voice's wait for PipeWire to run its stream (PW_UNRUN_GRACE_NS),
      * kept on QEMU's side under the thread loop's lock: the virtual time
      * the enabled stream has gone unrun since it last ran (unrun_ns, and
@@ -166,7 +172,7 @@ playback_on_process(void *data)
     void *p;
     struct pw_buffer *b;
     struct spa_buffer *buf;
-    uint32_t req, index, n_bytes;
+    uint32_t req, index, n_bytes, silence;
     int32_t avail;
 
     assert(v->stream);
@@ -210,16 +216,21 @@ playback_on_process(void *data)
     /* get no of available bytes to read data from buffer */
     avail = spa_ringbuffer_get_read_index(&v->ring, &index);
 
-    if (avail <= 0) {
+    /*
+     * PipeWire immediately calls this callback again if we provide less than
+     * n_bytes, as the end of the silence before the guest's samples, and the
+     * end of the samples held, do.
+     */
+    silence = audio_start_reserve(&v->reserve, v->info.rate,
+                                  MAX(avail, 0) / v->frame_size,
+                                  n_bytes / v->frame_size);
+    if (silence) {
         PWVoiceOut *vo = container_of(data, PWVoiceOut, v);
-        audio_pcm_info_clear_buf(&vo->hw.info, p, n_bytes / v->frame_size);
+
+        n_bytes = silence * v->frame_size;
+        audio_pcm_info_clear_buf(&vo->hw.info, p, silence);
     } else {
         if ((uint32_t) avail < n_bytes) {
-            /*
-             * PipeWire immediately calls this callback again if we provide
-             * less than n_bytes. Then audio_pcm_info_clear_buf() fills the
-             * rest of the buffer with silence.
-             */
             n_bytes = avail;
         }
 
