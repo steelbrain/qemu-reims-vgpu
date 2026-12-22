@@ -113,6 +113,9 @@ struct SWVoiceOut {
     HWVoiceOut *hw;
     char *name;
     struct mixeng_volume vol;
+    /* The volume the guest's device set, which a voice opened anew keeps */
+    bool has_volume;
+    Volume volume;
     struct audio_callback callback;
     QLIST_ENTRY (SWVoiceOut) entries;
 };
@@ -128,6 +131,9 @@ struct SWVoiceIn {
     HWVoiceIn *hw;
     char *name;
     struct mixeng_volume vol;
+    /* The volume the guest's device set, which a voice opened anew keeps */
+    bool has_volume;
+    Volume volume;
     struct audio_callback callback;
     QLIST_ENTRY (SWVoiceIn) entries;
 };

@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest-single.h"
+#include "qemu/bswap.h"
 #include <glib/gstdio.h>
 
 #define HDA_ID "hda0"
@@ -86,9 +87,15 @@ static void test_issue542_ich6(void)
 
 #define HDA_DAC         2
 #define HDA_ADC         4
-/* 16-bit stereo at 48 kHz, 192000 bytes a second */
+/* 16-bit stereo at 48 kHz, 192000 bytes a second, and at 44.1 kHz */
 #define HDA_FMT_48K     0x0011
 #define BYTES_PER_SEC   192000
+#define HDA_FMT_44K     0x4011
+/* The verb that sets both sides of an output's amplifier, and its steps */
+#define HDA_SET_AMP     0x300
+#define AMP_OUT_BOTH    0xb000
+#define AMP_MUTE        0x80
+#define AMP_STEPS       74
 
 static void hda_verb(QTestState *s, unsigned nid, unsigned verb, unsigned arg)
 {
@@ -96,8 +103,26 @@ static void hda_verb(QTestState *s, unsigned nid, unsigned verb, unsigned arg)
     qtest_writew(s, HDA_ICS, 1);
 }
 
+/* QEMU with the codec on audiodev, and the controller out of its reset */
+static QTestState *hda_init(const char *codec, const char *audiodev)
+{
+    QTestState *s = qtest_initf("-nodefaults -M q35 -audiodev %s "
+                                "-device ich9-intel-hda,bus=pcie.0,addr=1b.0,"
+                                "id=" HDA_ID " -device %s,bus=" HDA_ID
+                                ".0,cad=0," AUDIODEV_REF, audiodev, codec);
+
+    qtest_outl(s, 0xcf8, 0x8000d810);
+    qtest_outl(s, 0xcfc, HDA_BAR);
+    qtest_outl(s, 0xcf8, 0x8000d804);
+    qtest_outw(s, 0xcfc, 0x06);
+    qtest_writel(s, HDA_GCTL, 1);
+
+    return s;
+}
+
 /* Bytes the stream at sd moves in a second of the guest's clock */
-static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid)
+static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid,
+                               unsigned fmt)
 {
     uint32_t moved;
     int i;
@@ -111,7 +136,7 @@ static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid)
     qtest_writew(s, sd + SD_LVI, 1);
     qtest_writel(s, sd + SD_BDLPL, BDL_ADDR);
 
-    hda_verb(s, nid, 0x200, HDA_FMT_48K);
+    hda_verb(s, nid, 0x200, fmt);
     hda_verb(s, nid, 0x706, 1 << 4);
     qtest_writel(s, sd + SD_CTL, 1 << 20 | 2);
     for (i = 0; i < 1000; i++) {
@@ -134,27 +159,20 @@ static void test_no_host_voice(void)
     g_autofree char *dir = g_dir_make_tmp("intel-hda-test-XXXXXX", NULL);
     g_autofree char *sub = g_build_filename(dir, "sub", NULL);
     g_autofree char *wav = g_build_filename(sub, "out.wav", NULL);
+    g_autofree char *opts = g_strdup_printf("wav,id=audio0,path=%s", wav);
     g_autofree uint8_t *rec = g_malloc(BUF_LEN);
     uint32_t moved, i;
     QTestState *s;
 
-    s = qtest_initf("-nodefaults -M q35 -audiodev wav,id=audio0,path=%s "
-                    "-device ich9-intel-hda,bus=pcie.0,addr=1b.0,id=" HDA_ID
-                    " -device hda-duplex,bus=" HDA_ID ".0,cad=0,"
-                    AUDIODEV_REF, wav);
-    qtest_outl(s, 0xcf8, 0x8000d810);
-    qtest_outl(s, 0xcfc, HDA_BAR);
-    qtest_outl(s, 0xcf8, 0x8000d804);
-    qtest_outw(s, 0xcfc, 0x06);
-    qtest_writel(s, HDA_GCTL, 1);
+    s = hda_init("hda-duplex", opts);
 
-    moved = hda_run_second(s, HDA_OUT0, HDA_DAC);
+    moved = hda_run_second(s, HDA_OUT0, HDA_DAC, HDA_FMT_48K);
     g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
     g_assert_cmpuint(moved, <, BYTES_PER_SEC * 105 / 100);
     g_assert_false(g_file_test(wav, G_FILE_TEST_EXISTS));
 
     qtest_memset(s, BUF_ADDR, 0xff, BUF_LEN);
-    moved = hda_run_second(s, HDA_IN0, HDA_ADC);
+    moved = hda_run_second(s, HDA_IN0, HDA_ADC, HDA_FMT_48K);
     g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
     g_assert_cmpuint(moved, <, BYTES_PER_SEC * 105 / 100);
     qtest_memread(s, BUF_ADDR, rec, BUF_LEN);
@@ -163,13 +181,52 @@ static void test_no_host_voice(void)
     }
 
     g_assert_cmpint(g_mkdir(sub, 0700), ==, 0);
-    moved = hda_run_second(s, HDA_OUT0, HDA_DAC);
+    moved = hda_run_second(s, HDA_OUT0, HDA_DAC, HDA_FMT_48K);
     g_assert_cmpuint(moved, >, BYTES_PER_SEC * 95 / 100);
     g_assert_true(g_file_test(wav, G_FILE_TEST_EXISTS));
 
     qtest_quit(s);
     unlink(wav);
     rmdir(sub);
+    rmdir(dir);
+}
+
+/*
+ * The volume, or the mute, a guest set before a stream's format holds in it,
+ * where the host's voice opens anew for the format and where it doesn't.
+ */
+static void test_volume_before_format(const void *fixed_settings)
+{
+    g_autofree char *dir = g_dir_make_tmp("intel-hda-test-XXXXXX", NULL);
+    g_autofree char *wav = g_build_filename(dir, "out.wav", NULL);
+    g_autofree char *opts = g_strdup_printf(
+        "wav,id=audio0,path=%s,out.fixed-settings=%s", wav,
+        (const char *)fixed_settings);
+    const int half = AMP_STEPS / 2, sample = 0x4040;
+    int mute;
+
+    for (mute = 0; mute < 2; mute++) {
+        g_autofree char *file = NULL;
+        QTestState *s = hda_init("hda-output", opts);
+        int want = mute ? 0 : sample * half / AMP_STEPS;
+        int16_t got;
+        gsize len;
+
+        qtest_memset(s, BUF_ADDR, sample & 0xff, 2 * BUF_LEN);
+        hda_verb(s, HDA_DAC, HDA_SET_AMP,
+                 AMP_OUT_BOTH | (mute ? AMP_MUTE | AMP_STEPS : half));
+        hda_run_second(s, HDA_OUT0, HDA_DAC, HDA_FMT_44K);
+        qtest_quit(s);
+
+        g_assert_true(g_file_get_contents(wav, &file, &len, NULL));
+        g_assert_cmpuint(len, >, BYTES_PER_SEC / 2);
+        memcpy(&got, file + len / 8 * 4, sizeof(got));
+        got = le16_to_cpu(got);
+        g_assert_cmpint(got, >=, want - sample / 100);
+        g_assert_cmpint(got, <=, want + (mute ? 0 : sample / 100));
+    }
+
+    unlink(wav);
     rmdir(dir);
 }
 
@@ -182,6 +239,10 @@ int main(int argc, char **argv)
     if (qtest_has_machine("q35")) {
         qtest_add_func("/intel-hda/ich9", ich9_test);
         qtest_add_func("/intel-hda/no-host-voice", test_no_host_voice);
+        qtest_add_data_func("/intel-hda/volume-before-format/new-voice", "off",
+                            test_volume_before_format);
+        qtest_add_data_func("/intel-hda/volume-before-format/same-voice", "on",
+                            test_volume_before_format);
         qtest_add_func("/intel-hda/fuzz/issue542", test_issue542_ich6);
     }
     return g_test_run();

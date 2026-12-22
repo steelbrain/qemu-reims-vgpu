@@ -499,6 +499,8 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
     AudioMixengBackend *s = AUDIO_MIXENG_BACKEND(be);
     AudioMixengBackendClass *k;
     AudiodevPerDirectionOptions *pdo;
+    bool has_volume = sw && sw->has_volume;
+    Volume volume = has_volume ? sw->volume : (Volume) { 0 };
 
     k = AUDIO_MIXENG_BACKEND_GET_CLASS(s);
     pdo = glue(audio_get_pdo_, TYPE)(s->dev);
@@ -564,6 +566,9 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
     }
 
     sw->vol = nominal_volume;
+    if (has_volume) {
+        glue(audio_mixeng_backend_set_volume_, TYPE)(be, sw, &volume);
+    }
     sw->callback.fn = callback_fn;
     sw->callback.opaque = callback_opaque;
 
