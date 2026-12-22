@@ -92,8 +92,11 @@ typedef struct PWVoice {
     struct spa_ringbuffer ring;
     uint8_t buffer[RINGBUFFER_SIZE];
 
+    /* The guest's last volume and mute; no channels before the first. */
     pwvolume volume;
     bool muted;
+    /* PipeWire has run the stream, and keeps a volume set on it. */
+    bool ran;
 
     /*
      * The capture overruns: the cycles that found the ring full, and the
@@ -318,6 +321,19 @@ capture_on_process(void *data)
     pw_stream_queue_buffer(v->stream, b);
 }
 
+/* Called with the thread loop's lock. */
+static void
+qpw_voice_apply_volume(PWVoice *v)
+{
+    float mute = v->muted ? 1.f : 0.f;
+    int ret;
+
+    ret = pw_stream_set_control(v->stream,
+        SPA_PROP_channelVolumes, v->volume.channels, v->volume.values, 0);
+    trace_pw_vol(ret == 0 ? "success" : "failed");
+    pw_stream_set_control(v->stream, SPA_PROP_mute, 1, &mute, 0);
+}
+
 static void
 on_stream_state_changed(void *data, enum pw_stream_state old,
                         enum pw_stream_state state, const char *error)
@@ -326,6 +342,19 @@ on_stream_state_changed(void *data, enum pw_stream_state old,
 
     trace_pw_state_changed(pw_stream_get_node_id(v->stream),
                            pw_stream_state_as_string(state));
+
+    /*
+     * PipeWire puts a stream at full volume as it settles its format, after
+     * the guest's device may have set its own. Set it again as the stream
+     * first runs, before its first samples, and not later: from then on the
+     * person at the host may have changed it.
+     */
+    if (state == PW_STREAM_STATE_STREAMING && !v->ran) {
+        v->ran = true;
+        if (v->volume.channels) {
+            qpw_voice_apply_volume(v);
+        }
+    }
 }
 
 static const struct pw_stream_events capture_stream_events = {
@@ -983,7 +1012,7 @@ qpw_enable_in(HWVoiceIn *hw, bool enable)
 static void
 qpw_voice_set_volume(AudioPw *c, PWVoice *v, Volume *vol)
 {
-    int i, ret;
+    int i;
 
     pw_thread_loop_lock(c->thread_loop);
     v->volume.channels = vol->channels;
@@ -992,13 +1021,8 @@ qpw_voice_set_volume(AudioPw *c, PWVoice *v, Volume *vol)
         v->volume.values[i] = (float)vol->vol[i] / 255;
     }
 
-    ret = pw_stream_set_control(v->stream,
-        SPA_PROP_channelVolumes, v->volume.channels, v->volume.values, 0);
-    trace_pw_vol(ret == 0 ? "success" : "failed");
-
     v->muted = vol->mute;
-    float val = v->muted ? 1.f : 0.f;
-    ret = pw_stream_set_control(v->stream, SPA_PROP_mute, 1, &val, 0);
+    qpw_voice_apply_volume(v);
     pw_thread_loop_unlock(c->thread_loop);
 }
 
