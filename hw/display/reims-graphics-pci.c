@@ -338,6 +338,11 @@ struct ReimsGraphicsPCIState {
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
     bool irqfd_on;
     /*
+     * A load ended and the VM has not run since: its first run raises the
+     * interrupt once (reims_graphics_pci_vm_state_change).
+     */
+    bool loaded;
+    /*
      * Where the accelerator has no irqfds and its APIC is the hypervisor's
      * (WHPX), the vector's message while MSI-X is enabled, which a raise
      * delivers on its own thread (whpx_send_msi_direct).
@@ -2913,13 +2918,27 @@ static void reims_graphics_pci_check_low_ram(void)
  * quiesce at the end of QEMU's cleanup then stops its GPU work, and QEMU ends
  * with _exit, so the driver's exit handlers never run with the GPU device
  * live.
+ *
+ * As a VM first runs after a load, the vector is raised once. An interrupt the
+ * library raises while the load goes on can come before QEMU puts the vCPUs'
+ * saved APICs, which then drop it, and the library raises no other until the
+ * guest has read the ring it told of. The handlers run after every state is
+ * put and before the vCPUs start; a guest with nothing to read finds its rings
+ * empty.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
 {
     ReimsGraphicsPCIState *s = opaque;
 
-    if (running || state != RUN_STATE_SHUTDOWN ||
+    if (running) {
+        if (s->loaded) {
+            s->loaded = false;
+            reims_graphics_pci_raise_interrupt_cb(s, 0);
+        }
+        return;
+    }
+    if (state != RUN_STATE_SHUTDOWN ||
         shutdown_action == SHUTDOWN_ACTION_PAUSE) {
         return;
     }
@@ -3334,6 +3353,7 @@ static int reims_graphics_pci_post_load(void *opaque, int version_id)
             reims_graphics_pci_direct_enable(s);
         }
     }
+    s->loaded = true;
     return 0;
 }
 
