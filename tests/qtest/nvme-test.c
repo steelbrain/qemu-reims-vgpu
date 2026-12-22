@@ -560,15 +560,17 @@ static void test_migrate(void *obj, void *data, QGuestAllocator *alloc)
  * Error actions: the namespace the tests write to (nsid 2) is a blkdebug
  * drive whose first write fails with the errno the test names. The drive
  * takes -drive's default werror=enospc, which virtio-blk and IDE follow.
+ * The error comes once in a QEMU's life, and qos-test keeps one QEMU for
+ * tests with the same command line, so each test names its namespace.
  */
 #define ERR_NSID 2
-#define ERR_DRIVE(err) \
+#define ERR_DRIVE(err, test) \
     "-drive id=drv1,if=none,format=raw,file.driver=blkdebug," \
     "file.image.driver=null-co,file.image.read-zeroes=on," \
     "file.inject-error.0.event=write_aio," \
     "file.inject-error.0.errno=" err "," \
     "file.inject-error.0.once=on " \
-    "-device nvme-ns,drive=drv1,bus=nvme0,nsid=2"
+    "-device nvme-ns,id=" test ",drive=drv1,bus=nvme0,nsid=2"
 
 static void nvme_submit(nvme_sq *sq, uint8_t opcode, uint16_t cid,
                         uint32_t nsid, uint64_t prp1,
@@ -812,19 +814,19 @@ static void nvme_register_nodes(void)
     qos_add_test("enospc-pauses", "nvme", nvmetest_enospc_pauses,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("28"),
+        .edge.after_cmd_line = ERR_DRIVE("28", "pauses"),
     });
 
     qos_add_test("enospc-reset", "nvme", nvmetest_enospc_reset,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("28"),
+        .edge.after_cmd_line = ERR_DRIVE("28", "reset"),
     });
 
     qos_add_test("eio-reports", "nvme", nvmetest_eio_reports,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("5"),
+        .edge.after_cmd_line = ERR_DRIVE("5", "reports"),
     });
 }
 
