@@ -46,10 +46,10 @@ static inline bool whpx_dirty_next_run(const uint64_t *bitmap, uint64_t pages,
 
 /*
  * A display's look at its screen queries Hyper-V on the main loop, under the
- * BQL, up to 60 times a second. A query is slow from a quarter of a refresh
- * at 60 Hz on.
+ * BQL, up to 60 times a second. A query is slow from half a refresh at 60 Hz
+ * on: a screen that changes now and then has queries of 4 to 5 ms.
  */
-#define WHPX_DIRTY_QUERY_SLOW_NS (4 * SCALE_MS)
+#define WHPX_DIRTY_QUERY_SLOW_NS (8 * SCALE_MS)
 /* One slow query may be the host's scheduler; a second this soon is not */
 #define WHPX_DIRTY_QUERY_SPAN_NS (10LL * NANOSECONDS_PER_SECOND)
 
