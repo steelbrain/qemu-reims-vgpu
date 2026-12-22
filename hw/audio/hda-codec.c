@@ -541,14 +541,6 @@ static void hda_audio_command(HDACodecDevice *hda, uint32_t nid, uint32_t data)
         st->format = payload;
         hda_codec_parse_fmt(st->format, &st->as);
         hda_audio_setup(st);
-        /*
-         * The voice opened at full volume. An input's amplifier starts at 0,
-         * which a guest that never sets it doesn't expect, so only an output
-         * takes its own again.
-         */
-        if (st->output) {
-            hda_audio_set_amp(st);
-        }
         hda_codec_response(hda, true, 0);
         break;
     case AC_VERB_GET_STREAM_FORMAT:

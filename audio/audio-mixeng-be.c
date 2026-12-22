@@ -626,6 +626,11 @@ static size_t audio_pcm_sw_write(SWVoiceOut *sw, void *buf, size_t buf_len)
     return total_in * sw->info.bytes_per_frame;
 }
 
+static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw,
+                                                Volume *vol);
+static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
+                                               Volume *vol);
+
 #define DAC
 #include "audio_template.h"
 #undef DAC
@@ -1487,11 +1492,6 @@ static void audio_mixeng_backend_del_capture(
     CaptureVoiceOut *cap,
     void *cb_opaque);
 
-static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw,
-                                                Volume *vol);
-static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
-                                               Volume *vol);
-
 /* What the timer runs, between its runs: its period stays as it was. */
 static void audio_mixeng_backend_kick(AudioBackend *be)
 {
@@ -1738,6 +1738,8 @@ static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw
         HWVoiceOut *hw = sw->hw;
         AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(hw->s);
 
+        sw->volume = *vol;
+        sw->has_volume = true;
         sw->vol.mute = vol->mute;
         sw->vol.l = nominal_volume.l * vol->vol[0] / 255;
         sw->vol.r = nominal_volume.r * vol->vol[vol->channels > 1 ? 1 : 0] /
@@ -1756,6 +1758,8 @@ static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
         HWVoiceIn *hw = sw->hw;
         AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(hw->s);
 
+        sw->volume = *vol;
+        sw->has_volume = true;
         sw->vol.mute = vol->mute;
         sw->vol.l = nominal_volume.l * vol->vol[0] / 255;
         sw->vol.r = nominal_volume.r * vol->vol[vol->channels > 1 ? 1 : 0] /
