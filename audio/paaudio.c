@@ -688,6 +688,13 @@ static void qpa_simple_disconnect(PAConnection *c, pa_stream *stream)
         pa_threaded_mainloop_wait(c->mainloop);
     }
 
+    /*
+     * The stream ends once the server answers, after the voice, which its
+     * callbacks are given, is gone.
+     */
+    pa_stream_set_state_callback(stream, NULL, NULL);
+    pa_stream_set_underflow_callback(stream, NULL, NULL);
+
     err = pa_stream_disconnect(stream);
     if (err != 0) {
         error_report("pulseaudio: Failed to disconnect! err=%d", err);
