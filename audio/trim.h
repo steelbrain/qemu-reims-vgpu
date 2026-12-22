@@ -58,6 +58,17 @@
 #define AUDIO_TRIM_KEEP_MAX_US 45000
 #define AUDIO_TRIM_MAX_PPM 1000
 
+/*
+ * A trim that waits (@waits) leaves the voice's samples as they are, copied at
+ * equal rates, until the clocks show that they part: the voice's level moves
+ * AUDIO_TRIM_WAIT_FALL_US down from its first, or AUDIO_TRIM_WAIT_RISE_US up,
+ * or the voice runs out. It then trims, from then on, and keeps the first
+ * level, which is what its reserve gives (start-reserve.h). A guest's load
+ * moves the level by up to 3 ms.
+ */
+#define AUDIO_TRIM_WAIT_FALL_US 4000
+#define AUDIO_TRIM_WAIT_RISE_US 10000
+
 typedef struct AudioTrimBucket {
     /* Its last read; the margin's least in it, in us. */
     int64_t end_ns;
@@ -83,6 +94,10 @@ typedef struct AudioTrim {
     int64_t keep_us;
     int64_t drift_mhz;
     int offset_hz;
+    /* The trim waits; the voice's first level, once known. */
+    bool waits;
+    bool has_first;
+    int64_t first_us;
 } AudioTrim;
 
 /* @mhz in whole hertz, halves away from zero. */
@@ -107,6 +122,13 @@ static inline void audio_trim_init(AudioTrim *t, int freq)
     t->keep_us = AUDIO_TRIM_KEEP_US;
 }
 
+/* The same, for a trim that waits until the clocks part. */
+static inline void audio_trim_init_waiting(AudioTrim *t, int freq)
+{
+    audio_trim_init(t, freq);
+    t->waits = true;
+}
+
 /*
  * The buckets start again, at a placement of the write position: the offset
  * is the drift's alone until two buckets show the level.
@@ -117,7 +139,35 @@ static inline void audio_trim_restart(AudioTrim *t)
     t->head = 0;
     t->open = false;
     t->played_hz_ns = 0;
+    if (t->waits) {
+        t->has_first = false;
+        t->offset_hz = 0;
+        return;
+    }
     t->offset_hz = audio_trim_round(audio_trim_clamp(t, -t->drift_mhz));
+}
+
+/* A trim that waits trims from now on. */
+static inline void audio_trim_begin(AudioTrim *t)
+{
+    t->waits = false;
+    t->keep_us = MIN(t->first_us, AUDIO_TRIM_KEEP_MAX_US);
+}
+
+/*
+ * The voice holds nothing, its reserve still to come or its audio run out:
+ * its buckets start again. Returns whether the offset may have changed.
+ */
+static inline bool audio_trim_dry(AudioTrim *t)
+{
+    if (!t->open) {
+        return false;
+    }
+    if (t->waits && t->has_first) {
+        audio_trim_begin(t);
+    }
+    audio_trim_restart(t);
+    return !t->waits;
 }
 
 /* The audio ran out before the write cursor: keep more, and start again. */
@@ -203,12 +253,24 @@ static inline bool audio_trim_read(AudioTrim *t, int64_t now_ns,
     if (t->buckets >= AUDIO_TRIM_DRIFT_MIN) {
         t->drift_mhz = audio_trim_drift(t);
     }
+    level = INT64_MAX;
+    for (i = 0; i < MIN(t->buckets, AUDIO_TRIM_LEVEL); i++) {
+        level = MIN(level, audio_trim_bucket(t, i)->least_us);
+    }
+    if (t->waits) {
+        if (t->buckets >= AUDIO_TRIM_LEVEL && !t->has_first) {
+            t->has_first = true;
+            t->first_us = level;
+        }
+        if (!t->has_first ||
+            (level >= t->first_us - AUDIO_TRIM_WAIT_FALL_US &&
+             level <= t->first_us + AUDIO_TRIM_WAIT_RISE_US)) {
+            return false;
+        }
+        audio_trim_begin(t);
+    }
     mhz = -t->drift_mhz;
     if (t->buckets >= 2) {
-        level = INT64_MAX;
-        for (i = 0; i < MIN(t->buckets, AUDIO_TRIM_LEVEL); i++) {
-            level = MIN(level, audio_trim_bucket(t, i)->least_us);
-        }
         /* 1 Hz a millisecond: 1 mHz a microsecond. */
         mhz += level - t->keep_us;
     }

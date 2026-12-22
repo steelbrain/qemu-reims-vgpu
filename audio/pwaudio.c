@@ -118,6 +118,14 @@ typedef struct PWVoice {
      */
     AudioStartReserve reserve;
     /*
+     * Playback: when PipeWire's last cycle took its samples, and how many
+     * frames, for the frames the voice still has to play (qpw_held). Written
+     * on PipeWire's data thread before the ring's read index, and read after
+     * it.
+     */
+    int64_t cycle_ns;
+    uint32_t cycle_frames;
+    /*
      * The voice's wait for PipeWire to run its stream (PW_UNRUN_GRACE_NS),
      * kept on QEMU's side under the thread loop's lock: the virtual time
      * the enabled stream has gone unrun since it last ran (unrun_ns, and
@@ -165,6 +173,54 @@ stream_destroy(void *data)
     PWVoice *v = (PWVoice *) data;
     spa_hook_remove(&v->stream_listener);
     v->stream = NULL;
+}
+
+/*
+ * PipeWire asks for @frames of the voice: a cycle of its own, or the rest of
+ * one that the voice gave part of, within a millisecond of it.
+ */
+static void
+qpw_cycle(PWVoice *v, uint32_t frames)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    if (now - v->cycle_ns >= SCALE_MS) {
+        qatomic_set(&v->cycle_frames, frames);
+        qatomic_store_release(&v->cycle_ns, now);
+    }
+}
+
+/*
+ * The frames the voice still has to play, its ring holding @filled bytes: the
+ * ring's, and those of the last cycle whose turn has not come. A cycle takes
+ * its samples at once and plays them over its length, so the ring alone falls
+ * in steps of a cycle.
+ */
+static size_t
+qpw_held(PWVoice *v, int32_t filled)
+{
+    int64_t since, cycle, played;
+
+    if (filled <= 0) {
+        return 0;
+    }
+    since = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
+        qatomic_load_acquire(&v->cycle_ns);
+    cycle = qatomic_read(&v->cycle_frames);
+    played = MAX(since, 0) / 1000 * v->info.rate / 1000000;
+    return filled / v->frame_size + MAX(cycle - played, 0);
+}
+
+/*
+ * The most the ring holds: the voice's latency, and a cycle, which leaves the
+ * ring at once.
+ */
+static uint32_t
+qpw_most(PWVoice *v)
+{
+    return MIN(v->highwater_mark +
+               qatomic_read(&v->cycle_frames) * v->frame_size,
+               RINGBUFFER_SIZE);
 }
 
 /* output data processing function to read stuffs from the buffer */
@@ -218,6 +274,7 @@ playback_on_process(void *data)
 
     /* get no of available bytes to read data from buffer */
     avail = spa_ringbuffer_get_read_index(&v->ring, &index);
+    qpw_cycle(v, n_bytes / v->frame_size);
 
     /*
      * PipeWire immediately calls this callback again if we provide less than
@@ -537,7 +594,8 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
     const char *error = NULL;
     int32_t filled, avail;
     uint32_t index;
-    bool streaming;
+    bool streaming, holds = false;
+    size_t held = 0;
 
     pw_thread_loop_lock(c->thread_loop);
     streaming = pw_stream_get_state(v->stream, &error) ==
@@ -554,13 +612,18 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
     }
 
     filled = spa_ringbuffer_get_write_index(&v->ring, &index);
-    avail = v->highwater_mark - filled;
+    holds = true;
+    held = qpw_held(v, filled);
+    avail = (int32_t)qpw_most(v) - filled;
     if (avail < 0) {
         avail = 0;
     }
 
 done_unlock:
     pw_thread_loop_unlock(c->thread_loop);
+    if (holds) {
+        audio_pcm_hw_held_out(hw, held);
+    }
     return avail;
 }
 
@@ -593,7 +656,7 @@ qpw_write(HWVoiceOut *hw, void *data, size_t len)
         goto done_unlock;
     }
     filled = spa_ringbuffer_get_write_index(&v->ring, &index);
-    avail = v->highwater_mark - filled;
+    avail = (int32_t)qpw_most(v) - filled;
 
     trace_pw_write(filled, avail, index, len);
     if (avail <= 0) {

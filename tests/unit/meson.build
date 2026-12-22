@@ -30,6 +30,9 @@ tests = {
   'test-dsound-ring': [],
   # all code tested by test-start-reserve is inside audio/start-reserve.h
   'test-start-reserve': [],
+  # all code tested by test-audio-trim is inside audio/trim.h and
+  # audio/start-reserve.h
+  'test-audio-trim': [],
   # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h

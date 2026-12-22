@@ -226,7 +226,8 @@ static size_t qpa_buffer_get_free(HWVoiceOut *hw)
 {
     PAVoiceOut *p = (PAVoiceOut *)hw;
     PAConnection *c = p->g->conn;
-    size_t l;
+    const pa_buffer_attr *ba = NULL;
+    size_t l, most = 0;
 
     pa_threaded_mainloop_lock(c->mainloop);
 
@@ -241,9 +242,15 @@ static size_t qpa_buffer_get_free(HWVoiceOut *hw)
     l = pa_stream_writable_size(p->stream);
     CHECK_SUCCESS_GOTO(c, l != (size_t) -1, unlock_and_fail,
                        "pa_stream_writable_size failed");
+    ba = pa_stream_get_buffer_attr(p->stream);
+    most = ba ? ba->tlength : 0;
 
 unlock:
     pa_threaded_mainloop_unlock(c->mainloop);
+    if (ba) {
+        audio_pcm_hw_held_out(hw, most > l ? (most - l) /
+                              hw->info.bytes_per_frame : 0);
+    }
     return l;
 
 unlock_and_fail:
