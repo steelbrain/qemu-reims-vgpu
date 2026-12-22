@@ -446,7 +446,6 @@ static SW *glue(audio_pcm_create_voice_pair_, TYPE)(
 
     hw = glue(audio_pcm_hw_add_, TYPE)(s, &hw_as);
     if (!hw) {
-        error_report("audio: Could not create a backend for voice '%s'", sw_name);
         goto err1;
     }
 
@@ -545,10 +544,16 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
         }
     } else {
         if (glue(k->init_, TYPE)) {
+            s->retrying = s->silent_names &&
+                          g_hash_table_contains(s->silent_names, name);
             sw = glue(audio_pcm_create_voice_pair_, TYPE)(s, name, as);
-        } else {
-            error_report("audio: Can not open `%s' (no host audio driver)", name);
+            s->retrying = false;
         }
+#ifdef DAC
+        audio_note_silent(s, name, true, !sw);
+#else
+        audio_note_silent(s, name, false, !sw);
+#endif
         if (!sw) {
             sw = glue(audio_pcm_create_voice_pair_, TYPE)(audio_get_silent(s),
                                                           name, as);

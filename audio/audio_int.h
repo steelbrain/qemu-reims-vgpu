@@ -227,6 +227,10 @@ struct AudioMixengBackend {
     Audiodev *dev;
     /* Holds the voices the host's device didn't open for: audio_get_silent */
     AudioMixengBackend *silent;
+    /* Those voices' names, each said once: audio_note_silent */
+    GHashTable *silent_names;
+    /* The device is being tried again for such a voice, and logs nothing */
+    bool retrying;
 
     QEMUTimer *ts;
     GTimer *run_timer;
