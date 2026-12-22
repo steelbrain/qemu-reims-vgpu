@@ -716,6 +716,14 @@ qpw_stream_new(AudioPw *c, PWVoice *v, const char *stream_name,
     pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%" PRIu64 "/%u",
                        buf_samples, v->info.rate);
 
+    /*
+     * The session manager keeps one volume and mute for all the streams of an
+     * application, and gives them to each stream it opens next. QEMU's voices
+     * belong to different devices of the guest, which set their own: one
+     * device's volume must not reach another's voice.
+     */
+    pw_properties_set(props, "state.restore-props", "false");
+
     trace_pw_period(buf_samples, v->info.rate);
     if (name) {
         pw_properties_set(props, PW_KEY_TARGET_OBJECT, name);
