@@ -308,6 +308,10 @@ static int glue(dsound_init_, TYPE)(HWVOICE *hw, struct audsettings *as)
     struct audsettings obtained;
     HRESULT hr;
 
+#ifndef DSBTYPE_IN
+    /* The trim's filter, made here rather than as its first audio comes. */
+    st_rate_prepare_trim();
+#endif
     if (waveformat_from_audio_settings(&ds->voice.format, as)) {
         return -1;
     }

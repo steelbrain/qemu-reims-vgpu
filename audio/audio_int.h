@@ -69,6 +69,14 @@ typedef struct HWVoiceOut {
     size_t pos_emul, pending_emul, size_emul;
 
     size_t samples;
+
+    /*
+     * What audio_pcm_hw_trim_out() last asked, and whether it has: each soft
+     * voice plays at it, one that joins later from its start.
+     */
+    bool trimmed;
+    int64_t trim_mhz;
+
     QLIST_HEAD (sw_out_listhead, SWVoiceOut) sw_head;
     QLIST_HEAD (sw_cap_listhead, SWVoiceCap) cap_head;
     QLIST_ENTRY (HWVoiceOut) entries;
@@ -245,8 +253,9 @@ void audio_run(AudioMixengBackend *s, const char *msg);
  * Plays @hw's soft voices @offset_mhz millihertz faster than @hw's rate
  * (slower where it is negative), through each one's resampler, which goes on
  * from where it stands: the voice's rate takes up its device's drift with no
- * step in its audio. A soft voice that joins later plays at the voice's own
- * rate until the next call.
+ * step in its audio. A soft voice that joins later plays so from its start.
+ * The first call for a voice comes before its audio, after
+ * st_rate_prepare_trim().
  */
 void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz);
 

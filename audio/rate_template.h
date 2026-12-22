@@ -33,12 +33,7 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
     struct rate *rate = opaque;
     struct st_sample *istart, *iend;
     struct st_sample *ostart, *oend;
-    struct st_sample ilast, icur, out;
-#ifdef FLOAT_MIXENG
-    mixeng_real t;
-#else
-    int64_t t;
-#endif
+    struct st_sample out;
 
     istart = ibuf;
     iend = ibuf + *isamp;
@@ -63,13 +58,11 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
         return;
     }
 
-    ilast = rate->ilast;
-
     while (true) {
 
         /* read as many input samples so that ipos > opos */
         while (rate->ipos <= (rate->opos >> 32)) {
-            ilast = *ibuf++;
+            rate_keep(rate, ibuf++);
             rate->ipos++;
 
             /* See if we finished the input buffer yet */
@@ -83,28 +76,13 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
             break;
         }
 
-        icur = *ibuf;
-
         /* wrap ipos and opos around long before they overflow */
         if (rate->ipos >= 0x10001) {
             rate->ipos = 1;
             rate->opos &= 0xffffffff;
         }
 
-        /* interpolate */
-#ifdef FLOAT_MIXENG
-#ifdef RECIPROCAL
-        t = (rate->opos & UINT_MAX) * (1.f / UINT_MAX);
-#else
-        t = (rate->opos & UINT_MAX) / (mixeng_real) UINT_MAX;
-#endif
-        out.l = (ilast.l * (1.0 - t)) + icur.l * t;
-        out.r = (ilast.r * (1.0 - t)) + icur.r * t;
-#else
-        t = rate->opos & 0xffffffff;
-        out.l = (ilast.l * ((int64_t) UINT_MAX - t) + icur.l * t) >> 32;
-        out.r = (ilast.r * ((int64_t) UINT_MAX - t) + icur.r * t) >> 32;
-#endif
+        out = rate_interpolate(rate, rate->opos & 0xffffffff, ibuf);
 
         /* output sample & increment position */
         OP (obuf->l, out.l);
@@ -116,7 +94,6 @@ void NAME (void *opaque, struct st_sample *ibuf, struct st_sample *obuf,
 the_end:
     *isamp = ibuf - istart;
     *osamp = obuf - ostart;
-    rate->ilast = ilast;
 }
 
 #undef NAME

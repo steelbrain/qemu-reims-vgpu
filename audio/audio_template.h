@@ -148,6 +148,10 @@ static int glue (audio_pcm_sw_alloc_resources_, TYPE) (SW *sw)
 
 #ifdef DAC
     sw->rate = st_rate_start(sw->info.freq, hw->info.freq);
+    if (hw->trimmed) {
+        st_rate_set_out_mhz(sw->rate, sw->info.freq,
+                            (int64_t)hw->info.freq * 1000 - hw->trim_mhz);
+    }
 #else
     sw->rate = st_rate_start(hw->info.freq, sw->info.freq);
 #endif

@@ -442,6 +442,8 @@ void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz)
 {
     SWVoiceOut *sw;
 
+    hw->trimmed = true;
+    hw->trim_mhz = offset_mhz;
     QLIST_FOREACH(sw, &hw->sw_head, entries) {
         if (sw->rate) {
             st_rate_set_out_mhz(sw->rate, sw->info.freq,
