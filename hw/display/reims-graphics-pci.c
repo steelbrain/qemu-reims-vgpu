@@ -3158,6 +3158,28 @@ static int reims_graphics_pci_save_begin(ReimsGraphicsPCIState *s,
     return 0;
 }
 
+/*
+ * The `snapshot-refusal` property's get: why a save of the VM asked now would
+ * be refused, the library's reason, or "" where it would not. Nothing is
+ * stopped or written, and the guest runs on, so a save asks again as it
+ * begins. reims-ctl's suspend reads it before it touches the VM.
+ */
+static char *reims_graphics_snapshot_refusal_get(Object *obj, Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    char why[RVG_WHY_LENGTH];
+    RvgStatus status;
+
+    if (!s->device) {
+        return g_strdup("");
+    }
+    status = rvg_graphics_device_snapshot_check(s->device, why, sizeof(why));
+    if (status == RVG_OK) {
+        return g_strdup("");
+    }
+    return g_strdup(why[0] ? why : rvg_status_message(status));
+}
+
 /* A migration, to a file among them, from its setup to its end or failure. */
 static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
                                          MigrationEvent *e, Error **errp)
@@ -3770,6 +3792,8 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
                               &bool_type_info,
                               reims_graphics_display_changes_get, NULL, NULL,
                               NULL);
+    object_class_property_add_str(klass, "snapshot-refusal",
+                                  reims_graphics_snapshot_refusal_get, NULL);
     object_class_property_add(klass, "x-pool-grow", "uint64",
                               &uint64_type_info, NULL,
                               reims_graphics_pool_grow_set, NULL, NULL);
