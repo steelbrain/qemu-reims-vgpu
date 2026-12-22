@@ -44,6 +44,33 @@ const struct mixeng_volume nominal_volume = {
 };
 
 /*
+ * The backend of the voices of s that the host's device didn't open for. It
+ * plays to nothing, and records silence, at the rate of each voice: a guest's
+ * device whose sound the host can't play runs on as it would with a card that
+ * has no speaker. With no voice at all its position would stand still, and a
+ * guest that waits for the end of a sound would wait for good.
+ */
+static AudioMixengBackend *audio_get_silent(AudioMixengBackend *s)
+{
+    if (!s->silent) {
+        Audiodev *dev = g_new0(Audiodev, 1);
+        AudiodevPerDirectionOptions *in = g_new0(AudiodevPerDirectionOptions, 1);
+        AudiodevPerDirectionOptions *out = g_new0(AudiodevPerDirectionOptions, 1);
+
+        in->mixing_engine = out->mixing_engine = true;
+        in->voices = out->voices = INT_MAX;
+        dev->id = g_strdup_printf("%s-silent", s->dev->id);
+        dev->driver = AUDIODEV_DRIVER_NONE;
+        dev->timer_period = s->dev->timer_period;
+        dev->u.none.in = in;
+        dev->u.none.out = out;
+        s->silent = AUDIO_MIXENG_BACKEND(audio_be_new(dev, &error_abort));
+    }
+
+    return s->silent;
+}
+
+/*
  * Convert audio format to mixeng_clip index. Used by audio_pcm_sw_init_ and
  * audio_mixeng_backend_add_capture()
  */
@@ -1518,6 +1545,11 @@ static void audio_mixeng_backend_finalize(Object *obj)
         }
         k->fini_in(hwi);
         QLIST_REMOVE(hwi, entries);
+    }
+
+    if (s->silent) {
+        object_unref(s->silent);
+        s->silent = NULL;
     }
 
     if (s->dev) {
