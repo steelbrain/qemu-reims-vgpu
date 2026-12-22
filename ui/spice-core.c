@@ -1009,6 +1009,18 @@ int qemu_spice_display_is_running(SimpleSpiceDisplay *ssd)
     return spice_display_is_running;
 }
 
+bool qemu_spice_display_has_client(void)
+{
+    ChannelList *item;
+
+    QTAILQ_FOREACH(item, &channel_list, link) {
+        if (item->info->type == SPICE_CHANNEL_DISPLAY) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void qemu_spice_cleanup(void)
 {
     if (!spice_server) {
