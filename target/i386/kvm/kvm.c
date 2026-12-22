@@ -2482,7 +2482,13 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
         has_msr_mcg_ext_ctl = has_msr_feature_control = true;
     }
 
-    if (!env->user_tsc_khz) {
+    /*
+     * An invariant TSC blocks a save only where the TSC's frequency is not
+     * known: a save carries env->tsc_khz (vmstate_tsc_khz), and a load that
+     * cannot give an invariant TSC that frequency fails
+     * (kvm_arch_put_registers).
+     */
+    if (!env->user_tsc_khz && !env->tsc_khz) {
         if ((env->features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC) &&
             invtsc_mig_blocker == NULL) {
             error_setg(&invtsc_mig_blocker,
@@ -5786,12 +5792,20 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
     }
 
     if (level == KVM_PUT_FULL_STATE) {
-        /* We don't check for kvm_arch_set_tsc_khz() errors here,
-         * because TSC frequency mismatch shouldn't abort migration,
-         * unless the user explicitly asked for a more strict TSC
-         * setting (e.g. using an explicit "tsc-freq" option).
+        /*
+         * TSC frequency mismatch shouldn't abort migration, unless the user
+         * explicitly asked for a more strict TSC setting (e.g. using an
+         * explicit "tsc-freq" option), or the guest was told its TSC is
+         * invariant, which it would not be at another frequency.
          */
-        kvm_arch_set_tsc_khz(cpu);
+        ret = kvm_arch_set_tsc_khz(cpu);
+        if (ret < 0 &&
+            (x86_cpu->env.features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC)) {
+            error_setg_errno(errp, -ret, "Failed to set the invariant TSC's "
+                             "frequency, %" PRId64 " kHz",
+                             x86_cpu->env.tsc_khz);
+            return ret;
+        }
     }
 
 #ifdef CONFIG_XEN_EMU
