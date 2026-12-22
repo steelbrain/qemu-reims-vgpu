@@ -25,7 +25,8 @@ tests = {
   # all code tested by test-x86-topo is inside topology.h
   'test-x86-topo': [],
   'test-cutils': [],
-  # all code tested by test-dsound-ring is inside audio/dsound-ring.h
+  # all code tested by test-dsound-ring is inside audio/dsound-ring.h and
+  # audio/trim.h
   'test-dsound-ring': [],
   # all code tested by test-start-reserve is inside audio/start-reserve.h
   'test-start-reserve': [],

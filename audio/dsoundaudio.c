@@ -95,7 +95,7 @@ struct AudioDsound {
  * gap plays silence.
  *
  * The reserve is latency, and the host's device keeps its own clock: the
- * voice's trim (dsound-ring.h) plays out what the guest's posts show the
+ * voice's trim (trim.h) plays out what the guest's posts show the
  * reserve need not hold, and matches the device's rate to the guest's,
  * through the mixing engine's resampler (audio_pcm_hw_trim_out), which
  * changes rate with no step in the audio. DirectSound's own frequency is
@@ -135,7 +135,7 @@ typedef struct {
     /* The times the audio written ran out before the write cursor. */
     uint32_t gaps;
     /* The trim of the voice's rate. */
-    DSoundTrim trim;
+    AudioTrim trim;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -420,9 +420,9 @@ static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 
     if (ds->primed) {
         ds->gaps++;
-        dsound_trim_gap(&ds->trim);
+        audio_trim_gap(&ds->trim);
     } else {
-        dsound_trim_restart(&ds->trim);
+        audio_trim_restart(&ds->trim);
     }
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
@@ -486,7 +486,7 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
     } else {
         unsigned head = ds->trim.head;
 
-        dsound_trim_read(&ds->trim, now,
+        audio_trim_read(&ds->trim, now,
                          muldiv64((ds->filled - lead) / bpf, 1000000,
                                   hw->info.freq));
         /*
@@ -494,7 +494,7 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
          * that joined since takes it.
          */
         if (ds->trim.head != head) {
-            const DSoundTrimBucket *b = dsound_trim_bucket(&ds->trim, 0);
+            const AudioTrimBucket *b = audio_trim_bucket(&ds->trim, 0);
 
             trace_dsound_trim(hw, b->least_us, ds->trim.drift_mhz,
                               ds->trim.keep_us, ds->trim.offset_hz,
