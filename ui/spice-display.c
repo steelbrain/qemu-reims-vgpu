@@ -491,7 +491,14 @@ void qemu_spice_cursor_refresh_bh(void *opaque)
 
 void qemu_spice_display_refresh(SimpleSpiceDisplay *ssd)
 {
-    qemu_console_hw_update(ssd->dcl.con);
+    /*
+     * With no client nobody looks, and an update may cost the device a draw
+     * and a copy of the whole screen: the first refresh after a client's
+     * display channel opens asks for one.
+     */
+    if (qemu_spice_display_has_client()) {
+        qemu_console_hw_update(ssd->dcl.con);
+    }
 
     WITH_QEMU_LOCK_GUARD(&ssd->lock) {
         if (QTAILQ_EMPTY(&ssd->updates) && ssd->ds) {

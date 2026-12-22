@@ -187,5 +187,7 @@ void qemu_spice_wakeup(SimpleSpiceDisplay *ssd);
 void qemu_spice_display_start(void);
 void qemu_spice_display_stop(void);
 int qemu_spice_display_is_running(SimpleSpiceDisplay *ssd);
+/* Whether a client has a display channel open. Under the BQL. */
+bool qemu_spice_display_has_client(void);
 
 #endif
