@@ -183,6 +183,15 @@ struct VncDisplay
     VMChangeStateEntry *vmstate_handler_entry;
 };
 
+/*
+ * The bytes a pixel of the guest's surface takes. The worker asks it here and
+ * not of vd->ds, which a page flip replaces while the worker encodes.
+ */
+static inline int vnc_guest_bytes_per_pixel(VncDisplay *vd)
+{
+    return DIV_ROUND_UP(PIXMAN_FORMAT_BPP(vd->guest.format), 8);
+}
+
 typedef struct VncTight {
     int type;
     uint8_t quality;

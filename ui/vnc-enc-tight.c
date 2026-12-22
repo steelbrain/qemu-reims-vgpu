@@ -121,7 +121,7 @@ static bool tight_can_send_png_rect(VncState *vs, VncTight *tight, int w, int h)
         return false;
     }
 
-    if (surface_bytes_per_pixel(vs->vd->ds) == 1 ||
+    if (vnc_guest_bytes_per_pixel(vs->vd) == 1 ||
         vs->client_pf.bytes_per_pixel == 1) {
         return false;
     }
@@ -305,7 +305,7 @@ tight_detect_smooth_image(VncState *vs, VncTight *tight, int w, int h)
         return 0;
     }
 
-    if (surface_bytes_per_pixel(vs->vd->ds) == 1 ||
+    if (vnc_guest_bytes_per_pixel(vs->vd) == 1 ||
         vs->client_pf.bytes_per_pixel == 1 ||
         w < VNC_TIGHT_DETECT_MIN_WIDTH || h < VNC_TIGHT_DETECT_MIN_HEIGHT) {
         return 0;
@@ -1207,7 +1207,7 @@ static int send_jpeg_rect(VncState *vs, VncWorker *worker,
     uint8_t *buf;
     int dy;
 
-    if (surface_bytes_per_pixel(vs->vd->ds) == 1) {
+    if (vnc_guest_bytes_per_pixel(vs->vd) == 1) {
         return send_full_color_rect(vs, worker, x, y, w, h);
     }
 
