@@ -22,13 +22,15 @@
  * A watcher process kills each daemon and removes its directory however the
  * test ends, a SIGKILL included; the daemons read no system or user
  * configuration and reach no D-Bus. Without a pipewire binary on PATH every
- * case is skipped, and the test says SKIPPED, but for the one of virtio-sound
- * capture on a backend that opens no voice for it, which needs no daemon.
+ * case is skipped, and the test says SKIPPED, but for two of virtio-sound
+ * capture, which need no daemon: on a backend that opens no voice for it, and
+ * of the samples it gives the guest, which ALSA reads from a file.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include "qemu/bswap.h"
@@ -587,6 +589,8 @@ typedef struct {
     int64_t total;
     int64_t completed;
     bool silent;
+    /* What was captured, where the case set it. */
+    GByteArray *heard;
     /* The virtual clock when the stream was started. */
     int64_t start_ns;
 } Snd;
@@ -620,7 +624,7 @@ static void snd_pcm(Snd *s, uint32_t code)
     snd_ctrl(s, &req, sizeof(req));
 }
 
-static void snd_start(Snd *s, const char *driver)
+static void snd_start(Snd *s, const char *driver, uint8_t format)
 {
     QTestState *qts;
     QPCIAddress addr = { .devfn = QPCI_DEVFN(8, 0) };
@@ -630,7 +634,7 @@ static void snd_start(Snd *s, const char *driver)
         .buffer_bytes = cpu_to_le32(SND_BUFFERS * SND_PERIOD),
         .period_bytes = cpu_to_le32(SND_PERIOD),
         .channels = 2,
-        .format = VIRTIO_SND_PCM_FMT_S16,
+        .format = format,
         .rate = VIRTIO_SND_PCM_RATE_48000,
     };
 
@@ -706,6 +710,9 @@ static void snd_step(Snd *s, int64_t ms)
             for (int b = 0; b < SND_PERIOD; b++) {
                 s->silent &= data[b] == 0;
             }
+            if (s->heard) {
+                g_byte_array_append(s->heard, data, SND_PERIOD);
+            }
             qtest_memset(qts, s->data[i], 0xa5, SND_PERIOD);
             s->total += SND_PERIOD;
             s->completed++;
@@ -735,7 +742,7 @@ static void test_snd_capture(void)
         g_test_skip("no pipewire binary on PATH");
         return;
     }
-    snd_start(&s, "pipewire");
+    snd_start(&s, "pipewire", VIRTIO_SND_PCM_FMT_S16);
 
     snd_step(&s, GRACE_MS - 100);
     at_1900 = s.completed;
@@ -773,7 +780,7 @@ static void test_snd_no_host_voice(void)
 {
     Snd s = { 0 };
 
-    snd_start(&s, "wav");
+    snd_start(&s, "wav", VIRTIO_SND_PCM_FMT_S16);
     snd_step(&s, 1000);
     g_printerr(TEST ": no host voice: %" PRId64 " bytes in 1 s (%" PRId64
                " at the rate), %s\n", s.total, rate_bytes(1000),
@@ -784,6 +791,64 @@ static void test_snd_no_host_voice(void)
 
     snd_end(&s);
 }
+
+#ifdef CONFIG_AUDIO_ALSA
+/*
+ * A capture voice in the guest's own format gives it the host's samples as
+ * they are, each channel its own. ALSA's file plugin reads them from a file,
+ * as fast as they are asked for.
+ */
+static void test_snd_capture_samples(void)
+{
+    Snd s = { .heard = g_byte_array_new() };
+    g_autofree char *dir = g_dir_make_tmp("qtest-capture-XXXXXX", NULL);
+    g_autofree char *raw = g_build_filename(dir, "host.raw", NULL);
+    g_autofree char *conf = g_build_filename(dir, "alsa.conf", NULL);
+    g_autofree char *text = g_strdup_printf(
+        "pcm.host {\n"
+        "    type file\n"
+        "    slave.pcm { type null }\n"
+        "    file /dev/null\n"
+        "    infile \"%s\"\n"
+        "    format raw\n"
+        "}\n", raw);
+    const int frames = 20 * 48000;
+    g_autofree float *host = g_new(float, 2 * frames);
+    const float *heard;
+    float worst = 0;
+    int n;
+
+    for (int i = 0; i < frames; i++) {
+        /* Values over the whole of full scale, no two channels' alike. */
+        host[2 * i] = (i * INT64_C(7919) % 65521 - 32760) / 32768.0f;
+        host[2 * i + 1] = (i * INT64_C(104729) % 65521 - 32760) / 65536.0f;
+    }
+    g_assert_true(g_file_set_contents(raw, (char *)host,
+                                      2 * frames * sizeof(*host), NULL));
+    g_assert_true(g_file_set_contents(conf, text, -1, NULL));
+    g_setenv("ALSA_CONFIG_PATH", conf, true);
+
+    snd_start(&s, "alsa,in.dev=host,in.fixed-settings=off",
+              VIRTIO_SND_PCM_FMT_FLOAT);
+    snd_step(&s, 500);
+
+    heard = (const float *)s.heard->data;
+    n = s.heard->len / sizeof(*heard);
+    g_assert_cmpint(n, >=, 2 * 48000 * 4 / 10);
+    g_assert_cmpint(n, <=, 2 * frames);
+    for (int i = 0; i < n; i++) {
+        worst = MAX(worst, fabsf(heard[i] - host[i]));
+    }
+    g_printerr(TEST ": capture: %d frames, off the host's by %g at most\n",
+               n / 2, worst);
+    g_assert_cmpfloat(worst, <, 1e-6);
+
+    snd_end(&s);
+    g_unsetenv("ALSA_CONFIG_PATH");
+    g_byte_array_unref(s.heard);
+    g_assert_true(dir_remove(dir));
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -809,6 +874,10 @@ int main(int argc, char **argv)
                            test_snd_capture);
             qtest_add_func("/audio-pipewire/virtio-sound/no-host-voice",
                            test_snd_no_host_voice);
+#ifdef CONFIG_AUDIO_ALSA
+            qtest_add_func("/audio-pipewire/virtio-sound/capture-samples",
+                           test_snd_capture_samples);
+#endif
         }
     }
     ret = g_test_run();
