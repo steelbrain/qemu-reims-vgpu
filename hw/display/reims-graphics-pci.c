@@ -291,8 +291,10 @@ struct ReimsGraphicsPCIState {
     RvgGraphicsDevice *device;
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
     NotifierWithReturn mig_notifier;
+    NotifierWithReturn precopy_notifier;
     bool mig_notifier_added;
     bool mig_quiesced;
+    bool savevm_quiesced;
     bool region_registered;
     /* The displays, display i head i: the first `displays` of them. */
     ReimsGraphicsHead heads[RVG_GRAPHICS_DISPLAYS_MAX];
@@ -2682,6 +2684,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
 
     if (s->mig_notifier_added) {
         migration_remove_notifier(&s->mig_notifier);
+        precopy_remove_notifier(&s->precopy_notifier);
         s->mig_notifier_added = false;
     }
     if (s->region_registered) {
@@ -3094,6 +3097,35 @@ static bool reims_graphics_linux_floor(Error **errp)
     return true;
 }
 
+/*
+ * Quiesces the device for a save of the VM's state, before any of its RAM is
+ * written: the GPU and the library's threads would otherwise change RAM
+ * already written. A save the library would refuse is refused first, before
+ * the quiesce stops the device: the error fails the save at once, and the
+ * guest runs on with its device. The device's save asks every refusal again.
+ */
+static int reims_graphics_pci_save_begin(ReimsGraphicsPCIState *s,
+                                         Error **errp)
+{
+    RvgStatus status = rvg_graphics_device_snapshot_check(s->device);
+
+    if (status != RVG_OK) {
+        error_setg(errp, "%s: the device cannot be saved now: %s (the "
+                   "library's \"snapshot refused\" line says why)",
+                   TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+        return -1;
+    }
+    status = rvg_graphics_device_quiesce(s->device);
+    if (status != RVG_OK) {
+        error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
+                   TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+        return -1;
+    }
+    reims_graphics_pool_bh(s);
+    return 0;
+}
+
+/* A migration, to a file among them, from its setup to its end or failure. */
 static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
                                          MigrationEvent *e, Error **errp)
 {
@@ -3106,27 +3138,9 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
     switch (e->type) {
     case MIG_EVENT_SETUP:
         if (!s->mig_quiesced) {
-            /*
-             * A save the library would refuse is refused here, before the
-             * quiesce stops the device for the whole migration and before any
-             * RAM is sent: a setup notifier's error fails the migration at
-             * once, and the guest runs on with its device. The device's save
-             * asks every refusal again.
-             */
-            RvgStatus status = rvg_graphics_device_snapshot_check(s->device);
-            if (status != RVG_OK) {
-                error_setg(errp, "%s: the device cannot be saved now: %s (the "
-                           "library's \"snapshot refused\" line says why)",
-                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+            if (reims_graphics_pci_save_begin(s, errp)) {
                 return -1;
             }
-            status = rvg_graphics_device_quiesce(s->device);
-            if (status != RVG_OK) {
-                error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
-                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
-                return -1;
-            }
-            reims_graphics_pool_bh(s);
             s->mig_quiesced = true;
         }
         break;
@@ -3135,6 +3149,41 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
         if (s->mig_quiesced) {
             rvg_graphics_device_unquiesce(s->device);
             s->mig_quiesced = false;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/*
+ * savevm's internal snapshot, which sends none of a migration's events
+ * (reims_graphics_pci_mig_notify): from the end of its setup, ahead of its
+ * RAM, to its end or failure. A migration, which sends these too, has
+ * quiesced the device before them and holds it past them.
+ */
+static int reims_graphics_pci_precopy_notify(NotifierWithReturn *notify,
+                                             void *data, Error **errp)
+{
+    ReimsGraphicsPCIState *s =
+        container_of(notify, ReimsGraphicsPCIState, precopy_notifier);
+    PrecopyNotifyData *pnd = data;
+
+    if (!s->device || s->mig_quiesced) {
+        return 0;
+    }
+    switch (pnd->reason) {
+    case PRECOPY_NOTIFY_SETUP:
+        if (reims_graphics_pci_save_begin(s, errp)) {
+            return -1;
+        }
+        s->savevm_quiesced = true;
+        break;
+    case PRECOPY_NOTIFY_CLEANUP:
+        if (s->savevm_quiesced) {
+            rvg_graphics_device_unquiesce(s->device);
+            s->savevm_quiesced = false;
         }
         break;
     default:
@@ -3555,6 +3604,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
     migration_add_notifier(&s->mig_notifier, reims_graphics_pci_mig_notify);
+    s->precopy_notifier.notify = reims_graphics_pci_precopy_notify;
+    precopy_add_notifier(&s->precopy_notifier);
     s->mig_notifier_added = true;
     return;
 
