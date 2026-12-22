@@ -4517,8 +4517,19 @@ foreach target : target_dirs
   endif
   foreach exe: execs
     exe_name = exe['name']
+    exe_link_args = link_args
+    exe_link_depends = [block_syms, qemu_syms]
     if host_os == 'darwin'
       exe_name += '-unsigned'
+      # An embedded Info.plist whose bundle identifier gives QEMU a cache of
+      # compiled Metal shaders of its own.  Without one it shares the cache of
+      # every program with no identifier, where another's lock or reset leaves
+      # QEMU to compile all its shaders again.  It names nothing else: the
+      # Dock's name for QEMU stays the executable's.
+      info_plist = files('pc-bios/qemu-Info.plist')
+      exe_link_args += ['-Wl,-sectcreate,__TEXT,__info_plist,' +
+                        meson.current_source_dir() / 'pc-bios/qemu-Info.plist']
+      exe_link_depends += info_plist
     endif
 
     emulator = executable(exe_name, exe['sources'],
@@ -4526,8 +4537,8 @@ foreach target : target_dirs
                c_args: c_args,
                dependencies: arch_deps + exe['dependencies'],
                objects: lib.extract_all_objects(recursive: true),
-               link_depends: [block_syms, qemu_syms],
-               link_args: link_args,
+               link_depends: exe_link_depends,
+               link_args: exe_link_args,
                win_subsystem: exe['win_subsystem'])
 
     if host_os == 'darwin'
