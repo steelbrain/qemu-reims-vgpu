@@ -446,6 +446,19 @@ static int alsa_open(bool in, struct alsa_params_req *req,
 
     err = snd_pcm_hw_params_set_format (handle, hw_params, req->fmt);
     if (err < 0) {
+        /*
+         * A sound card opened with no plugin before it seldom takes a guest's
+         * float samples: the most it takes of what the mixing engine makes.
+         */
+        static const AudioFormat fmts[] = { AUDIO_FORMAT_S32, AUDIO_FORMAT_S16 };
+        size_t i;
+
+        for (i = 0; err < 0 && i < ARRAY_SIZE(fmts); i++) {
+            err = snd_pcm_hw_params_set_format(
+                handle, hw_params, aud_to_alsafmt(fmts[i], HOST_BIG_ENDIAN));
+        }
+    }
+    if (err < 0) {
         alsa_logerr2(err, typ, "Failed to set format %d", req->fmt);
     }
 
