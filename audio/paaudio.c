@@ -44,6 +44,9 @@ typedef struct {
      * once it ran out. Under the mainloop's lock.
      */
     bool dry;
+    /* The guest's last volume, which the stream takes as it becomes ready */
+    bool has_volume;
+    Volume volume;
 } PAVoiceOut;
 
 /*
@@ -581,6 +584,53 @@ fail:
     return NULL;
 }
 
+/* Give a playing stream the guest's volume, with the mainloop locked */
+static void qpa_set_sink_input_volume(PAConnection *c, pa_stream *stream,
+                                      Volume *vol)
+{
+    pa_operation *op;
+    pa_cvolume v;
+    int i;
+
+    pa_cvolume_init(&v);
+
+    v.channels = vol->channels;
+    for (i = 0; i < vol->channels; ++i) {
+        v.values[i] = ((PA_VOLUME_NORM - PA_VOLUME_MUTED) * vol->vol[i]) / 255;
+    }
+
+    op = pa_context_set_sink_input_volume(c->context,
+                                          pa_stream_get_index(stream),
+                                          &v, NULL, NULL);
+    if (!op) {
+        qpa_logerr(pa_context_errno(c->context),
+                   "set_sink_input_volume() failed");
+    } else {
+        pa_operation_unref(op);
+    }
+
+    op = pa_context_set_sink_input_mute(c->context,
+                                        pa_stream_get_index(stream),
+                                        vol->mute, NULL, NULL);
+    if (!op) {
+        qpa_logerr(pa_context_errno(c->context),
+                   "set_sink_input_mute() failed");
+    } else {
+        pa_operation_unref(op);
+    }
+}
+
+/* A playing stream takes the guest's last volume as it becomes ready */
+static void playback_state_cb(pa_stream *s, void *userdata)
+{
+    PAVoiceOut *pa = userdata;
+
+    if (pa_stream_get_state(s) == PA_STREAM_READY && pa->has_volume) {
+        qpa_set_sink_input_volume(pa->g->conn, s, &pa->volume);
+    }
+    stream_state_cb(s, pa->g->conn);
+}
+
 static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
 {
     AudioMixengBackend *amb = hw->s;
@@ -614,8 +664,8 @@ static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
         ppdo->name,
         &ss,
         &ba,                    /* buffering attributes */
-        stream_state_cb,
-        c,
+        playback_state_cb,
+        pa,
         &error
         );
     if (!pa->stream) {
@@ -744,38 +794,14 @@ static void qpa_fini_in (HWVoiceIn *hw)
 static void qpa_volume_out(HWVoiceOut *hw, Volume *vol)
 {
     PAVoiceOut *pa = (PAVoiceOut *) hw;
-    pa_operation *op;
-    pa_cvolume v;
     PAConnection *c = pa->g->conn;
-    int i;
-
-    pa_cvolume_init(&v);
-
-    v.channels = vol->channels;
-    for (i = 0; i < vol->channels; ++i) {
-        v.values[i] = ((PA_VOLUME_NORM - PA_VOLUME_MUTED) * vol->vol[i]) / 255;
-    }
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    op = pa_context_set_sink_input_volume(c->context,
-                                          pa_stream_get_index(pa->stream),
-                                          &v, NULL, NULL);
-    if (!op) {
-        qpa_logerr(pa_context_errno(c->context),
-                   "set_sink_input_volume() failed");
-    } else {
-        pa_operation_unref(op);
-    }
-
-    op = pa_context_set_sink_input_mute(c->context,
-                                        pa_stream_get_index(pa->stream),
-                                        vol->mute, NULL, NULL);
-    if (!op) {
-        qpa_logerr(pa_context_errno(c->context),
-                   "set_sink_input_mute() failed");
-    } else {
-        pa_operation_unref(op);
+    pa->volume = *vol;
+    pa->has_volume = true;
+    if (pa_stream_get_state(pa->stream) == PA_STREAM_READY) {
+        qpa_set_sink_input_volume(c, pa->stream, vol);
     }
 
     pa_threaded_mainloop_unlock(c->mainloop);
