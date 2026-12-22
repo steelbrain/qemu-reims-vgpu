@@ -2190,10 +2190,34 @@ void memory_region_set_dirty(MemoryRegion *mr, hwaddr addr,
 }
 
 /*
- * If memory region `mr' is NULL, do global sync.  Otherwise, sync
- * dirty bitmap for the specified memory region.
+ * Cuts @mrs to the host pages of the @len bytes at @start of its region: false
+ * where it holds none of them.
  */
-static void memory_region_sync_dirty_bitmap(MemoryRegion *mr, bool last_stage)
+static bool section_cut_to_pages(MemoryRegionSection *mrs, hwaddr start,
+                                 hwaddr len)
+{
+    hwaddr page = qemu_real_host_page_size();
+    hwaddr sec_start = mrs->offset_within_region;
+    hwaddr sec_end = sec_start + int128_get64(mrs->size);
+    hwaddr first = MAX(sec_start, QEMU_ALIGN_DOWN(start, page));
+    hwaddr end = MIN(sec_end, QEMU_ALIGN_UP(start + len, page));
+
+    if (first >= end) {
+        return false;
+    }
+    mrs->offset_within_address_space += first - sec_start;
+    mrs->offset_within_region = first;
+    mrs->size = int128_make64(end - first);
+    return true;
+}
+
+/*
+ * If memory region `mr' is NULL, do global sync.  Otherwise, sync
+ * dirty bitmap for the specified memory region: at least for its @len bytes
+ * at @start, and for all of it where a listener takes only whole sections.
+ */
+static void memory_region_sync_dirty_bitmap(MemoryRegion *mr, hwaddr start,
+                                            hwaddr len, bool last_stage)
 {
     MemoryListener *listener;
     AddressSpace *as;
@@ -2212,6 +2236,11 @@ static void memory_region_sync_dirty_bitmap(MemoryRegion *mr, bool last_stage)
             FOR_EACH_FLAT_RANGE(fr, view) {
                 if (fr->dirty_log_mask && (!mr || fr->mr == mr)) {
                     MemoryRegionSection mrs = section_from_flat_range(fr, view);
+
+                    if (mr && listener->log_sync_part &&
+                        !section_cut_to_pages(&mrs, start, len)) {
+                        continue;
+                    }
                     listener->log_sync(listener, &mrs);
                 }
             }
@@ -2287,7 +2316,7 @@ DirtyBitmapSnapshot *memory_region_snapshot_and_clear_dirty(MemoryRegion *mr,
 {
     DirtyBitmapSnapshot *snapshot;
     assert(mr->ram_block);
-    memory_region_sync_dirty_bitmap(mr, false);
+    memory_region_sync_dirty_bitmap(mr, addr, size, false);
     snapshot = physical_memory_snapshot_and_clear_dirty(mr, addr, size, client);
     memory_global_after_dirty_log_sync();
     return snapshot;
@@ -2842,7 +2871,7 @@ bool memory_region_present(MemoryRegion *container, hwaddr addr)
 
 void memory_global_dirty_log_sync(bool last_stage)
 {
-    memory_region_sync_dirty_bitmap(NULL, last_stage);
+    memory_region_sync_dirty_bitmap(NULL, 0, 0, last_stage);
 }
 
 void memory_global_after_dirty_log_sync(void)

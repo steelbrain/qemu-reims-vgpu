@@ -16,7 +16,7 @@ struct AccelCPUState {
 
 int whpx_first_vcpu_starting(CPUState *cpu);
 int whpx_last_vcpu_stopping(CPUState *cpu);
-void whpx_memory_init(void);
+void whpx_memory_init(const WHV_CAPABILITY_FEATURES *features);
 struct whpx_breakpoint *whpx_lookup_breakpoint_by_addr(uint64_t address);
 void whpx_flush_cpu_state(CPUState *cpu);
 void whpx_get_reg(CPUState *cpu, WHV_REGISTER_NAME reg, WHV_REGISTER_VALUE* val);

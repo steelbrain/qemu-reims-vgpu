@@ -16,6 +16,7 @@
 #include "system/whpx.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
+#include "system/accel-blocker.h"
 #include "qemu/main-loop.h"
 #include "hw/core/boards.h"
 #include "qemu/error-report.h"
@@ -424,9 +425,12 @@ int whpx_vcpu_run(CPUState *cpu)
             whpx_vcpu_kick(cpu);
         }
 
+        /* Not while whpx_set_tracking maps a range again. */
+        accel_cpu_ioctl_begin(cpu);
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
+        accel_cpu_ioctl_end(cpu);
 
         if (FAILED(hr)) {
             error_report("WHPX: Failed to exec a virtual processor,"
@@ -1023,7 +1027,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         goto error;
     }
 
-    whpx_memory_init();
+    whpx_memory_init(&features);
 
     return 0;
 

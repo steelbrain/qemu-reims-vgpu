@@ -39,6 +39,8 @@ tests = {
   'test-reims-keys': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
+  # all code tested by test-whpx-dirty is inside system/whpx-dirty.h
+  'test-whpx-dirty': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],

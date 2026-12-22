@@ -13,6 +13,7 @@
 #include "qemu/accel.h"
 #include "accel/accel-ops.h"
 #include "system/memory.h"
+#include "system/accel-blocker.h"
 #include "system/whpx.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
@@ -32,6 +33,7 @@
 #include <winerror.h>
 
 #include "system/whpx-internal.h"
+#include "system/whpx-dirty.h"
 #include "system/whpx-accel-ops.h"
 #include "system/whpx-common.h"
 #include "system/whpx-all.h"
@@ -472,6 +474,57 @@ int whpx_populate(uint64_t gpa, uint64_t size)
     return FAILED(hr) ? -EIO : 0;
 }
 
+/*
+ * Whether @section's pages are to be tracked: its region logs for a display
+ * (DIRTY_MEMORY_VGA), it is RAM the guest writes, and the host can track.
+ * Migration's log asks for no tracking: it covers all of the guest's RAM, and
+ * a VM on WHPX migrates only while it is stopped.
+ */
+static bool whpx_tracks(MemoryRegionSection *section)
+{
+    MemoryRegion *mr = section->mr;
+
+    return whpx_global.dirty_tracking && memory_region_is_ram(mr) &&
+           !mr->readonly && !mr->rom_device &&
+           memory_region_is_logging(mr, DIRTY_MEMORY_VGA);
+}
+
+/* Marks all of @section written, for the clients its region logs for. */
+static void whpx_set_section_dirty(MemoryRegionSection *section)
+{
+    memory_region_set_dirty(section->mr, section->offset_within_region,
+                            int128_get64(section->size));
+}
+
+/*
+ * Maps @size bytes at @gpa over @mem, in place of any mapping there, tracking
+ * the pages the guest writes where @track. Where Hyper-V refuses to track
+ * them it maps them without: a query of the range then fails, and
+ * whpx_log_sync counts every page as written.
+ */
+static void whpx_map_gpa_range(uint64_t gpa, uint64_t size, void *mem,
+                               WHV_MAP_GPA_RANGE_FLAGS flags, bool track)
+{
+    struct whpx_state *whpx = &whpx_global;
+    HRESULT hr;
+
+    if (track) {
+        hr = whp_dispatch.WHvMapGpaRange(
+            whpx->partition, mem, gpa, size,
+            flags | WHvMapGpaRangeFlagTrackDirtyPages);
+        if (SUCCEEDED(hr)) {
+            return;
+        }
+        warn_report_once("WHPX: Hyper-V refused to track the pages the guest "
+                         "writes, hr=%08lx", hr);
+    }
+    hr = whp_dispatch.WHvMapGpaRange(whpx->partition, mem, gpa, size, flags);
+    if (FAILED(hr)) {
+        error_report("WHPX: failed to map GPA range");
+        abort();
+    }
+}
+
 static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -509,6 +562,10 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
             error_report("WHPX: failed to unmap GPA range");
             abort();
         }
+        /* The unmap dropped what was tracked since the last query. */
+        if (whpx_tracks(section)) {
+            whpx_set_section_dirty(section);
+        }
         return;
     }
 
@@ -517,17 +574,44 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
 
     /* A device mapped it ahead, outside the BQL: the map is done. */
-    if (writable &&
-        whpx_take_ahead(&whpx_mapped_ahead, gva, size, mem)) {
+    if (writable && whpx_take_ahead(&whpx_mapped_ahead, gva, size, mem) &&
+        !whpx_tracks(section)) {
         return;
     }
 
-    hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
-         mem, gva, size, flags);
-    if (FAILED(hr)) {
-        error_report("WHPX: failed to map GPA range");
-        abort();
+    whpx_map_gpa_range(gva, size, mem, flags, whpx_tracks(section));
+}
+
+/*
+ * Maps @section, which is mapped, again in place, to start or stop tracking
+ * the pages the guest writes: only a mapping carries the tracking. Hyper-V
+ * documents that the new mapping replaces the old, not that a VCPU can't
+ * exit on the range meanwhile, and the emulator that exit would reach knows
+ * few of the instructions that write a framebuffer. So no VCPU runs while
+ * the range is mapped again: accel_ioctl_inhibit_begin waits until each has
+ * left WHvRunVirtualProcessor. The memory behind the mapping stays the same,
+ * so no write is lost.
+ */
+static void whpx_set_tracking(MemoryRegionSection *section, bool track)
+{
+    MemoryRegion *mr = section->mr;
+    uint64_t page_size = qemu_real_host_page_size();
+    uint64_t gpa = section->offset_within_address_space;
+    uint64_t size = int128_get64(section->size);
+
+    if (!whpx_global.dirty_tracking || !memory_region_is_ram(mr) ||
+        mr->readonly || mr->rom_device ||
+        !QEMU_IS_ALIGNED(size, page_size) || !QEMU_IS_ALIGNED(gpa, page_size)) {
+        return;
     }
+
+    accel_ioctl_inhibit_begin();
+    whpx_map_gpa_range(gpa, size,
+                       memory_region_get_ram_ptr(mr) +
+                       section->offset_within_region,
+                       WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite |
+                       WHvMapGpaRangeFlagExecute, track);
+    accel_ioctl_inhibit_end();
 }
 
 static void whpx_region_add(MemoryListener *listener,
@@ -550,16 +634,70 @@ static void whpx_transaction_commit(MemoryListener *listener)
 {
 }
 
+static void whpx_log_start(MemoryListener *listener,
+                           MemoryRegionSection *section, int old, int new)
+{
+    if ((new & ~old) & (1 << DIRTY_MEMORY_VGA)) {
+        whpx_set_tracking(section, true);
+    }
+}
+
+static void whpx_log_stop(MemoryListener *listener,
+                          MemoryRegionSection *section, int old, int new)
+{
+    if ((old & ~new) & (1 << DIRTY_MEMORY_VGA)) {
+        whpx_set_tracking(section, false);
+        /* What was tracked since the last query, for a log that goes on. */
+        whpx_set_section_dirty(section);
+    }
+}
+
+/*
+ * Marks the pages of @section the guest wrote since the last query, which the
+ * query clears in Hyper-V. False where Hyper-V tracks none of them.
+ */
+static bool whpx_sync_tracked(MemoryRegionSection *section)
+{
+    uint64_t page_size = qemu_real_host_page_size();
+    uint64_t size = int128_get64(section->size);
+    uint64_t pages = size / page_size;
+    uint64_t bytes = DIV_ROUND_UP(pages, 64) * sizeof(uint64_t);
+    uint64_t first, end = 0;
+    g_autofree uint64_t *bitmap = NULL;
+    HRESULT hr;
+
+    if (!whpx_tracks(section)) {
+        return false;
+    }
+
+    bitmap = g_malloc0(bytes);
+    hr = whp_dispatch.WHvQueryGpaRangeDirtyBitmap(
+        whpx_global.partition, section->offset_within_address_space, size,
+        bitmap, bytes);
+    if (FAILED(hr)) {
+        warn_report_once("WHPX: failed to query the pages the guest wrote, "
+                         "hr=%08lx; every page counts as written", hr);
+        return false;
+    }
+
+    while (whpx_dirty_next_run(bitmap, pages, end, &first, &end)) {
+        memory_region_set_dirty(section->mr,
+                                section->offset_within_region +
+                                first * page_size,
+                                (end - first) * page_size);
+    }
+    return true;
+}
+
 static void whpx_log_sync(MemoryListener *listener,
                          MemoryRegionSection *section)
 {
-    MemoryRegion *mr = section->mr;
-
-    if (!memory_region_is_ram(mr) || !runstate_is_running()) {
+    if (!memory_region_is_ram(section->mr) || whpx_sync_tracked(section) ||
+        !runstate_is_running()) {
         return;
     }
 
-    memory_region_set_dirty(mr, 0, int128_get64(section->size));
+    whpx_set_section_dirty(section);
 }
 
 static MemoryListener whpx_memory_listener = {
@@ -568,12 +706,19 @@ static MemoryListener whpx_memory_listener = {
     .commit = whpx_transaction_commit,
     .region_add = whpx_region_add,
     .region_del = whpx_region_del,
+    .log_start = whpx_log_start,
+    .log_stop = whpx_log_stop,
     .log_sync = whpx_log_sync,
+    /* Hyper-V walks the range a query names, and a display's region is large */
+    .log_sync_part = true,
     .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
 };
 
-void whpx_memory_init(void)
+void whpx_memory_init(const WHV_CAPABILITY_FEATURES *features)
 {
+    whpx_global.dirty_tracking = features->DirtyPageTracking &&
+                                 whp_dispatch.WHvQueryGpaRangeDirtyBitmap;
+    accel_blocker_init();
     memory_listener_register(&whpx_memory_listener, &address_space_memory);
 }
 

@@ -740,6 +740,17 @@ struct MemoryListener {
     void (*log_sync)(MemoryListener *listener, MemoryRegionSection *section);
 
     /**
+     * @log_sync_part:
+     *
+     * Set where @log_sync takes a part of a #MemoryRegionSection.
+     * memory_region_snapshot_and_clear_dirty() then gives it the section cut
+     * to the host pages of the range it reads, and leaves the pages outside
+     * unasked: what the listener logs of them stays with it for a later call.
+     * Otherwise @log_sync gets each section whole.
+     */
+    bool log_sync_part;
+
+    /**
      * @log_sync_global:
      *
      * This is the global version of @log_sync when the listener does

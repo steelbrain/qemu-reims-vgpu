@@ -59,6 +59,8 @@ struct whpx_state {
      * offered no TSC deadline timer (whpx_tsc_deadline_refused)
      */
     bool tsc_deadline_refused;
+    /* Hyper-V can track the pages of a mapping the guest writes */
+    bool dirty_tracking;
 };
 
 extern struct whpx_state whpx_global;
@@ -132,6 +134,10 @@ void whpx_apic_get(APICCommonState *s);
         const WHV_MEMORY_RANGE_ENTRY *GpaRanges, UINT32 GpaRangesCount, \
         WHV_ADVISE_GPA_RANGE_CODE Advice, const VOID *AdviceBuffer, \
         UINT32 AdviceBufferSizeInBytes)) \
+  X(HRESULT, WHvQueryGpaRangeDirtyBitmap, \
+        (WHV_PARTITION_HANDLE Partition, \
+        WHV_GUEST_PHYSICAL_ADDRESS GuestAddress, UINT64 RangeSizeInBytes, \
+        UINT64 *Bitmap, UINT32 BitmapSizeInBytes)) \
   LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL_ARCH(X)
 
 #define WHP_DEFINE_TYPE(return_type, function_name, signature) \

@@ -20,6 +20,7 @@
 #include "system/whpx.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
+#include "system/accel-blocker.h"
 #include "qemu/main-loop.h"
 #include "qemu/memalign.h"
 #include "hw/core/boards.h"
@@ -2752,9 +2753,12 @@ int whpx_vcpu_run(CPUState *cpu)
 
         whpx_inject_exceptions(cpu);
 
+        /* Not while whpx_set_tracking maps a range again. */
+        accel_cpu_ioctl_begin(cpu);
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
+        accel_cpu_ioctl_end(cpu);
 
         if (FAILED(hr)) {
             error_report("WHPX: Failed to exec a virtual processor,"
@@ -3205,9 +3209,10 @@ int whpx_init_vcpu(CPUState *cpu)
     int ret;
 
     /*
-     * WHPX lacks dirty-page tracking, so live migration and non-normal modes
-     * remain blocked. Only stopped-VM normal file suspend (stop -> migrate ->
-     * quit) is permitted: qmp_migrate() refuses every other.
+     * WHPX tracks the pages the guest writes only in a region a display logs
+     * (whpx_tracks), so live migration and non-normal modes remain blocked.
+     * Only stopped-VM normal file suspend (stop -> migrate -> quit) is
+     * permitted: qmp_migrate() refuses every other.
      */
     if (!whpx_migration_blocker) {
         unsigned non_normal_modes = (BIT(MIG_MODE__MAX) - 1) &
@@ -3982,7 +3987,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
 
     whpx->tsc_deadline_refused = whpx_tsc_deadline_refused(&processor_features);
 
-    whpx_memory_init();
+    whpx_memory_init(&features);
     whpx_init_emu();
 
     as->gdbstub.sstep_flags = SSTEP_ENABLE;
