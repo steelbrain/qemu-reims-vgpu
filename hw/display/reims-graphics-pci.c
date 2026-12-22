@@ -3311,6 +3311,10 @@ static int reims_graphics_pci_post_load(void *opaque, int version_id)
 
     /* Synchronously map all restored Shared Pool pieces into guest GPA before cont. */
     reims_graphics_pool_bh(s);
+    /* BAR 5's bytes came with the library's state, which has it open or not. */
+    if (s->scanouts_made) {
+        reims_graphics_scanouts_follow(s);
+    }
 
     if (msix_enabled(dev)) {
         if (s->irqfd_made) {
@@ -3330,6 +3334,11 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ReimsGraphicsPCIState),
         VMSTATE_MSIX(parent_obj, ReimsGraphicsPCIState),
+        /*
+         * Which displays are plugged in, as the library's state, below, plugs
+         * them: it refuses a save whose displays are others.
+         */
+        VMSTATE_UINT32(connected, ReimsGraphicsPCIState),
         {
             .name   = "reims_vgpu_snapshot",
             .info   = &vmstate_info_reims_vgpu_snapshot,
