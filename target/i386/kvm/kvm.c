@@ -990,7 +990,8 @@ static bool kvm_has_tsc_offset(CPUState *cs)
  * whose CPUs' TSCs are apart sees time go back. macOS panics of it
  * ("Non-monotonic time"). Measured on a Zen 4 host, 8 vCPUs, by a guest that
  * compares its CPUs' TSCs: 0.56 ms apart after one load, and as much more
- * after each later one, 12 ms after 20; by the offset, within 20 ns.
+ * after each later one, 12 ms after 20, and 0.77 s where a load was slow; by
+ * the offset, within 30 ns.
  *
  * A VM stopped and continued with no load puts no full state, so its TSCs are
  * neither read nor written.
