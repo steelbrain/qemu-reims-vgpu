@@ -8,7 +8,9 @@
  */
 
 #include "qemu/osdep.h"
+#include <float.h>
 #include <math.h>
+#include "qemu/bswap.h"
 #include "audio/audio_int.h"
 
 #define TONE_HZ 997.0
@@ -46,8 +48,9 @@ static struct st_sample *tone(int inrate, size_t frames)
  * delay where the rate converts. The filter leaves the tone to 0.00002 of its
  * amplitude; a frame dropped or repeated, or the interpolation's fraction
  * lost, moves an output frame by up to 0.14 of it. The first frames, which
- * the filter makes of the silence before the tone too, are not compared. @made is the output frames
- * made, and @want the output frames the rates set make of the pieces.
+ * the filter makes of the silence before the tone too, are not compared.
+ * @made is the output frames made, and @want the output frames the rates set
+ * make of the pieces.
  */
 static double run(int inrate, int outrate, const int64_t *out_mhz,
                   size_t steps, size_t every, size_t pieces, size_t *made_out,
@@ -210,7 +213,7 @@ static void test_over_full_scale(void)
     int16_t cut[ARRAY_SIZE(in)];
     size_t frames = ARRAY_SIZE(in) / 2, isamp = frames, osamp = frames, i;
     struct st_sample conv[ARRAY_SIZE(in) / 2], mix[ARRAY_SIZE(in) / 2] = { };
-    struct st_sample *loud, *made;
+    struct st_sample *high, *made;
     double top = 0;
     void *rate = st_rate_start(48000, 48000);
 
@@ -229,21 +232,290 @@ static void test_over_full_scale(void)
 
     /* A tone 3.5 dB over full scale, converted. */
     isamp = osamp = 48000;
-    loud = tone(48000, isamp);
+    high = tone(48000, isamp);
     for (i = 0; i < isamp; i++) {
-        loud[i].l *= 3;
+        high[i].l *= 3;
     }
     made = g_new0(struct st_sample, osamp);
     rate = st_rate_start(48000, 44100);
-    st_rate_flow(rate, loud, made, &isamp, &osamp);
+    st_rate_flow(rate, high, made, &isamp, &osamp);
     for (i = 0; i < osamp; i++) {
         top = MAX(top, made[i].l / 2147483648.0);
     }
     g_assert_cmpfloat(top, >, 1.499);
     g_assert_cmpfloat(top, <, 1.501);
     st_rate_stop(rate);
-    g_free(loud);
+    g_free(high);
     g_free(made);
+}
+
+/* 3 dB and 12 dB over full scale, both signs, and full scale's own edges. */
+static const float loud[] = {
+    1.4125f, -1.4125f, 3.981f, -3.981f, 1.02f, -1.02f, 1, -1,
+};
+
+/* @v, a sample of @bits, @sign and byte order as they are, of full scale. */
+static double sample_of(const void *buf, size_t i, int bits, bool sign,
+                        bool swap)
+{
+    uint32_t v;
+
+    switch (bits) {
+    case 8:
+        v = ((const uint8_t *)buf)[i];
+        break;
+    case 16:
+        v = ((const uint16_t *)buf)[i];
+        v = swap ? bswap16(v) : v;
+        break;
+    default:
+        v = ((const uint32_t *)buf)[i];
+        v = swap ? bswap32(v) : v;
+        break;
+    }
+    v <<= 32 - bits;
+    return (int32_t)(sign ? v : v ^ 0x80000000u) / 2147483648.0;
+}
+
+/*
+ * Samples over full scale leave every integer voice as full scale of their
+ * own sign, in each width, sign, byte order and channel count. In the byte
+ * order that is not the host's, full scale left in the host's: 0x7fff as -129.
+ */
+static void test_cut_formats(void)
+{
+    struct st_sample s[ARRAY_SIZE(loud)];
+    int nch, sign, swap, bits;
+    size_t i;
+
+    mixeng_conv_float[0][0](s, loud, ARRAY_SIZE(loud));
+    for (nch = 0; nch < 2; nch++) {
+        for (sign = 0; sign < 2; sign++) {
+            for (swap = 0; swap < 2; swap++) {
+                for (bits = 0; bits < 3; bits++) {
+                    uint32_t out[ARRAY_SIZE(loud) * 2];
+                    double step = 1.0 / (1 << ((8 << bits) - 1 > 24 ? 24 :
+                                               (8 << bits) - 1));
+
+                    mixeng_clip[nch][sign][swap][bits](out, s,
+                                                       ARRAY_SIZE(loud));
+                    for (i = 0; i < ARRAY_SIZE(loud) * (nch + 1); i++) {
+                        double v = sample_of(out, i, 8 << bits, sign,
+                                             swap && bits);
+
+                        g_assert_cmpfloat(fabs(v - copysign(1, loud[i /
+                                                   (nch + 1)])), <=, step);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/*
+ * What a float voice's samples come to, through the engine's steps in the
+ * order a playback voice's take them, and a recording's: converted, at a
+ * volume, resampled, summed with the other voices' and cut. The volume's and
+ * the resampler's products do not fit in 64 bits for a sample over full
+ * scale, and turned its sign.
+ */
+static void test_loud_steps(void)
+{
+    static const double volume[] = { 1, 0.5, 1.0 / 255 };
+    /* The voices summed, each at @loud. */
+    static const int voices[] = { 1, 2, 16 };
+    static const int outrate[] = { 48000, 48020, 44100 };
+    size_t v, n, r, i, k;
+    int j;
+
+    for (v = 0; v < ARRAY_SIZE(volume); v++) {
+        for (n = 0; n < ARRAY_SIZE(voices); n++) {
+            for (r = 0; r < ARRAY_SIZE(outrate); r++) {
+                for (i = 0; i < ARRAY_SIZE(loud); i++) {
+                    struct mixeng_volume vol = {
+                        .l = volume[v] * 4294967296.0,
+                        .r = volume[v] * 4294967296.0,
+                    };
+                    struct st_sample mix[256] = { };
+                    double want = loud[i] * volume[v] * voices[n];
+                    double cut = MAX(-1, MIN(want, 1));
+                    int16_t s16[2];
+                    float f32[2];
+
+                    for (j = 0; j < voices[n]; j++) {
+                        void *rate = st_rate_start(48000, outrate[r]);
+                        size_t isamp = 256, osamp = 200;
+                        struct st_sample in[256];
+                        float guest[512];
+
+                        /* The two channels in opposite signs. */
+                        for (k = 0; k < 256; k++) {
+                            guest[2 * k] = loud[i];
+                            guest[2 * k + 1] = -loud[i];
+                        }
+                        mixeng_conv_float[1][0](in, guest, 256);
+                        mixeng_volume(in, 256, &vol);
+                        st_rate_flow_mix(rate, in, mix, &isamp, &osamp);
+                        g_assert_cmpuint(osamp, ==, 200);
+                        st_rate_stop(rate);
+                    }
+                    /* Past the filter's start, a constant input. */
+                    mixeng_clip_float[1][0](f32, mix + 150, 1);
+                    g_assert_cmpfloat(fabs(f32[0] / want - 1), <, 0.0001);
+                    g_assert_cmpfloat(fabs(f32[1] / want + 1), <, 0.0001);
+                    mixeng_clip[1][1][0][1](s16, mix + 150, 1);
+                    g_assert_cmpfloat(fabs(s16[0] / 32768.0 - cut), <, 0.0001);
+                    g_assert_cmpfloat(fabs(s16[1] / 32768.0 + cut), <, 0.0001);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * No float a guest or a host may hand the engine comes out with its sign
+ * turned, through a volume and a sum of 16 voices.
+ */
+static void test_any_float(void)
+{
+    static const float in[] = {
+        1e3f, -1e3f, 1e9f, -1e9f, 1e30f, -1e30f, FLT_MAX, -FLT_MAX,
+        INFINITY, -INFINITY,
+    };
+    struct mixeng_volume vol = { .l = 1ULL << 32, .r = 1ULL << 32 };
+    struct st_sample s;
+    float none = NAN;
+    int16_t cut[2];
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(in); i++) {
+        mixeng_conv_float[0][0](&s, &in[i], 1);
+        mixeng_volume(&s, 1, &vol);
+        s.l *= 16;
+        s.r *= 16;
+        mixeng_clip[1][1][0][1](cut, &s, 1);
+        g_assert_cmpint(cut[0], ==, in[i] > 0 ? INT16_MAX : INT16_MIN);
+        g_assert_cmpint(cut[1], ==, in[i] > 0 ? INT16_MAX : INT16_MIN);
+    }
+    mixeng_conv_float[0][0](&s, &none, 1);
+    g_assert_cmpint(s.l, ==, 0);
+}
+
+/*
+ * A loud game's sound through a dsound voice's arithmetic: a macOS guest's
+ * float mix of fourteen tones, 55 Hz to 15.8 kHz, its peak @db over full
+ * scale, converted, at a volume, resampled at the rates dsound's trim sets,
+ * and written as float or as 16 bits. Returns how far what the voice writes is
+ * from the guest's own sound, cut at full scale where it is 16 bits, in dB of
+ * it, and in @cut_db what the cut itself takes.
+ */
+static double dsound_path(double db, double volume, bool f32, double *cut_db)
+{
+    static const int hz[] = { 55, 110, 165, 277, 440, 659, 987, 1480, 2217,
+                              3729, 5587, 8371, 11839, 15803 };
+    /* The trim's offsets at 48 kHz, up to its 1000 ppm, half a second each. */
+    static const int trim_hz[] = { 0, 20, 48, 7, -15, -48 };
+    const size_t period = 4096, periods = 3 * 48000 / 4096;
+    g_autofree float *guest = g_new(float, 2 * period);
+    g_autofree struct st_sample *conv = g_new(struct st_sample, period);
+    g_autofree struct st_sample *mix = g_new(struct st_sample, 2 * period);
+    g_autofree float *out = g_new(float, 4 * period);
+    struct mixeng_volume vol = {
+        .l = volume * 4294967296.0, .r = volume * 4294967296.0,
+    };
+    double peak = 0, pos = 0, inc = 1, sig = 0, err = 0, cuts = 0, v;
+    void *rate;
+    size_t p, i, h;
+    int trim = -1;
+
+#define MIX(at) \
+    ({ \
+        double sum_ = 0; \
+        for (h = 0; h < ARRAY_SIZE(hz); h++) { \
+            sum_ += (h < 5 ? 1.0 : h < 10 ? 0.6 : 0.35) * \
+                    sin(2 * M_PI * hz[h] * (at) / 48000 + h * h * 0.9); \
+        } \
+        sum_; \
+    })
+    for (i = 0; i < 48000; i++) {
+        peak = MAX(peak, fabs(MIX(i)));
+    }
+    peak = pow(10, db / 20) / peak;
+
+    st_rate_prepare_trim();
+    rate = st_rate_start(48000, 48000);
+    for (p = 0; p < periods; p++) {
+        size_t isamp = period, osamp = 2 * period;
+        int want = trim_hz[p * period * 2 / 48000];
+
+        if (want != trim) {
+            trim = want;
+            st_rate_set_out_mhz(rate, 48000, (48000 + trim) * 1000LL);
+            inc = (double)((48000ULL << 32) * 1000 /
+                           ((48000 + trim) * 1000ULL)) / 4294967296.0;
+        }
+        for (i = 0; i < period; i++) {
+            guest[2 * i] = MIX(p * period + i) * peak;
+            guest[2 * i + 1] = -guest[2 * i];
+        }
+        mixeng_conv_float[1][0](conv, guest, period);
+        mixeng_volume(conv, period, &vol);
+        mixeng_clear(mix, 2 * period);
+        st_rate_flow_mix(rate, conv, mix, &isamp, &osamp);
+        g_assert_cmpuint(isamp, ==, period);
+        if (f32) {
+            mixeng_clip_float[1][0](out, mix, osamp);
+        } else {
+            g_autofree int16_t *s16 = g_new(int16_t, 2 * osamp);
+
+            mixeng_clip[1][1][0][1](s16, mix, osamp);
+            for (i = 0; i < 2 * osamp; i++) {
+                out[i] = s16[i] / 32768.0f;
+            }
+        }
+        for (i = 0; i < osamp; i++) {
+            if (pos >= TAPS) {
+                v = MIX(pos - DELAY) * peak * volume;
+                if (!f32) {
+                    cuts += (v - MAX(-1, MIN(v, 1))) * (v - MAX(-1, MIN(v, 1)));
+                    v = MAX(-1, MIN(v, 1));
+                }
+                sig += v * v;
+                err += MAX((out[2 * i] - v) * (out[2 * i] - v),
+                           (out[2 * i + 1] + v) * (out[2 * i + 1] + v));
+            }
+            pos += inc;
+        }
+    }
+#undef MIX
+    st_rate_stop(rate);
+    *cut_db = 10 * log10(cuts / sig + 1e-20);
+    return 10 * log10(err / sig);
+}
+
+static void test_dsound_path(void)
+{
+    static const double db[] = { -6, 0, 3, 12 };
+    static const double volume[] = { 1, 0.5 };
+    size_t d, v;
+    int f32;
+
+    for (d = 0; d < ARRAY_SIZE(db); d++) {
+        for (v = 0; v < ARRAY_SIZE(volume); v++) {
+            for (f32 = 0; f32 < 2; f32++) {
+                double cut_db, err = dsound_path(db[d], volume[v], f32,
+                                                 &cut_db);
+
+                g_test_message("peak %+.0f dB at volume %.1f to %s: %.1f dB "
+                               "off the guest's own%s (the cut itself: %.1f "
+                               "dB)", db[d], volume[v], f32 ? "f32" : "s16",
+                               err, f32 ? "" : " cut at full scale", cut_db);
+                /* 16 bits are cut short of up to a step, -65 dB of the
+                 * quietest of these. */
+                g_assert_cmpfloat(err, <, f32 ? -85 : -65);
+            }
+        }
+    }
 }
 
 /*
@@ -308,6 +580,10 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/rate/untrimmed-copies", test_untrimmed_copies);
     g_test_add_func("/audio/rate/tones", test_tones);
     g_test_add_func("/audio/rate/over-full-scale", test_over_full_scale);
+    g_test_add_func("/audio/mixeng/cut-formats", test_cut_formats);
+    g_test_add_func("/audio/mixeng/loud-steps", test_loud_steps);
+    g_test_add_func("/audio/mixeng/any-float", test_any_float);
+    g_test_add_func("/audio/mixeng/dsound-path", test_dsound_path);
     g_test_add_func("/audio/rate/cost", test_cost);
     return g_test_run();
 }

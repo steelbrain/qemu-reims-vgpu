@@ -275,7 +275,29 @@ f_sample *mixeng_clip[2][2][2][3] = {
 #else
 /* macros to map [-1.f, 1.f] <-> [INT32_MIN, INT32_MAX + 1] */
 static const float float_scale = (int64_t)INT32_MAX + 1;
-#define CONV_NATURAL_FLOAT(x) ((x) * float_scale)
+
+/*
+ * The most a sample is, 90 dB over full scale: a volume and the sum of many
+ * voices leave it within 64 bits.
+ */
+#define SAMPLE_MAX (1LL << 46)
+
+/*
+ * A float sample keeps what is over full scale. One too large for the engine,
+ * an infinity too, is SAMPLE_MAX with its own sign, where the processor's
+ * conversion would give the least integer for either sign; not a number is
+ * silence.
+ */
+static inline int64_t sample_from_float(float x)
+{
+    float v = x * float_scale;
+
+    if (v >= -(float)SAMPLE_MAX && v <= (float)SAMPLE_MAX) {
+        return v;
+    }
+    return v > 0 ? SAMPLE_MAX : v < 0 ? -SAMPLE_MAX : 0;
+}
+#define CONV_NATURAL_FLOAT(x) sample_from_float(x)
 
 #ifdef RECIPROCAL
 static const float float_scale_reciprocal = 1.f / ((int64_t)INT32_MAX + 1);
@@ -754,6 +776,20 @@ void mixeng_clear (struct st_sample *buf, int len)
     memset (buf, 0, len * sizeof (struct st_sample));
 }
 
+#ifndef FLOAT_MIXENG
+/*
+ * @v at a volume of @vol, in 1/2^32, at most 1. The product of the two does
+ * not fit in 64 bits for a sample over full scale (2^31), which float voices
+ * have: it came out with its sign turned, a crack at each loud peak. The
+ * volume is taken in 1/2^16 instead, within 0.4 % of its least step, and a
+ * sample is within SAMPLE_MAX, so theirs fits. A volume of 1 changes nothing.
+ */
+static inline int64_t mixeng_scale(int64_t v, int64_t vol)
+{
+    return (v * (vol >> 16)) >> 16;
+}
+#endif
+
 void mixeng_volume (struct st_sample *buf, int len, struct mixeng_volume *vol)
 {
     if (vol->mute) {
@@ -766,8 +802,8 @@ void mixeng_volume (struct st_sample *buf, int len, struct mixeng_volume *vol)
         buf->l = buf->l * vol->l;
         buf->r = buf->r * vol->r;
 #else
-        buf->l = (buf->l * vol->l) >> 32;
-        buf->r = (buf->r * vol->r) >> 32;
+        buf->l = mixeng_scale(buf->l, vol->l);
+        buf->r = mixeng_scale(buf->r, vol->r);
 #endif
         buf += 1;
     }
