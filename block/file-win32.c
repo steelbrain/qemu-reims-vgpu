@@ -62,6 +62,8 @@ typedef struct BDRVRawState {
     QEMUWin32AIOState *aio;
     bool overlapped_threads;
     bool needs_alignment;
+    bool sparse;    /* the file was marked sparse, so its ranges can be freed */
+    bool no_holes;  /* its file system refused to */
     uint32_t probed_req_align;
     uint32_t probed_mem_align;
 } BDRVRawState;
@@ -435,6 +437,134 @@ static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
     ret = thread_pool_submit_co(aio_worker, &acb);
     qemu_vfree(acb.bounce_buf);
     return ret;
+}
+
+/*
+ * Sends @hfile, an overlapped handle, a file system control that answers no
+ * data, and waits for it. -ENOTSUP where its file system has no such control.
+ */
+static int win32_fsctl(HANDLE hfile, DWORD code, void *in, DWORD in_size)
+{
+    Win32WorkerState *st = get_worker_io_state(true);
+    OVERLAPPED ov = { 0 };
+    DWORD returned = 0, err;
+
+    if (!st) {
+        return -ENOMEM;
+    }
+    /*
+     * The event's low-order bit keeps the completion off the port a handle on
+     * native AIO is attached to, whose waiter knows only its own requests
+     * (GetQueuedCompletionStatus, "lpOverlapped").
+     */
+    ov.hEvent = (HANDLE)((ULONG_PTR)st->io_event | 1);
+    if (DeviceIoControl(hfile, code, in, in_size, NULL, 0, &returned, &ov)) {
+        return 0;
+    }
+    err = GetLastError();
+    if (err == ERROR_IO_PENDING) {
+        if (GetOverlappedResult(hfile, &ov, &returned, TRUE)) {
+            return 0;
+        }
+        err = GetLastError();
+    }
+    switch (err) {
+    case ERROR_INVALID_FUNCTION:
+    case ERROR_NOT_SUPPORTED:
+    case ERROR_CALL_NOT_IMPLEMENTED:
+        return -ENOTSUP;
+    default:
+        return win32_error_to_errno(err);
+    }
+}
+
+typedef struct RawWin32FreeData {
+    BDRVRawState *s;
+    int64_t offset;
+    int64_t bytes;
+    bool write_zeroes;
+} RawWin32FreeData;
+
+/*
+ * Frees a range of the file: it reads as zeros from then on, and the file
+ * system takes back the space of each whole unit of its in the range (64 KiB
+ * on NTFS with clusters of 4 KiB). The file keeps its length.
+ *
+ * FSCTL_SET_ZERO_DATA frees space in a sparse file alone, and in any other
+ * writes the zeros, so the file is marked sparse first. One QEMU created is
+ * (raw_co_create), but a copy of it need not be. A file system with no sparse
+ * files, such as exFAT, refuses the mark: -ENOTSUP, then and from then on.
+ */
+static int win32_free_worker(void *opaque)
+{
+    RawWin32FreeData *data = opaque;
+    BDRVRawState *s = data->s;
+    FILE_ZERO_DATA_INFORMATION range = {
+        .FileOffset.QuadPart = data->offset,
+        .BeyondFinalZero.QuadPart = data->offset + data->bytes,
+    };
+    LARGE_INTEGER size;
+    int ret = 0;
+
+    if (qatomic_read(&s->no_holes)) {
+        return -ENOTSUP;
+    }
+    /* A write of zeros past the file's end extends it, which this would not. */
+    if (data->write_zeroes &&
+        (!GetFileSizeEx(s->hfile, &size) ||
+         size.QuadPart < range.BeyondFinalZero.QuadPart)) {
+        return -ENOTSUP;
+    }
+    if (!qatomic_read(&s->sparse)) {
+        ret = win32_fsctl(s->hfile, FSCTL_SET_SPARSE, NULL, 0);
+        if (ret == 0) {
+            qatomic_set(&s->sparse, true);
+        }
+    }
+    if (ret == 0) {
+        ret = win32_fsctl(s->hfile, FSCTL_SET_ZERO_DATA, &range,
+                          sizeof(range));
+    }
+    if (ret == -ENOTSUP) {
+        qatomic_set(&s->no_holes, true);
+    }
+    /*
+     * The block layer writes the zeros where this can't, and that write says
+     * what is wrong with the file, if anything is.
+     */
+    return ret < 0 && data->write_zeroes ? -ENOTSUP : ret;
+}
+
+static int coroutine_fn raw_co_pdiscard(BlockDriverState *bs,
+                                        int64_t offset, int64_t bytes)
+{
+    RawWin32FreeData data = {
+        .s = bs->opaque,
+        .offset = offset,
+        .bytes = bytes,
+    };
+
+    trace_file_paio_submit(&data, NULL, offset, bytes, QEMU_AIO_DISCARD);
+    return thread_pool_submit_co(win32_free_worker, &data);
+}
+
+static int coroutine_fn raw_co_pwrite_zeroes(BlockDriverState *bs,
+                                             int64_t offset, int64_t bytes,
+                                             BdrvRequestFlags flags)
+{
+    RawWin32FreeData data = {
+        .s = bs->opaque,
+        .offset = offset,
+        .bytes = bytes,
+        .write_zeroes = true,
+    };
+
+    /* The caller wants the range to keep its space: its zeros are written. */
+    if (!(flags & BDRV_REQ_MAY_UNMAP)) {
+        return -ENOTSUP;
+    }
+    trace_file_paio_submit(&data, NULL, offset, bytes, QEMU_AIO_WRITE_ZEROES);
+    return thread_pool_submit_co(win32_free_worker, &data);
 }
 
 static int set_sparse(int fd)
@@ -813,6 +943,7 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
 
     /* When extending regular files, we get zeros from the OS */
     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
+    bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP;
 
     qemu_opts_del(opts);
     return 0;
@@ -1152,6 +1283,8 @@ BlockDriver bdrv_file = {
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
+    .bdrv_co_pdiscard        = raw_co_pdiscard,
+    .bdrv_co_pwrite_zeroes   = raw_co_pwrite_zeroes,
 
     .bdrv_detach_aio_context = raw_detach_aio_context,
     .bdrv_attach_aio_context = raw_attach_aio_context,

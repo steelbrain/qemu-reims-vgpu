@@ -124,6 +124,10 @@ if have_block
   if pam.found()
     tests += {'test-authz-pam': [authz]}
   endif
+  # block/file-win32.c builds on Windows alone
+  if host_os == 'windows'
+    tests += {'test-file-win32': [testblock]}
+  endif
   if host_os != 'windows'
     tests += {
       'test-io-channel-websock': [io],
