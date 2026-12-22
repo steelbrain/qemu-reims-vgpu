@@ -325,6 +325,14 @@ static int glue(dsound_init_, TYPE)(HWVOICE *hw, struct audsettings *as)
     if (SUCCEEDED(hr)) {
         return 0;
     }
+    if (hr == DSERR_BADFORMAT && as->fmt != AUDIO_FORMAT_S16) {
+        /* A device that takes no such samples takes 16-bit ones. */
+        struct audsettings s16 = *as;
+
+        glue(dsound_close_, TYPE)(ds);
+        s16.fmt = AUDIO_FORMAT_S16;
+        return glue(dsound_init_, TYPE)(hw, &s16);
+    }
     glue(dsound_fail_, TYPE)(ds, hr, now, false);
     if (!dsound_endpoint_error(hr) && hr != DSERR_ALLOCATED &&
         hr != DSERR_OTHERAPPHASPRIO) {
