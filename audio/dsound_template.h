@@ -205,7 +205,7 @@ static HRESULT glue(dsound_open_buffer_, TYPE)(DSOUNDVOICE *ds, bool initial)
 #ifndef DSBTYPE_IN
     ds->buffer_ns = muldiv64(bc.dwBufferBytes / hw->info.bytes_per_frame,
                             NANOSECONDS_PER_SECOND, hw->info.freq);
-    dsound_trim_init(&ds->trim, hw->info.freq);
+    audio_trim_init(&ds->trim, hw->info.freq);
 #endif
     trace_dsound_buffer_bytes(bc.dwBufferBytes, bd.dwBufferBytes);
     return DS_OK;

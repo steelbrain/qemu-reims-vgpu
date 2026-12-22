@@ -97,13 +97,13 @@ static TrimRun trim_run(double drift_hz, int secs, int64_t phase_ns)
 {
     const double period_ms = 4096 * 1000.0 / 48000, grid_ms = 1000.0 / 24;
     const double reserve_ms = 60, freq = 44100;
-    DSoundTrim t;
+    AudioTrim t;
     TrimRun r = { .least_ms = 1e9 };
     double margin = reserve_ms, now = 0, next_read = 10;
     int64_t k = 0;
 
-    dsound_trim_init(&t, 44100);
-    dsound_trim_restart(&t);
+    audio_trim_init(&t, 44100);
+    audio_trim_restart(&t);
     while (now < secs * 1000.0) {
         /* Post k, on the first line of the grid past its audio's place. */
         double post = (int64_t)((k * period_ms + phase_ns / 1e6) / grid_ms + 1)
@@ -116,13 +116,13 @@ static TrimRun trim_run(double drift_hz, int secs, int64_t phase_ns)
         if (!k) {
             /* Until audio comes, the write position keeps its place. */
             margin = reserve_ms;
-            dsound_trim_restart(&t);
+            audio_trim_restart(&t);
         } else if (margin < 0) {
             r.gaps++;
-            dsound_trim_gap(&t);
+            audio_trim_gap(&t);
             margin = reserve_ms;
         } else {
-            dsound_trim_read(&t, (int64_t)(now * 1e6),
+            audio_trim_read(&t, (int64_t)(now * 1e6),
                              (int64_t)(margin * 1000));
         }
         if (now >= secs * 500.0) {
@@ -152,8 +152,8 @@ static void test_trim_level(void)
         TrimRun r = trim_run(0, 600, phase);
 
         g_assert_cmpuint(r.gaps, ==, 0);
-        g_assert_cmpfloat(r.least_ms, >=, DSOUND_TRIM_KEEP_US / 1000.0 - 3);
-        g_assert_cmpfloat(r.least_ms, <=, DSOUND_TRIM_KEEP_US / 1000.0 + 3);
+        g_assert_cmpfloat(r.least_ms, >=, AUDIO_TRIM_KEEP_US / 1000.0 - 3);
+        g_assert_cmpfloat(r.least_ms, <=, AUDIO_TRIM_KEEP_US / 1000.0 + 3);
         g_assert_cmpint(r.offset_hz, >=, -1);
         g_assert_cmpint(r.offset_hz, <=, 1);
     }
@@ -172,8 +172,8 @@ static void test_trim_drift(void)
         TrimRun r = trim_run(drift, 1200, 20833333);
 
         g_assert_cmpuint(r.gaps, ==, 0);
-        g_assert_cmpfloat(r.least_ms, >=, DSOUND_TRIM_KEEP_US / 1000.0 - 5);
-        g_assert_cmpfloat(r.least_ms, <=, DSOUND_TRIM_KEEP_US / 1000.0 + 5);
+        g_assert_cmpfloat(r.least_ms, >=, AUDIO_TRIM_KEEP_US / 1000.0 - 5);
+        g_assert_cmpfloat(r.least_ms, <=, AUDIO_TRIM_KEEP_US / 1000.0 + 5);
         g_assert_cmpint(r.offset_hz, >=, -drift - 2);
         g_assert_cmpint(r.offset_hz, <=, -drift + 2);
     }
@@ -186,14 +186,14 @@ static void test_trim_drift(void)
  */
 static void test_trim_slope(void)
 {
-    DSoundTrim t;
+    AudioTrim t;
     int64_t ns;
 
-    dsound_trim_init(&t, 44100);
-    dsound_trim_restart(&t);
+    audio_trim_init(&t, 44100);
+    audio_trim_restart(&t);
     for (ns = 0; ns <= 70 * 1000000000LL; ns += 10000000) {
         /* 37.8 us a second: the margin falls, its offset playing out none. */
-        dsound_trim_read(&t, ns, 40000 - ns / 1000 * 378 / 10000000 -
+        audio_trim_read(&t, ns, 40000 - ns / 1000 * 378 / 10000000 -
                                  t.played_hz_ns / 44100000);
     }
     g_assert_cmpint(t.drift_mhz, >=, 1667 - 50);
@@ -206,19 +206,19 @@ static void test_trim_slope(void)
  */
 static void test_trim_clamp(void)
 {
-    DSoundTrim t;
+    AudioTrim t;
     int64_t ns;
 
-    dsound_trim_init(&t, 44100);
-    dsound_trim_restart(&t);
+    audio_trim_init(&t, 44100);
+    audio_trim_restart(&t);
     for (ns = 0; ns <= 10 * 1000000000LL; ns += 10000000) {
-        dsound_trim_read(&t, ns, 500000);
+        audio_trim_read(&t, ns, 500000);
     }
     g_assert_cmpint(t.offset_hz, ==, 44);
-    dsound_trim_init(&t, 48000);
-    dsound_trim_restart(&t);
+    audio_trim_init(&t, 48000);
+    audio_trim_restart(&t);
     for (ns = 0; ns <= 10 * 1000000000LL; ns += 10000000) {
-        dsound_trim_read(&t, ns, 0);
+        audio_trim_read(&t, ns, 0);
     }
     g_assert_cmpint(t.offset_hz, ==, -15);
 }
@@ -229,17 +229,17 @@ static void test_trim_clamp(void)
  */
 static void test_trim_gap(void)
 {
-    DSoundTrim t;
+    AudioTrim t;
 
-    dsound_trim_init(&t, 44100);
+    audio_trim_init(&t, 44100);
     t.drift_mhz = 7400;
-    dsound_trim_gap(&t);
+    audio_trim_gap(&t);
     g_assert_cmpint(t.keep_us, ==, 25000);
     g_assert_cmpuint(t.buckets, ==, 0);
     g_assert_cmpint(t.offset_hz, ==, -7);
-    dsound_trim_gap(&t);
-    dsound_trim_gap(&t);
-    dsound_trim_gap(&t);
+    audio_trim_gap(&t);
+    audio_trim_gap(&t);
+    audio_trim_gap(&t);
     g_assert_cmpint(t.keep_us, ==, 45000);
     g_assert_cmpint(t.drift_mhz, ==, 7400);
 }
