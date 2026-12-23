@@ -344,7 +344,6 @@ static void reims_wlan_pci_realize(PCIDevice *dev, Error **errp)
     RvgWirelessCallbacks callbacks = {
         .struct_size = sizeof(callbacks),
         .ctx = s,
-        .destroy = NULL,
         .dma_read = reims_wlan_dma_read,
         .dma_write = reims_wlan_dma_write,
         .set_interrupt = reims_wlan_set_interrupt,

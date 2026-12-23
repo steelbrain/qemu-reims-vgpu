@@ -27,7 +27,7 @@
  *    the kext. A write goes to the library on the vCPU
  *    (rvg_graphics_device_doorbell_write), which wakes only a ring of the
  *    page's process and drops the rest; a read answers 0. A plain write of a
- *    queue's ring the library routes on a page (route_doorbell_page) is taken
+ *    queue's ring the library routes on a page (route_doorbell) is taken
  *    by an ioeventfd at the page's doorbell, as on DOORBELL.
  *  - BAR 2: the library's region, 64-bit and prefetchable, memory of QEMU's
  *    process (on Linux a shared mapping of a memfd of the library's, on macOS
@@ -1433,30 +1433,38 @@ static bool reims_graphics_route_add(ReimsGraphicsPCIState *s, uint64_t route,
 }
 
 /*
- * The library's route_doorbell and route_doorbell_page, at `addr` in `mr`:
- * on its threads as a queue is made or ends,
- * or inside a STATUS write of 0 on the vCPU or our reset. It applies the
- * change before it returns, under the BQL, which it takes where its thread
- * does not hold it: once a route is dropped no write reaches its file, so a
- * queue made again over the same ring gets every write of its own. The BQL's
- * holders wait for a thread inside this in the device's quiesce and its save
- * alone, for 5 s at most, which are then refused.  The teardown at QEMU's quit
- * releases the device with the BQL let go, so a call waiting for it then takes
- * it, finds the routes closed (reims_graphics_routes_close) and returns, and
- * the vCPU holds no lock of ours around the register or page write, both
- * being lockless. Under the BQL the address spaces' flat views it reads are
- * the current ones, held by reference, so a thread of the library's needs no
- * RCU registration for it.
+ * The library's route_doorbell, at BAR 0's DOORBELL or at the doorbell of page
+ * `page` in BAR 4, which only that page's process writes: on its threads as a
+ * queue is made or ends, or inside a STATUS write of 0 on the vCPU or our
+ * reset. It applies the change before it returns, under the BQL, which it
+ * takes where its thread does not hold it: once a route is dropped no write
+ * reaches its file, so a queue made again over the same ring gets every write
+ * of its own. The BQL's holders wait for a thread inside this in the device's
+ * quiesce and its save alone, for 5 s at most, which are then refused.  The
+ * teardown at QEMU's quit releases the device with the BQL let go, so a call
+ * waiting for it then takes it, finds the routes closed
+ * (reims_graphics_routes_close) and returns, and the vCPU holds no lock of
+ * ours around the register or page write, both being lockless. Under the BQL
+ * the address spaces' flat views it reads are the current ones, held by
+ * reference, so a thread of the library's needs no RCU registration for it.
  */
-static bool reims_graphics_route_at(ReimsGraphicsPCIState *s, uint64_t route,
-                                    MemoryRegion *mr, hwaddr addr,
-                                    uint32_t ring_id, int32_t bell)
+static bool reims_graphics_route_doorbell_cb(void *ctx, uint64_t route,
+                                             uint32_t page, uint32_t ring_id,
+                                             int32_t bell)
 {
+    ReimsGraphicsPCIState *s = ctx;
+    bool on_page = page != RVG_GRAPHICS_DOORBELL_REGISTER;
+    MemoryRegion *mr = on_page ? &s->doorbells : &s->registers;
+    hwaddr addr = on_page ? (hwaddr)page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE
+                          : RVG_GRAPHICS_REG_DOORBELL;
     bool locked = bql_locked();
     bool taken = true;
     ReimsGraphicsRoute *r;
     int copy = -1;
 
+    if (on_page && page >= RVG_GRAPHICS_DOORBELL_PAGES) {
+        return false;
+    }
     if (bell >= 0) {
         copy = qemu_dup(bell);
         if (copy < 0) {
@@ -1479,35 +1487,6 @@ static bool reims_graphics_route_at(ReimsGraphicsPCIState *s, uint64_t route,
         bql_unlock();
     }
     return taken;
-}
-
-static bool reims_graphics_route_doorbell_cb(void *ctx, uint64_t route,
-                                             uint32_t ring_id, int32_t bell)
-{
-    ReimsGraphicsPCIState *s = ctx;
-
-    return reims_graphics_route_at(s, route, &s->registers,
-                                   RVG_GRAPHICS_REG_DOORBELL, ring_id, bell);
-}
-
-/*
- * The library's route_doorbell_page: as route_doorbell, at the doorbell of
- * page `page` in BAR 4, which only that page's process writes.
- */
-static bool reims_graphics_route_doorbell_page_cb(void *ctx, uint64_t route,
-                                                  uint32_t page,
-                                                  uint32_t ring_id,
-                                                  int32_t bell)
-{
-    ReimsGraphicsPCIState *s = ctx;
-
-    if (page >= RVG_GRAPHICS_DOORBELL_PAGES) {
-        return false;
-    }
-    return reims_graphics_route_at(s, route, &s->doorbells,
-                                   (hwaddr)page *
-                                   RVG_GRAPHICS_DOORBELL_PAGE_SIZE,
-                                   ring_id, bell);
 }
 
 #endif /* CONFIG_EVENTFD */
@@ -3513,7 +3492,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .cursor_move = reims_graphics_cursor_move_cb,
 #ifdef CONFIG_EVENTFD
         .route_doorbell = reims_graphics_route_doorbell_cb,
-        .route_doorbell_page = reims_graphics_route_doorbell_page_cb,
 #endif
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
@@ -3534,8 +3512,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .callbacks = &callbacks,
         .guest_arch = target_aarch64() ? RVG_GUEST_ARCH_ARM64
                                        : RVG_GUEST_ARCH_X86_64,
-        /* BAR 4 is registered below, its writes sent to the library. */
-        .doorbell_pages = 1,
     };
     g_autoptr(GArray) ranges = g_array_new(false, false,
                                            sizeof(RvgMemoryRange));
