@@ -2412,30 +2412,6 @@ static void reims_graphics_connected_set(Object *obj, Visitor *v,
     }
 }
 
-/* The x-pool-grow property: asks the library for that many more bytes. */
-static void reims_graphics_pool_grow_set(Object *obj, Visitor *v,
-                                         const char *name, void *opaque,
-                                         Error **errp)
-{
-    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
-    uint64_t value;
-    RvgStatus status;
-
-    if (!visit_type_uint64(v, name, &value, errp)) {
-        return;
-    }
-    if (!s->device) {
-        error_setg(errp, "%s: the device is not realized",
-                   TYPE_REIMS_GRAPHICS_PCI);
-        return;
-    }
-    status = rvg_graphics_device_pool_grow(s->device, value);
-    if (status != RVG_OK) {
-        error_setg(errp, "%s: rvg_graphics_device_pool_grow: %s",
-                   TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
-    }
-}
-
 /*
  * The x-write-counts property: a set to true has the library write its
  * degradation counts on stderr now (rvg_write_counts), where they changed
@@ -3920,9 +3896,6 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
                               NULL);
     object_class_property_add_str(klass, "snapshot-refusal",
                                   reims_graphics_snapshot_refusal_get, NULL);
-    object_class_property_add(klass, "x-pool-grow", "uint64",
-                              &uint64_type_info, NULL,
-                              reims_graphics_pool_grow_set, NULL, NULL);
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_graphics_write_counts_set, NULL, NULL);
