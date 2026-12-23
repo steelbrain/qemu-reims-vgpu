@@ -177,6 +177,7 @@ struct HDAAudioStream {
     /* What an output with ahead-ms took and has still to play; not migrated */
     uint8_t *ahead;
     uint32_t ahead_size;
+    uint32_t ahead_tail;
 };
 
 struct HDAAudioState {
@@ -340,6 +341,7 @@ static void hda_audio_ahead_cb(HDAAudioStream *st, int avail)
 {
     int64_t to_transfer = MIN(st->wpos - st->rpos, avail);
 
+    avail -= to_transfer;
     while (to_transfer) {
         uint32_t start = st->rpos % st->ahead_size;
         uint32_t chunk = MIN(st->ahead_size - start, to_transfer);
@@ -353,8 +355,29 @@ static void hda_audio_ahead_cb(HDAAudioStream *st, int avail)
         }
     }
     if (!st->running && st->rpos == st->wpos) {
-        hda_audio_ahead_drop(st);
-        audio_be_set_active_out(st->state->audio_be, st->voice.out, false);
+        /*
+         * A voice that stops loses what its backend has buffered, so silence
+         * follows the sound, and is what gets lost.
+         */
+        static const uint8_t silence[1024];
+
+        avail -= avail % 4;
+        while (st->ahead_tail && avail) {
+            uint32_t chunk = MIN(MIN(sizeof(silence), st->ahead_tail), avail);
+            uint32_t written = audio_be_write(st->state->audio_be,
+                                              st->voice.out, (void *)silence,
+                                              chunk);
+
+            st->ahead_tail -= written;
+            avail -= written;
+            if (chunk != written) {
+                return;
+            }
+        }
+        if (!st->ahead_tail) {
+            hda_audio_ahead_drop(st);
+            audio_be_set_active_out(st->state->audio_be, st->voice.out, false);
+        }
     }
 }
 
@@ -362,6 +385,7 @@ static void hda_audio_ahead_set_running(HDAAudioStream *st)
 {
     if (!st->running) {
         /* hda_audio_ahead_cb() stops the voice at the end of what is left */
+        st->ahead_tail = hda_bytes_per_second(st) / 5 & -4;
         timer_del(st->buft);
         return;
     }
