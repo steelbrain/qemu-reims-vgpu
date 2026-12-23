@@ -424,41 +424,18 @@ static int wake_slice_read(struct wake_slice_attr *attr)
 }
 
 /*
- * The calling thread, one QEMU starts, runs with the kernel's own
- * slice in place of WAKE_SLICE_NS, where it inherited that from a
- * thread that set it without SCHED_FLAG_RESET_ON_FORK, which
- * qemu_thread_ask_wake_slice() adds. A slice the host gave the process
- * otherwise stays, and a kernel that refuses the request leaves the
- * thread as it started.
- */
-static void wake_slice_drop_inherited(void)
-{
-    struct wake_slice_attr attr;
-
-    if (wake_slice_read(&attr) || attr.sched_runtime != WAKE_SLICE_NS) {
-        return;
-    }
-    attr.size = sizeof(attr);
-    attr.sched_flags &= 0x01; /* SCHED_FLAG_RESET_ON_FORK */
-    attr.sched_runtime = 0;
-    attr.sched_deadline = 0;
-    attr.sched_period = 0;
-    syscall(SYS_sched_setattr, 0, &attr, 0);
-}
-
-/*
  * The calling thread, one of @what on the guest's wake path, asks for
  * WAKE_SLICE_NS, keeping its policy and nice as the kernel reads them
  * (a lower nice would need privilege), with SCHED_FLAG_RESET_ON_FORK,
  * which an unprivileged thread may set and not clear: the kernel starts
  * each thread it makes at its own slice, with the flag cleared, and a
- * negative nice at 0. A thread a third party starts from it (GLib's, a
- * driver's), which qemu_thread_start() never sees, so keeps the
- * kernel's slice, and a thread that wants WAKE_SLICE_NS asks for it
- * itself. Each thread traces the slice it reads back, or the kernel's
- * refusal (qemu_thread_wake_slice); the first of @what, by *@logged,
- * also warns on stderr where the kernel refused the request. Nothing
- * else follows from either.
+ * negative nice at 0. A thread started from it, QEMU's or a third
+ * party's (GLib's, a driver's), so keeps the kernel's slice, and one
+ * that wants WAKE_SLICE_NS asks for it itself. Each thread traces the
+ * slice it reads back, or the kernel's refusal
+ * (qemu_thread_wake_slice); the first of @what, by *@logged, also
+ * warns on stderr where the kernel refused the request. Nothing else
+ * follows from either.
  */
 void qemu_thread_ask_wake_slice(const char *what, int *logged)
 {
@@ -505,9 +482,6 @@ static void *qemu_thread_start(void *args)
     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
     g_free(qemu_thread_args->name);
     g_free(qemu_thread_args);
-#ifdef CONFIG_LINUX
-    wake_slice_drop_inherited();
-#endif
 
     /*
      * GCC 11 with glibc 2.17 on PowerPC reports
