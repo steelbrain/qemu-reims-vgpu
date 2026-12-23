@@ -71,6 +71,11 @@ if host_os == 'linux'
   tests += {'test-prealloc-collapse': []}
 endif
 
+# util/qemu-thread-posix.c asks for a stack size on macOS alone
+if host_os == 'darwin'
+  tests += {'test-thread-stack': []}
+endif
+
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],
