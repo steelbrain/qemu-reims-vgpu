@@ -1,0 +1,13 @@
+QA output created by loop-host-claim
+Formatting 'TEST_DIR/t.IMGFMT', fmt=IMGFMT size=16777216
+
+=== Free ===
+before a VM has it: mounted
+
+=== A VM has it ===
+while a VM has it: not mounted
+after the VM ended: mounted
+
+=== The host has it mounted ===
+The host is using 'LOOPDEV' or a partition of it: it is mounted, swap, or part of another device
+*** done
