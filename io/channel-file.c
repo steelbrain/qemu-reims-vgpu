@@ -42,7 +42,7 @@ qio_channel_file_new_fd(int fd)
 
     ioc->fd = fd;
 
-    if (lseek(fd, 0, SEEK_CUR) != (int64_t)-1) {
+    if (lseek(fd, 0, SEEK_CUR) != (off_t)-1) {
         qio_channel_set_feature(QIO_CHANNEL(ioc), QIO_CHANNEL_FEATURE_SEEKABLE);
     }
 
@@ -87,7 +87,7 @@ qio_channel_file_new_path(const char *path,
         return NULL;
     }
 
-    if (lseek(ioc->fd, 0, SEEK_CUR) != (int64_t)-1) {
+    if (lseek(ioc->fd, 0, SEEK_CUR) != (off_t)-1) {
         qio_channel_set_feature(QIO_CHANNEL(ioc), QIO_CHANNEL_FEATURE_SEEKABLE);
     }
 
@@ -173,7 +173,7 @@ static ssize_t qio_channel_file_writev(QIOChannel *ioc,
 static ssize_t qio_channel_file_preadv(QIOChannel *ioc,
                                        const struct iovec *iov,
                                        size_t niov,
-                                       int64_t offset,
+                                       off_t offset,
                                        Error **errp)
 {
     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
@@ -199,7 +199,7 @@ static ssize_t qio_channel_file_preadv(QIOChannel *ioc,
 static ssize_t qio_channel_file_pwritev(QIOChannel *ioc,
                                         const struct iovec *iov,
                                         size_t niov,
-                                        int64_t offset,
+                                        off_t offset,
                                         Error **errp)
 {
     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
@@ -244,20 +244,16 @@ static int qio_channel_file_set_blocking(QIOChannel *ioc,
 }
 
 
-static int64_t qio_channel_file_seek(QIOChannel *ioc,
-                                   int64_t offset,
+static off_t qio_channel_file_seek(QIOChannel *ioc,
+                                   off_t offset,
                                    int whence,
                                    Error **errp)
 {
     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
-    int64_t ret;
+    off_t ret;
 
-#ifdef WIN32
-    ret = (int64_t)_lseeki64(fioc->fd, (int64_t)offset, whence);
-#else
     ret = lseek(fioc->fd, offset, whence);
-#endif
-    if (ret == (int64_t)-1) {
+    if (ret == (off_t)-1) {
         error_setg_errno(errp, errno,
                          "Unable to seek to offset %lld whence %d in file",
                          (long long int)offset, whence);

@@ -108,11 +108,7 @@ QIOChannel *file_connect_outgoing(MigrationState *s,
         goto out;
     }
 
-#ifdef WIN32
-    if (_chsize_s(fioc->fd, (int64_t)offset) != 0) {
-#else
     if (ftruncate(fioc->fd, offset)) {
-#endif
         error_setg_errno(errp, errno,
                          "failed to truncate migration file to offset %" PRIx64,
                          offset);
