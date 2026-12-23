@@ -3143,7 +3143,7 @@ int whpx_vcpu_run(CPUState *cpu)
                          vcpu->exit_ctx.ExitReason);
             whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
             bql_lock();
-            vm_stop(RUN_STATE_PAUSED);
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
             bql_unlock();
             break;
         }

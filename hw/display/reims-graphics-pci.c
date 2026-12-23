@@ -351,6 +351,8 @@ struct ReimsGraphicsPCIState {
     bool loaded;
     /* The library was told that the VM waits for room on the host's disk. */
     bool disk_full;
+    /* The windows were told that the hypervisor gave up on the VM. */
+    bool vm_failed;
     /*
      * Where the accelerator has no irqfds and its APIC is the hypervisor's
      * (WHPX), the vector's message while MSI-X is enabled, which a raise
@@ -2974,7 +2976,8 @@ static bool reims_graphics_disk_full(void)
  *
  * A VM stopped because a write found the host's disk full, which QEMU holds
  * (werror=enospc, a drive's default), looks at its window like a guest that
- * hangs, so the library tells the person there, until the VM runs.
+ * hangs, so the library tells the person there, until the VM runs. So does one
+ * the hypervisor could not go on with, which nothing but a reset lets run.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -2985,6 +2988,10 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         if (s->disk_full) {
             s->disk_full = false;
             rvg_graphics_device_disk_full(s->device, false);
+        }
+        if (s->vm_failed) {
+            s->vm_failed = false;
+            rvg_graphics_device_vm_failed(s->device, false);
         }
         reims_graphics_input_resume(s, s->loaded);
         if (s->loaded) {
@@ -2998,6 +3005,11 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
     if (state == RUN_STATE_IO_ERROR && reims_graphics_disk_full()) {
         s->disk_full = true;
         rvg_graphics_device_disk_full(s->device, true);
+        return;
+    }
+    if (state == RUN_STATE_INTERNAL_ERROR) {
+        s->vm_failed = true;
+        rvg_graphics_device_vm_failed(s->device, true);
         return;
     }
     if (state != RUN_STATE_SHUTDOWN ||
