@@ -193,7 +193,17 @@ static const USBDescIface desc_iface_tablet2 = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 8,
-            .bInterval             = 4, /* 2 ^ (4-1) * 125 usecs = 1 ms */
+            /*
+             * 2 ^ (5-1) * 125 usecs = 2 ms. A mouse of 1000 reports a second
+             * has one for each read, and each costs a macOS guest 26 exits
+             * and work on several vCPUs: a scene that keeps all eight vCPUs
+             * busy, at 60 frames a second with no mouse, ran at 52 to 54 read
+             * each 1 ms, and at 60 in four of five runs read each 2 ms. Each
+             * 4 ms gave no more frames, and later clicks. Between two reads
+             * the queue joins moves and keeps each press and release
+             * (hw/input/hid.c).
+             */
+            .bInterval             = 5,
         },
     },
 };
