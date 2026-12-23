@@ -143,6 +143,7 @@
 #include "hw/pci/msix.h"
 #include "system/accel-irq.h"
 #include "system/address-spaces.h"
+#include "system/host-wake.h"
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
@@ -293,6 +294,7 @@ struct ReimsGraphicsPCIState {
     bool irqfd_made;     /* the notifier is initialised */
     RvgGraphicsDevice *device;
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
+    Notifier host_wake; /* the guest's clock at the host's wake */
     NotifierWithReturn mig_notifier;
     NotifierWithReturn precopy_notifier;
     bool mig_notifier_added;
@@ -2797,6 +2799,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
+        notifier_remove(&s->host_wake);
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         head = &s->heads[i];
@@ -3025,7 +3028,9 @@ static void reims_graphics_pci_check_low_ram(void)
  * guest has read the ring it told of. The handlers run after every state is
  * put and before the vCPUs start; a guest with nothing to read finds its rings
  * empty. Each run gives the guest the input its windows had while the VM did
- * not run (reims_graphics_input_resume).
+ * not run (reims_graphics_input_resume). A run after a stop has the library
+ * tell the guest to set its clock, as its counter may not have counted the
+ * stop; a load told it itself.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -3037,6 +3042,8 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         if (s->loaded) {
             s->loaded = false;
             reims_graphics_pci_raise_interrupt_cb(s, 0);
+        } else {
+            rvg_graphics_device_resumed(s->device);
         }
         return;
     }
@@ -3049,6 +3056,21 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         memory_region_set_enabled(&s->scanouts, false);
     }
     reims_graphics_pci_teardown(s, true);
+}
+
+/*
+ * The host has slept, and the guest's time counter may have stood still: a
+ * KVM guest's does where the host's TSC began again at zero. The guest is told
+ * to set its clock; one whose VM is stopped is told as it runs.
+ */
+static void reims_graphics_pci_host_woke(Notifier *notifier, void *data)
+{
+    ReimsGraphicsPCIState *s =
+        container_of(notifier, ReimsGraphicsPCIState, host_wake);
+
+    if (runstate_is_running()) {
+        rvg_graphics_device_resumed(s->device);
+    }
 }
 
 /*
@@ -3805,6 +3827,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
+    s->host_wake.notify = reims_graphics_pci_host_woke;
+    qemu_add_host_wake_notifier(&s->host_wake);
     migration_add_notifier(&s->mig_notifier, reims_graphics_pci_mig_notify);
     s->precopy_notifier.notify = reims_graphics_pci_precopy_notify;
     precopy_add_notifier(&s->precopy_notifier);

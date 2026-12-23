@@ -27,6 +27,8 @@ system_ss.add(files(
   'watchpoint.c',
 ))
 
+system_ss.add(files('host-wake.c'), coref, iokit, powrprof)
+
 if have_hmp
   system_ss.add(files(
     'dirtylimit-hmp-cmds.c',
