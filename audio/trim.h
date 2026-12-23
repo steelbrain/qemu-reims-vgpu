@@ -36,9 +36,9 @@
  * is the drift's negative, and 1 Hz more for each millisecond the level stands
  * past the margin kept, AUDIO_TRIM_KEEP_US, within AUDIO_TRIM_MAX_PPM of the
  * voice's frequency: at 44100 Hz, 44 Hz either way, a drain of 1 ms a second.
- * A gap keeps AUDIO_TRIM_KEEP_STEP_US more, up to AUDIO_TRIM_KEEP_MAX_US, and
- * starts the buckets again, as a placement of the write position does; the
- * drift stays, as a property of the device.
+ * A gap keeps AUDIO_TRIM_KEEP_STEP_US more, up to AUDIO_TRIM_KEEP_MAX_US or
+ * the voice's own @keep_max_us, and starts the buckets again, as a placement
+ * of the write position does; the drift stays, as a property of the device.
  *
  * Replayed on an x86-64 macOS guest's posts on a Windows host (2026-11-25, the
  * guest busy, 192 s each, tiled to 769 s), with the device forced 20 Hz
@@ -90,8 +90,10 @@ typedef struct AudioTrim {
     /* The last read, and the offset times the time since the buckets began. */
     int64_t read_ns;
     int64_t played_hz_ns;
-    /* The margin kept, in us; the drift, in mHz; the offset, in Hz. */
+    /* The margin kept, and its most, in us. */
     int64_t keep_us;
+    int64_t keep_max_us;
+    /* The drift, in mHz; the offset, in Hz. */
     int64_t drift_mhz;
     int offset_hz;
     /* The trim waits; the voice's first level, once known. */
@@ -120,6 +122,7 @@ static inline void audio_trim_init(AudioTrim *t, int freq)
     memset(t, 0, sizeof(*t));
     t->freq = freq;
     t->keep_us = AUDIO_TRIM_KEEP_US;
+    t->keep_max_us = AUDIO_TRIM_KEEP_MAX_US;
 }
 
 /* The same, for a trim that waits until the clocks part. */
@@ -151,7 +154,7 @@ static inline void audio_trim_restart(AudioTrim *t)
 static inline void audio_trim_begin(AudioTrim *t)
 {
     t->waits = false;
-    t->keep_us = MIN(t->first_us, AUDIO_TRIM_KEEP_MAX_US);
+    t->keep_us = MIN(t->first_us, t->keep_max_us);
 }
 
 /*
@@ -173,8 +176,7 @@ static inline bool audio_trim_dry(AudioTrim *t)
 /* The audio ran out before the write cursor: keep more, and start again. */
 static inline void audio_trim_gap(AudioTrim *t)
 {
-    t->keep_us = MIN(t->keep_us + AUDIO_TRIM_KEEP_STEP_US,
-                     AUDIO_TRIM_KEEP_MAX_US);
+    t->keep_us = MIN(t->keep_us + AUDIO_TRIM_KEEP_STEP_US, t->keep_max_us);
     audio_trim_restart(t);
 }
 

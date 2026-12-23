@@ -88,9 +88,10 @@ struct AudioDsound {
  * plays in its place. The write position (hw.pos_emul) is placed
  * DSOUND_RESERVE_US past the write cursor, with silence before it, when the
  * voice starts, and again when the audio written runs out before the write
- * cursor: a guest that hands its audio over in periods, their arrivals spread
- * over some 50 ms about their pace, is played from that reserve without a
- * gap, where its frontend has the voice written as each period comes
+ * cursor, as far past it as the voice's gaps have taught it to keep, where
+ * that is more: a guest that hands its audio over in periods, their arrivals
+ * spread over some 50 ms about their pace, is played from that reserve without
+ * a gap, where its frontend has the voice written as each period comes
  * (virtio-snd does). What the play cursor has passed becomes silence, so a
  * gap plays silence.
  *
@@ -396,17 +397,17 @@ static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost)
 }
 
 /*
- * Place the write position DSOUND_RESERVE_US past the write cursor @wpos, with
- * silence from the write cursor to it. Where the buffer is too short for that,
- * the write position stops a frame short of the play cursor, so the voice
- * still has room to write.
+ * Place the write position the voice's reserve (dsound_reserve) past the write
+ * cursor @wpos, with silence from the write cursor to it. Where the buffer is
+ * too short for that, the write position stops a frame short of the play
+ * cursor, so the voice still has room to write.
  */
 static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
     size_t bpf = hw->info.bytes_per_frame;
     size_t lead = audio_ring_dist(wpos, ppos, hw->size_emul);
-    size_t reserve = dsound_reserve(hw->info.freq, bpf, hw->size_emul, lead);
+    size_t reserve;
 
     if (ds->primed) {
         ds->gaps++;
@@ -414,6 +415,8 @@ static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
     } else {
         audio_trim_restart(&hw->trim);
     }
+    reserve = dsound_reserve(hw->info.freq, bpf, hw->size_emul, lead,
+                             hw->trim.keep_us);
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
     audio_pcm_hw_trim_out(hw, (int64_t)hw->trim.offset_hz * 1000);

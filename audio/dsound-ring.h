@@ -22,17 +22,27 @@
 #define DSOUND_RESERVE_US 60000
 
 /*
+ * The most that a voice's trim keeps, where gaps taught it to. A Windows host
+ * with a load beside the VM wakes QEMU's main loop late now and then: 52 to
+ * 117 ms on a user's host, where a voice that kept no more than 45 ms had a gap
+ * every 45 s, for more than two hours. A host that is on time has no gap, and
+ * its voice keeps AUDIO_TRIM_KEEP_US.
+ */
+#define DSOUND_KEEP_MAX_US 105000
+
+/*
  * The reserve in bytes of a voice of @freq frames a second and @bpf bytes a
  * frame in a buffer of @size_emul bytes, where the write cursor leads the
- * play cursor by @lead bytes, below @size_emul, each whole frames: whole
- * frames, a frame short of the play cursor at least. A reserve that reached
- * the play cursor would leave the voice no room to write, and a voice never
- * written is placed again at each read, silent.
+ * play cursor by @lead bytes, below @size_emul, each whole frames, and the
+ * voice's trim keeps @keep_us: DSOUND_RESERVE_US, or what the trim keeps
+ * where that is more, in whole frames, a frame short of the play cursor at
+ * least. A reserve that reached the play cursor would leave the voice no room
+ * to write, and a voice never written is placed again at each read, silent.
  */
 static inline size_t dsound_reserve(int freq, size_t bpf, size_t size_emul,
-                                    size_t lead)
+                                    size_t lead, int64_t keep_us)
 {
-    size_t reserve = (size_t)muldiv64(freq, DSOUND_RESERVE_US,
+    size_t reserve = (size_t)muldiv64(freq, MAX(DSOUND_RESERVE_US, keep_us),
                                       1000000) * bpf;
 
     return MIN(reserve, size_emul - lead - 1) / bpf * bpf;
