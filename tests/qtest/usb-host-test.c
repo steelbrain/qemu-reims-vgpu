@@ -16,6 +16,7 @@
 #include "libqos/libqos-pc.h"
 #include "libqos/usb.h"
 #include "hw/usb/uhci-regs.h"
+#include "qemu/bswap.h"
 #include "qobject/qdict.h"
 
 #define TOKEN_IN    0x69
@@ -126,7 +127,7 @@ static void add_td(Guest *g, int pid, uint64_t data, int len)
 
     write32(g, td, td + 16);
     write32(g, td + 4, TD_CTRL_ACTIVE);
-    write32(g, td + 8, (((len - 1) & 0x7ff) << 21) | pid);
+    write32(g, td + 8, ((uint32_t)(len - 1) & 0x7ff) << 21 | pid);
     write32(g, td + 12, data);
 }
 

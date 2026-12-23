@@ -13,6 +13,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <poll.h>
 #include <libusb.h>
 
 struct libusb_device { int refs; };
