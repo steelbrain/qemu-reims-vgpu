@@ -1959,6 +1959,27 @@ check_refcounts_l1(BlockDriverState *bs, BdrvCheckResult *res,
 }
 
 /*
+ * Says what a check finds in the refcounts, but for the repair of a dirty
+ * image as it is opened: lazy refcounts are written as the image is closed, so
+ * after a kill they are off for every cluster written since, which is no
+ * damage and can be a hundred thousand lines.
+ */
+static void G_GNUC_PRINTF(2, 3)
+check_note(BlockDriverState *bs, const char *fmt, ...)
+{
+    BDRVQcow2State *s = bs->opaque;
+    va_list ap;
+
+    if (s->repairing_at_open) {
+        return;
+    }
+
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+
+/*
  * Checks the OFLAG_COPIED flag for all L1 and L2 entries.
  *
  * This function does not print an error message nor does it increment
@@ -2005,9 +2026,9 @@ check_oflag_copied(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode fix
         }
         if ((refcount == 1) != ((l1_entry & QCOW_OFLAG_COPIED) != 0)) {
             res->corruptions++;
-            fprintf(stderr, "%s OFLAG_COPIED L2 cluster: l1_index=%d "
-                    "l1_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
-                    repair ? "Repairing" : "ERROR", i, l1_entry, refcount);
+            check_note(bs, "%s OFLAG_COPIED L2 cluster: l1_index=%d "
+                       "l1_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
+                       repair ? "Repairing" : "ERROR", i, l1_entry, refcount);
             if (repair) {
                 s->l1_table[i] = refcount == 1
                                ? l1_entry |  QCOW_OFLAG_COPIED
@@ -2051,9 +2072,10 @@ check_oflag_copied(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode fix
                 }
                 if ((refcount == 1) != ((l2_entry & QCOW_OFLAG_COPIED) != 0)) {
                     res->corruptions++;
-                    fprintf(stderr, "%s OFLAG_COPIED data cluster: "
-                            "l2_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
-                            repair ? "Repairing" : "ERROR", l2_entry, refcount);
+                    check_note(bs, "%s OFLAG_COPIED data cluster: "
+                               "l2_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
+                               repair ? "Repairing" : "ERROR", l2_entry,
+                               refcount);
                     if (repair) {
                         set_l2_entry(s, l2_table, j,
                                      refcount == 1 ?
@@ -2355,12 +2377,12 @@ compare_refcounts(BlockDriverState *bs, BdrvCheckResult *res,
                 num_fixed = &res->corruptions_fixed;
             }
 
-            fprintf(stderr, "%s cluster %" PRId64 " refcount=%" PRIu64
-                    " reference=%" PRIu64 "\n",
-                   num_fixed != NULL     ? "Repairing" :
-                   refcount1 < refcount2 ? "ERROR" :
-                                           "Leaked",
-                   i, refcount1, refcount2);
+            check_note(bs, "%s cluster %" PRId64 " refcount=%" PRIu64
+                       " reference=%" PRIu64 "\n",
+                       num_fixed != NULL     ? "Repairing" :
+                       refcount1 < refcount2 ? "ERROR" :
+                                               "Leaked",
+                       i, refcount1, refcount2);
 
             if (num_fixed) {
                 ret = update_refcount(bs, i << s->cluster_bits, 1,
@@ -2840,7 +2862,7 @@ qcow2_check_refcounts(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode 
         int fresh_leaks = 0;
         Error *local_err = NULL;
 
-        fprintf(stderr, "Rebuilding refcount structure\n");
+        check_note(bs, "Rebuilding refcount structure\n");
         ret = rebuild_refcount_structure(bs, res, &refcount_table,
                                          &nb_clusters, &local_err);
         if (ret < 0) {

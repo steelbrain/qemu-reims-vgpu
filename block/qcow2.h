@@ -403,6 +403,7 @@ typedef struct BDRVQcow2State {
 
     int overlap_check; /* bitmask of Qcow2MetadataOverlap values */
     bool signaled_corruption;
+    bool repairing_at_open; /* see check_note() */
 
     uint64_t incompatible_features;
     uint64_t compatible_features;

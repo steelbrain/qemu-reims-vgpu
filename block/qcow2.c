@@ -1962,8 +1962,10 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
         (s->incompatible_features & QCOW2_INCOMPAT_DIRTY)) {
         BdrvCheckResult result = {0};
 
+        s->repairing_at_open = true;
         ret = qcow2_co_check_locked(bs, &result,
                                     BDRV_FIX_ERRORS | BDRV_FIX_LEAKS);
+        s->repairing_at_open = false;
         if (ret < 0 || result.check_errors) {
             if (ret >= 0) {
                 ret = -EIO;
@@ -1971,6 +1973,8 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
             error_setg_errno(errp, -ret, "Could not repair dirty image");
             goto fail;
         }
+        info_report("qcow2: the image was not closed after its last use, so "
+                    "the uses of its clusters were counted again");
     }
 
 #ifdef DEBUG_ALLOC

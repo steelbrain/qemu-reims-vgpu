@@ -143,11 +143,7 @@ magic                     0x6803f857 (Feature table)
 length                    384
 data                      <binary>
 
-ERROR cluster 5 refcount=0 reference=1
-ERROR cluster 6 refcount=0 reference=1
-Rebuilding refcount structure
-Repairing cluster 1 refcount=1 reference=0
-Repairing cluster 2 refcount=1 reference=0
+qemu-img: info: qcow2: the image was not closed after its last use, so the uses of its clusters were counted again
 magic                     0x514649fb
 version                   2
 backing_file_offset       0x0
@@ -329,11 +325,7 @@ magic                     0x6803f857 (Feature table)
 length                    384
 data                      <binary>
 
-ERROR cluster 5 refcount=0 reference=1
-ERROR cluster 6 refcount=0 reference=1
-Rebuilding refcount structure
-Repairing cluster 1 refcount=1 reference=0
-Repairing cluster 2 refcount=1 reference=0
+qemu-img: info: qcow2: the image was not closed after its last use, so the uses of its clusters were counted again
 magic                     0x514649fb
 version                   3
 backing_file_offset       0x0
