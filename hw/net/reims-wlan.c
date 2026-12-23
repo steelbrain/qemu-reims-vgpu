@@ -1,0 +1,874 @@
+/*
+ * QEMU reims-wlan device: the guest's Wi-Fi on the host's
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * A paravirtual Wi-Fi card, whose guest driver is reims-vgpu's own kext. No
+ * Wi-Fi chip is emulated: the guest asks for a scan, a join or a leave, and
+ * reims-vgpu's Wi-Fi station (rvg_station_*, reims_vgpu.h) answers on the
+ * host's radio. This file is its transport, on the wire of reims_wlan_wire.h,
+ * which the library's package carries beside reims_vgpu.h:
+ *
+ *  - BAR 0: the registers, then the MSI-X table and pending bits, of one
+ *    vector.
+ *  - Four one-way rings in the guest's memory, which the guest describes as
+ *    it starts the device. Their description and every slot's address are
+ *    read and checked once, there; from then on the device reads only the
+ *    guest's indices and the lengths of the slots it filled, and checks each
+ *    before it goes by it. An index no ring can hold, or memory that refuses
+ *    an access, ends the rings: the status reads RWL_STATUS_REFUSED, the
+ *    guest is interrupted, and the first time in the device's life the log
+ *    says why.
+ *  - The frames go to and from the device's netdev, as any NIC's: they never
+ *    reach the library. The request and event rings carry the library's
+ *    records, which this file moves and does not read. A request may hold a
+ *    network's key, so its copy here is cleared once the library has it.
+ *
+ * The rings are worked in one bottom half on the main loop, under the BQL,
+ * for a doorbell, for the library's wake (from a thread of its own) and as the
+ * VM runs again; only frames for the guest are written as the netdev hands
+ * them over. What one run of it does is bounded.
+ *
+ * The property `running` (qom-get) says whether the guest's driver has the
+ * device started, which is when macOS has its Wi-Fi: until then the guest
+ * needs another network card.
+ *
+ * The library has no radio of the host's yet, only one with made-up networks,
+ * for a harness: x-station gives it its networks, and realize refuses without
+ * it, so that no guest is given invented Wi-Fi unasked. It may be written
+ * again while the VM runs (qom-set). Its text names networks and may hold
+ * keys, so it is not in any message.
+ *
+ * The device is not migratable.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/atomic.h"
+#include "qemu/bswap.h"
+#include "qemu/error-report.h"
+#include "qemu/host-utils.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "migration/vmstate.h"
+#include "net/net.h"
+#include "net/eth.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/msix.h"
+#include "hw/pci/pcie.h"
+#include "system/memory.h"
+#include "system/memory_cached.h"
+#include "system/runstate.h"
+#include <reims_vgpu.h>
+#include <reims_wlan_wire.h>
+
+#define TYPE_REIMS_WLAN "reims-wlan"
+OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanState, REIMS_WLAN)
+
+/* The wire as this compiler lays it out: a package of another build fails. */
+#define RWL_WIRE_SIZE(record, bytes) \
+    QEMU_BUILD_BUG_ON(sizeof(record) != (bytes));
+#define RWL_WIRE_FIELD(record, field, at) \
+    QEMU_BUILD_BUG_ON(offsetof(record, field) != (at));
+#include <reims_wlan_wire_sizes.h>
+QEMU_BUILD_BUG_ON(RWL_WIRE_SIZES_VERSION != RWL_VERSION);
+
+#define REIMS_WLAN_BAR 0
+/* Where the PCI Express capability sits, as reims-wlan-pci's. */
+#define REIMS_WLAN_EXP_OFFSET 0xac
+
+/* The most slots of one ring that one run of the bottom half takes. */
+#define REIMS_WLAN_BUDGET 256
+
+/*
+ * One ring. The device is the consumer of two and the producer of two; `next`
+ * is its own index, and `told` that index as the guest last saw it.
+ */
+typedef struct ReimsWlanRing {
+    uint32_t slots;
+    uint32_t slot_size;
+    uint32_t next;
+    uint32_t told;
+    /* The slots' addresses, as they were at the start. */
+    uint64_t *address;
+    /* The indices and the slots, in the guest's memory. */
+    MemoryRegionCache cache;
+} ReimsWlanRing;
+
+struct ReimsWlanState {
+    PCIDevice parent_obj;
+
+    MemoryRegion bar;
+    MemoryRegion registers;
+    NICState *nic;
+    NICConf conf;
+    QEMUBH *work;
+    VMChangeStateEntry *vm_state;
+    RvgStation *station;
+    /* The made-up radio's networks, until realize gives them to it. */
+    char *networks;
+
+    uint32_t status;
+    uint32_t config_lo;
+    uint32_t config_hi;
+    ReimsWlanRing ring[RWL_RINGS];
+    /* A frame of the guest's waits in the netdev, which takes no other. */
+    bool sending;
+    /* The netdev holds frames back until the guest has room for them. */
+    bool holding;
+    /* The log has said once why the rings ended. */
+    bool complained;
+};
+
+/* A 32-bit field of a ring, by its offset. */
+static uint32_t reims_wlan_get(ReimsWlanRing *r, hwaddr at)
+{
+    return address_space_ldl_le_cached(&r->cache, at, MEMTXATTRS_UNSPECIFIED,
+                                       NULL);
+}
+
+static void reims_wlan_put(ReimsWlanRing *r, hwaddr at, uint32_t value)
+{
+    address_space_stl_le_cached(&r->cache, at, value, MEMTXATTRS_UNSPECIFIED,
+                                NULL);
+    address_space_cache_invalidate(&r->cache, at, sizeof(value));
+}
+
+/* Where a field of the slot of an index is. */
+static hwaddr reims_wlan_slot(ReimsWlanRing *r, uint32_t index, size_t field)
+{
+    return sizeof(RwlRingState) + (index % r->slots) * sizeof(RwlSlot) + field;
+}
+
+static uint64_t reims_wlan_buffer(ReimsWlanRing *r)
+{
+    return r->address[r->next % r->slots];
+}
+
+static bool reims_wlan_running(ReimsWlanState *s)
+{
+    return s->status == RWL_STATUS_RUNNING;
+}
+
+/* Lets the rings go; frames under way are dropped, both ways. */
+static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
+{
+    bool was_running = reims_wlan_running(s);
+    int i;
+
+    s->status = status;
+    for (i = 0; i < RWL_RINGS; i++) {
+        address_space_cache_destroy(&s->ring[i].cache);
+        g_clear_pointer(&s->ring[i].address, g_free);
+    }
+    if (!was_running) {
+        return;
+    }
+    rvg_station_reset(s->station);
+    s->sending = false;
+    qemu_purge_queued_packets(qemu_get_queue(s->nic));
+    if (s->holding) {
+        s->holding = false;
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
+    }
+}
+
+/* Ends the rings for something the guest wrote. */
+static void reims_wlan_refuse(ReimsWlanState *s, const char *why)
+{
+    if (!s->complained) {
+        s->complained = true;
+        warn_report("%s: stopped: %s", TYPE_REIMS_WLAN, why);
+    }
+    reims_wlan_drop_rings(s, RWL_STATUS_REFUSED);
+    msix_notify(PCI_DEVICE(s), 0);
+}
+
+/*
+ * How many slots the guest filled, of a ring the device takes from, or how
+ * many it left free, of one the device fills. False, with the rings ended,
+ * for an index that cannot be.
+ */
+static bool reims_wlan_count(ReimsWlanState *s, uint32_t which, uint32_t *n)
+{
+    ReimsWlanRing *r = &s->ring[which];
+    bool takes = which == RWL_RING_TRANSMIT || which == RWL_RING_REQUEST;
+    uint32_t used = takes ?
+        reims_wlan_get(r, offsetof(RwlRingState, producer)) - r->next :
+        r->next - reims_wlan_get(r, offsetof(RwlRingState, consumer));
+
+    if (used > r->slots) {
+        reims_wlan_refuse(s, "an index the ring cannot hold");
+        return false;
+    }
+    /* What the index covers is read, or written over, after it. */
+    smp_mb();
+    *n = takes ? used : r->slots - used;
+    return true;
+}
+
+/*
+ * Shows the guest the device's own index, after what it covers, and
+ * interrupts it where the guest asked for that.
+ */
+static void reims_wlan_tell(ReimsWlanState *s, uint32_t which)
+{
+    ReimsWlanRing *r = &s->ring[which];
+    bool takes = which == RWL_RING_TRANSMIT || which == RWL_RING_REQUEST;
+    uint32_t before = r->told;
+
+    if (r->next == before) {
+        return;
+    }
+    smp_wmb();
+    reims_wlan_put(r, takes ? offsetof(RwlRingState, consumer) :
+                              offsetof(RwlRingState, producer), r->next);
+    r->told = r->next;
+    /* The guest writes the index it waits past, then looks at ours. */
+    smp_mb();
+    if (rwl_passed(reims_wlan_get(r, takes ? offsetof(RwlRingState, space_at) :
+                                             offsetof(RwlRingState, wake_at)),
+                   r->next, before)) {
+        msix_notify(PCI_DEVICE(s), 0);
+    }
+}
+
+/*
+ * Asks the guest for a doorbell once it moves its index on, and counts again,
+ * as it may have moved it before it saw that. False with the rings ended.
+ */
+static bool reims_wlan_wait(ReimsWlanState *s, uint32_t which, uint32_t *n)
+{
+    ReimsWlanRing *r = &s->ring[which];
+
+    if (which == RWL_RING_TRANSMIT || which == RWL_RING_REQUEST) {
+        reims_wlan_put(r, offsetof(RwlRingState, wake_at), r->next);
+    } else {
+        /* The ring is full: its guest's index is as many slots behind. */
+        reims_wlan_put(r, offsetof(RwlRingState, space_at),
+                       r->next - r->slots);
+    }
+    smp_mb();
+    return reims_wlan_count(s, which, n);
+}
+
+/*
+ * Whether there is a slot to work: one of the *n counted, or, with those done,
+ * told of and a doorbell asked for, one that came since. False with the rings
+ * ended, too.
+ */
+static bool reims_wlan_next(ReimsWlanState *s, uint32_t which, uint32_t *n)
+{
+    if (*n) {
+        return true;
+    }
+    reims_wlan_tell(s, which);
+    return reims_wlan_wait(s, which, n) && *n;
+}
+
+/* Clears a copy of a key, though nothing reads it again. */
+static void reims_wlan_clear(uint8_t *bytes, size_t len)
+{
+    volatile uint8_t *p = bytes;
+
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+/*
+ * The four steps of the bottom half, a ring each. Each returns false once it
+ * ended the rings, and sets *more where it stopped at its budget.
+ */
+static bool reims_wlan_take_requests(ReimsWlanState *s, bool *more)
+{
+    ReimsWlanRing *r = &s->ring[RWL_RING_REQUEST];
+    uint8_t record[RWL_REQUEST_MAX];
+    uint32_t n, len, done = 0;
+
+    if (!reims_wlan_count(s, RWL_RING_REQUEST, &n)) {
+        return false;
+    }
+    while (reims_wlan_next(s, RWL_RING_REQUEST, &n)) {
+        if (done++ == REIMS_WLAN_BUDGET) {
+            *more = true;
+            break;
+        }
+        len = MIN(reims_wlan_get(r, reims_wlan_slot(r, r->next,
+                                                    offsetof(RwlSlot, length))),
+                  sizeof(record));
+        if (pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), record, len) !=
+            MEMTX_OK) {
+            reims_wlan_refuse(s, "a request's buffer is no memory");
+            return false;
+        }
+        rvg_station_request(s->station, record, len);
+        reims_wlan_clear(record, len);
+        r->next++;
+        n--;
+    }
+    if (!reims_wlan_running(s)) {
+        return false;
+    }
+    reims_wlan_tell(s, RWL_RING_REQUEST);
+    return true;
+}
+
+static void reims_wlan_sent(NetClientState *nc, ssize_t len)
+{
+    ReimsWlanState *s = qemu_get_nic_opaque(nc);
+
+    s->sending = false;
+    qemu_bh_schedule(s->work);
+}
+
+static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
+{
+    ReimsWlanRing *r = &s->ring[RWL_RING_TRANSMIT];
+    uint8_t frame[RWL_FRAME_MAX];
+    uint32_t n, len, done = 0;
+
+    if (s->sending) {
+        return true;
+    }
+    if (!reims_wlan_count(s, RWL_RING_TRANSMIT, &n)) {
+        return false;
+    }
+    while (reims_wlan_next(s, RWL_RING_TRANSMIT, &n)) {
+        if (done++ == REIMS_WLAN_BUDGET) {
+            *more = true;
+            break;
+        }
+        len = reims_wlan_get(r, reims_wlan_slot(r, r->next,
+                                                offsetof(RwlSlot, length)));
+        if (len < RWL_FRAME_MIN || len > RWL_FRAME_MAX) {
+            /* It is no frame: dropped, as a card drops it. */
+            r->next++;
+            n--;
+            continue;
+        }
+        if (pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), frame, len) !=
+            MEMTX_OK) {
+            reims_wlan_refuse(s, "a frame's buffer is no memory");
+            return false;
+        }
+        r->next++;
+        n--;
+        /* The netdev keeps a copy of one it cannot take yet. */
+        s->sending = qemu_send_packet_async(qemu_get_queue(s->nic), frame,
+                                            len, reims_wlan_sent) == 0;
+        if (!reims_wlan_running(s)) {
+            /* A netdev may answer at once, and the answer end the rings. */
+            s->sending = false;
+            return false;
+        }
+        if (s->sending) {
+            break;
+        }
+    }
+    if (!reims_wlan_running(s)) {
+        return false;
+    }
+    reims_wlan_tell(s, RWL_RING_TRANSMIT);
+    return true;
+}
+
+/*
+ * Fills the next slot of a ring the guest takes from, which has room. False,
+ * with the rings ended, where its buffer is no memory.
+ */
+static bool reims_wlan_fill(ReimsWlanState *s, uint32_t which,
+                            const uint8_t *data, uint32_t len)
+{
+    ReimsWlanRing *r = &s->ring[which];
+
+    if (pci_dma_write(PCI_DEVICE(s), reims_wlan_buffer(r), data, len) !=
+        MEMTX_OK) {
+        reims_wlan_refuse(s, "a buffer to fill is no memory");
+        return false;
+    }
+    reims_wlan_put(r, reims_wlan_slot(r, r->next, offsetof(RwlSlot, length)),
+                   len);
+    reims_wlan_put(r, reims_wlan_slot(r, r->next, offsetof(RwlSlot, flags)),
+                   0);
+    r->next++;
+    return true;
+}
+
+static bool reims_wlan_give_events(ReimsWlanState *s, bool *more)
+{
+    uint8_t event[RWL_EVENT_MAX];
+    uint32_t n, done = 0;
+    size_t len;
+
+    if (!reims_wlan_count(s, RWL_RING_EVENT, &n)) {
+        return false;
+    }
+    while (reims_wlan_next(s, RWL_RING_EVENT, &n)) {
+        if (done++ == REIMS_WLAN_BUDGET) {
+            *more = true;
+            break;
+        }
+        len = rvg_station_next_event(s->station, event, sizeof(event));
+        if (!len) {
+            break;
+        }
+        if (!reims_wlan_fill(s, RWL_RING_EVENT, event, len)) {
+            return false;
+        }
+        n--;
+    }
+    if (!reims_wlan_running(s)) {
+        return false;
+    }
+    reims_wlan_tell(s, RWL_RING_EVENT);
+    return true;
+}
+
+static bool reims_wlan_let_frames_in(ReimsWlanState *s)
+{
+    uint32_t n;
+
+    if (!s->holding) {
+        return true;
+    }
+    if (!reims_wlan_count(s, RWL_RING_RECEIVE, &n)) {
+        return false;
+    }
+    if (n) {
+        s->holding = false;
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
+    }
+    return reims_wlan_running(s);
+}
+
+static void reims_wlan_work(void *opaque)
+{
+    ReimsWlanState *s = opaque;
+    bool more = false;
+
+    /* A stopped VM's memory is left as it is; its next start runs this. */
+    if (!reims_wlan_running(s) || !runstate_is_running()) {
+        return;
+    }
+    RCU_READ_LOCK_GUARD();
+    if (reims_wlan_take_requests(s, &more) &&
+        reims_wlan_give_events(s, &more) &&
+        reims_wlan_send_frames(s, &more) &&
+        reims_wlan_let_frames_in(s) && more) {
+        qemu_bh_schedule(s->work);
+    }
+}
+
+/*
+ * A frame for the guest. One it cannot take is dropped while it has no Wi-Fi
+ * running, and held in the netdev, with 0, while its ring is full.
+ */
+static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
+                                  size_t size)
+{
+    ReimsWlanState *s = qemu_get_nic_opaque(nc);
+    uint32_t n;
+
+    if (!reims_wlan_running(s) || size < RWL_FRAME_MIN ||
+        size > RWL_FRAME_MAX) {
+        return size;
+    }
+    RCU_READ_LOCK_GUARD();
+    if (!reims_wlan_count(s, RWL_RING_RECEIVE, &n)) {
+        return size;
+    }
+    if (!n) {
+        if (!reims_wlan_wait(s, RWL_RING_RECEIVE, &n)) {
+            return size;
+        }
+        if (!n) {
+            s->holding = true;
+            return 0;
+        }
+    }
+    if (reims_wlan_fill(s, RWL_RING_RECEIVE, buf, size)) {
+        reims_wlan_tell(s, RWL_RING_RECEIVE);
+    }
+    return size;
+}
+
+static NetClientInfo reims_wlan_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .receive = reims_wlan_receive,
+};
+
+/*
+ * Maps the ring the guest describes and takes its slots' addresses; the
+ * reason where it is none the device takes.
+ */
+static const char *reims_wlan_map_ring(ReimsWlanState *s, uint32_t which,
+                                       const RwlRing *described)
+{
+    static const uint32_t least[RWL_RINGS] = {
+        [RWL_RING_TRANSMIT] = RWL_FRAME_MAX,
+        [RWL_RING_RECEIVE] = RWL_FRAME_MAX,
+        [RWL_RING_REQUEST] = RWL_REQUEST_MAX,
+        [RWL_RING_EVENT] = RWL_EVENT_MAX,
+    };
+    ReimsWlanRing *r = &s->ring[which];
+    uint64_t address = le64_to_cpu(described->address);
+    uint32_t i;
+    hwaddr len;
+
+    r->slots = le32_to_cpu(described->slots);
+    r->slot_size = le32_to_cpu(described->slot_size);
+    r->next = r->told = 0;
+    if (r->slots < RWL_SLOTS_MIN || r->slots > RWL_SLOTS_MAX ||
+        !is_power_of_2(r->slots)) {
+        return "a ring's count of slots";
+    }
+    if (r->slot_size < least[which] || r->slot_size > RWL_SLOT_SIZE_MAX) {
+        return "a ring's slot size";
+    }
+    len = sizeof(RwlRingState) + r->slots * sizeof(RwlSlot);
+    if (address % RWL_RING_ALIGN || address > UINT64_MAX - len) {
+        return "a ring's address";
+    }
+    if (address_space_cache_init(&r->cache,
+                                 pci_get_address_space(PCI_DEVICE(s)), address,
+                                 len, true) != len) {
+        return "a ring that is no run of memory";
+    }
+    r->address = g_new(uint64_t, r->slots);
+    for (i = 0; i < r->slots; i++) {
+        hwaddr at = reims_wlan_slot(r, i, offsetof(RwlSlot, address));
+
+        r->address[i] =
+            address_space_ldq_le_cached(&r->cache, at, MEMTXATTRS_UNSPECIFIED,
+                                        NULL);
+        if (r->address[i] > UINT64_MAX - r->slot_size) {
+            return "a slot's address";
+        }
+    }
+    return NULL;
+}
+
+static void reims_wlan_start(ReimsWlanState *s)
+{
+    dma_addr_t at = (uint64_t)s->config_hi << 32 | s->config_lo;
+    const char *why = NULL;
+    RwlConfig c;
+    uint32_t i;
+
+    reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+    if (pci_dma_read(PCI_DEVICE(s), at, &c, sizeof(c)) != MEMTX_OK) {
+        why = "a description that is no memory";
+    } else if (le32_to_cpu(c.version) != RWL_VERSION ||
+               le32_to_cpu(c.rings) != RWL_RINGS) {
+        why = "a description of another version";
+    }
+    RCU_READ_LOCK_GUARD();
+    for (i = 0; !why && i < RWL_RINGS; i++) {
+        why = reims_wlan_map_ring(s, i, &c.ring[i]);
+    }
+    if (why) {
+        reims_wlan_refuse(s, why);
+        return;
+    }
+    s->status = RWL_STATUS_RUNNING;
+    /* It looks at each ring once, and asks for the doorbells it needs. */
+    qemu_bh_schedule(s->work);
+}
+
+static uint64_t reims_wlan_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ReimsWlanState *s = opaque;
+
+    switch (addr) {
+    case RWL_REG_MAGIC:
+        return RWL_MAGIC;
+    case RWL_REG_VERSION:
+        return RWL_VERSION;
+    case RWL_REG_ADDRESS_LO:
+        return ldl_le_p(s->conf.macaddr.a);
+    case RWL_REG_ADDRESS_HI:
+        return lduw_le_p(s->conf.macaddr.a + 4);
+    case RWL_REG_STATUS:
+        return s->status;
+    case RWL_REG_CONFIG_LO:
+        return s->config_lo;
+    case RWL_REG_CONFIG_HI:
+        return s->config_hi;
+    default:
+        return 0;
+    }
+}
+
+static void reims_wlan_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size)
+{
+    ReimsWlanState *s = opaque;
+
+    switch (addr) {
+    case RWL_REG_CONFIG_LO:
+        s->config_lo = value;
+        break;
+    case RWL_REG_CONFIG_HI:
+        s->config_hi = value;
+        break;
+    case RWL_REG_CONTROL:
+        if (value == RWL_CONTROL_START) {
+            reims_wlan_start(s);
+        } else if (value == RWL_CONTROL_STOP) {
+            reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+        }
+        break;
+    case RWL_REG_DOORBELL:
+        /* The bottom half looks at every ring, whichever bit is set. */
+        qemu_bh_schedule(s->work);
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps reims_wlan_ops = {
+    .read = reims_wlan_read,
+    .write = reims_wlan_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/*
+ * A guest that turns the device's bus mastering off, as firmware and a
+ * restarting kernel do, takes its memory back: the rings end with it.
+ */
+static void reims_wlan_config_write(PCIDevice *dev, uint32_t addr,
+                                    uint32_t value, int len)
+{
+    ReimsWlanState *s = REIMS_WLAN(dev);
+
+    pci_default_write_config(dev, addr, value, len);
+    if (reims_wlan_running(s) &&
+        !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MASTER)) {
+        reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+    }
+}
+
+/* The library's wake: on any thread, and with no lock of QEMU's. */
+static void reims_wlan_wake(void *ctx)
+{
+    ReimsWlanState *s = ctx;
+
+    qemu_bh_schedule(s->work);
+}
+
+static void reims_wlan_vm_state(void *opaque, bool running, RunState state)
+{
+    ReimsWlanState *s = opaque;
+
+    if (running) {
+        qemu_bh_schedule(s->work);
+    }
+}
+
+static bool reims_wlan_get_running(Object *obj, Error **errp)
+{
+    return reims_wlan_running(REIMS_WLAN(obj));
+}
+
+/* What x-station says goes to the station, or to realize to give it. */
+static void reims_wlan_set_station(Object *obj, const char *value,
+                                   Error **errp)
+{
+    ReimsWlanState *s = REIMS_WLAN(obj);
+
+    if (!s->station) {
+        g_free(s->networks);
+        s->networks = g_strdup(value);
+    } else if (rvg_station_command(s->station, value) != RVG_OK) {
+        error_setg(errp, "%s: x-station: no command of the made-up radio's",
+                   TYPE_REIMS_WLAN);
+    }
+}
+
+static void reims_wlan_exit(PCIDevice *dev)
+{
+    ReimsWlanState *s = REIMS_WLAN(dev);
+
+    if (s->nic) {
+        reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+        qemu_del_nic(s->nic);
+        s->nic = NULL;
+    }
+    if (s->vm_state) {
+        qemu_del_vm_change_state_handler(s->vm_state);
+        s->vm_state = NULL;
+    }
+    /* No wake comes once the station is gone, so the bottom half goes last. */
+    rvg_station_release(s->station);
+    s->station = NULL;
+    if (s->work) {
+        qemu_bh_delete(s->work);
+        s->work = NULL;
+    }
+    if (msix_present(dev)) {
+        msix_uninit(dev, &s->bar, &s->bar);
+    }
+    if (pci_is_express(dev)) {
+        pcie_cap_exit(dev);
+    }
+}
+
+static void reims_wlan_realize(PCIDevice *dev, Error **errp)
+{
+    ReimsWlanState *s = REIMS_WLAN(dev);
+    DeviceState *qdev = DEVICE(dev);
+    RvgStationCallbacks callbacks = {
+        .struct_size = sizeof(callbacks),
+        .ctx = s,
+        .wake = reims_wlan_wake,
+    };
+    RvgStationConfig c = {
+        .struct_size = sizeof(c),
+        .radio = RVG_STATION_RADIO_MADE_UP,
+        .callbacks = &callbacks,
+    };
+    RvgStatus status;
+    int i;
+
+    if (!s->networks) {
+        error_setg(errp, "%s: the host's own Wi-Fi is not carried yet: "
+                   "x-station names made-up networks", TYPE_REIMS_WLAN);
+        return;
+    }
+    if (is_multicast_ether_addr(s->conf.macaddr.a)) {
+        error_setg(errp, "%s: mac is a group address", TYPE_REIMS_WLAN);
+        return;
+    }
+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    for (i = 0; i < RWL_RINGS; i++) {
+        address_space_cache_init_empty(&s->ring[i].cache);
+    }
+
+    memory_region_init(&s->bar, OBJECT(s), "reims-wlan", RWL_BAR_SIZE);
+    memory_region_init_io(&s->registers, OBJECT(s), &reims_wlan_ops, s,
+                          "reims-wlan-registers", RWL_MSIX_TABLE);
+    memory_region_add_subregion(&s->bar, 0, &s->registers);
+    if (msix_init(dev, 1, &s->bar, REIMS_WLAN_BAR, RWL_MSIX_TABLE, &s->bar,
+                  REIMS_WLAN_BAR, RWL_MSIX_PENDING, 0, errp) < 0) {
+        return;
+    }
+    msix_vector_use(dev, 0);
+    pci_register_bar(dev, REIMS_WLAN_BAR, PCI_BASE_ADDRESS_SPACE_MEMORY,
+                     &s->bar);
+    if (!pci_bus_is_express(pci_get_bus(dev))) {
+        dev->cap_present &= ~QEMU_PCI_CAP_EXPRESS;
+    } else if (pcie_endpoint_cap_init(dev, REIMS_WLAN_EXP_OFFSET) < 0) {
+        error_setg(errp, "%s: the PCIe capability", TYPE_REIMS_WLAN);
+        dev->cap_present &= ~QEMU_PCI_CAP_EXPRESS;
+        goto fail;
+    }
+
+    s->work = qemu_bh_new_guarded(reims_wlan_work, s,
+                                  &qdev->mem_reentrancy_guard);
+    status = rvg_station_create(&c, &s->station);
+    if (status != RVG_OK) {
+        error_setg(errp, "%s: rvg_station_create: %s", TYPE_REIMS_WLAN,
+                   rvg_status_message(status));
+        goto fail;
+    }
+    if (rvg_station_command(s->station, s->networks) != RVG_OK) {
+        error_setg(errp, "%s: x-station: no command of the made-up radio's",
+                   TYPE_REIMS_WLAN);
+        goto fail;
+    }
+    s->nic = qemu_new_nic(&reims_wlan_net_info, &s->conf,
+                          object_get_typename(OBJECT(s)), qdev->id,
+                          &qdev->mem_reentrancy_guard, s);
+    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+    s->vm_state = qemu_add_vm_change_state_handler(reims_wlan_vm_state, s);
+    return;
+
+fail:
+    reims_wlan_exit(dev);
+}
+
+static void reims_wlan_reset(Object *obj, ResetType type)
+{
+    ReimsWlanState *s = REIMS_WLAN(obj);
+
+    reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+    s->config_lo = 0;
+    s->config_hi = 0;
+}
+
+static const VMStateDescription vmstate_reims_wlan = {
+    .name = TYPE_REIMS_WLAN,
+    .unmigratable = 1,
+};
+
+static const Property reims_wlan_properties[] = {
+    DEFINE_NIC_PROPERTIES(ReimsWlanState, conf),
+};
+
+static void reims_wlan_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *pci = PCI_DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+
+    rc->phases.hold = reims_wlan_reset;
+    dc->desc = "reims-vgpu Wi-Fi";
+    dc->vmsd = &vmstate_reims_wlan;
+    dc->hotpluggable = false;
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+    device_class_set_props(dc, reims_wlan_properties);
+    object_class_property_add_bool(klass, "running", reims_wlan_get_running,
+                                   NULL);
+    object_class_property_add_str(klass, "x-station", NULL,
+                                  reims_wlan_set_station);
+
+    pci->vendor_id = RWL_PCI_VENDOR_ID;
+    pci->device_id = RWL_PCI_DEVICE_ID;
+    pci->class_id = RWL_PCI_CLASS >> 8;
+    pci->revision = RWL_VERSION;
+    pci->realize = reims_wlan_realize;
+    pci->exit = reims_wlan_exit;
+    pci->config_write = reims_wlan_config_write;
+}
+
+/* As reims-wlan-pci: PCI Express from its start, kept only on a PCIe bus. */
+static void reims_wlan_instance_init(Object *obj)
+{
+    PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
+}
+
+static void reims_wlan_instance_finalize(Object *obj)
+{
+    g_free(REIMS_WLAN(obj)->networks);
+}
+
+static const TypeInfo reims_wlan_types[] = {
+    {
+        .name              = TYPE_REIMS_WLAN,
+        .parent            = TYPE_PCI_DEVICE,
+        .instance_size     = sizeof(ReimsWlanState),
+        .instance_init     = reims_wlan_instance_init,
+        .instance_finalize = reims_wlan_instance_finalize,
+        .class_init        = reims_wlan_class_init,
+        .interfaces = (const InterfaceInfo[]) {
+            { INTERFACE_PCIE_DEVICE },
+            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+            { },
+        },
+    },
+};
+DEFINE_TYPES(reims_wlan_types)

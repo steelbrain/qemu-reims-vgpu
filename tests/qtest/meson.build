@@ -95,6 +95,7 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['virtio-pci-caps-test'] : []) +       \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN_PCI') ? ['reims-wlan-pci-test'] : []) +    \
+  (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_REIMS_BT_UART') ? ['reims-bt-uart-test'] : []) +      \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
@@ -470,6 +471,12 @@ qtests = {
   'vmgenid-test': files('boot-sector.c', 'acpi-utils.c'),
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
 }
+
+if reims_vgpu.found()
+  # The device's wire header, from the library's package; nothing is linked.
+  qtests += {'reims-wlan-test': [reims_vgpu.partial_dependency(compile_args: true,
+                                                               includes: true)]}
+endif
 
 if vnc.found()
   gvnc = dependency('gvnc-1.0', method: 'pkg-config', required: false)

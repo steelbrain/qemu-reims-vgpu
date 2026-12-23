@@ -167,3 +167,8 @@ config REIMS_WLAN_PCI
     bool
     depends on REIMS_GRAPHICS && PCI && MSI_NONBROKEN
     default y if PCI_DEVICES
+
+config REIMS_WLAN
+    bool
+    depends on REIMS_GRAPHICS && PCI && MSI_NONBROKEN
+    default y if PCI_DEVICES
