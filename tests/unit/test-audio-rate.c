@@ -192,6 +192,85 @@ static void test_trim_midway(void)
 }
 
 /*
+ * The trim's own steps in the middle of a sound: every 2 s the rate changes by
+ * 1, 8 or 16 Hz, up and down, while the converter is called with odd lengths of
+ * input and of room for its output, as a buffer's end and a guest's periods cut
+ * them. The output stays on the input's curve through every change, for one
+ * tone and for two, and comes out as 16 bits within two steps of it.
+ */
+static void test_trim_steps(void)
+{
+    static const int offset[] = { 1, 9, 25, 9, 8, 0, -1, -9, -25, -9, -8, 0 };
+    static const int outrate[] = { 44100, 48000 };
+    /* Pieces of input and of room: the converter stops at either's end. */
+    static const size_t give[] = { 1, 977, 64, 63, 4096, 3, 441, 65 };
+    static const size_t room[] = { 851, 1, 63, 2047, 5, 4097, 479 };
+    const size_t total = 48000 * 2 * ARRAY_SIZE(offset);
+    size_t r, i;
+    int two;
+
+    st_rate_prepare_trim();
+    for (r = 0; r < ARRAY_SIZE(outrate); r++) {
+        for (two = 0; two < 2; two++) {
+            g_autofree struct st_sample *in = tone(48000, total);
+            g_autofree struct st_sample *out = g_new(struct st_sample, 4097);
+            g_autofree int16_t *s16 = g_new(int16_t, 2 * 4097);
+            double pos = 0, inc = 1, worst = 0, worst16 = 0, gain = 1;
+            size_t taken = 0, call = 0, k = 0;
+            void *rate = st_rate_start(48000, outrate[r]);
+
+            if (two) {
+                gain = 0.5;
+                for (i = 0; i < total; i++) {
+                    in[i].l = in[i].l / 2 + AMPLITUDE / 2 *
+                              sin(2 * M_PI * 7919 * i / 48000);
+                    in[i].r = -in[i].l;
+                }
+            }
+            while (taken < total) {
+                size_t isamp = MIN(give[call % ARRAY_SIZE(give)],
+                                   total - taken);
+                size_t osamp = room[call % ARRAY_SIZE(room)];
+
+                if (taken >= 48000 * 2 * k) {
+                    int64_t mhz = (outrate[r] - offset[k++]) * 1000LL;
+
+                    st_rate_set_out_mhz(rate, 48000, mhz);
+                    inc = (double)((48000ULL << 32) * 1000 /
+                                   (uint64_t)mhz) / 4294967296.0;
+                }
+                st_rate_flow(rate, in + taken, out, &isamp, &osamp);
+                taken += isamp;
+                call++;
+                mixeng_clip[1][1][0][1](s16, out, osamp);
+                for (i = 0; i < osamp; i++, pos += inc) {
+                    double at = gain * sin(2 * M_PI * TONE_HZ *
+                                           (pos - DELAY) / 48000);
+
+                    if (two) {
+                        at += 0.5 * sin(2 * M_PI * 7919 * (pos - DELAY) /
+                                        48000);
+                    }
+                    if (pos < TAPS) {
+                        continue;
+                    }
+                    worst = MAX(worst, fabs(out[i].l / AMPLITUDE - at));
+                    worst = MAX(worst, fabs(out[i].r / AMPLITUDE + at));
+                    worst16 = MAX(worst16, fabs(s16[2 * i] - at * 16384));
+                }
+            }
+            g_test_message("48000 to %d Hz, %s: %.1f dB off, %.2f steps of 16 "
+                           "bits", outrate[r], two ? "two tones" : "a tone",
+                           20 * log10(worst), worst16);
+            g_assert_cmpuint(k, ==, ARRAY_SIZE(offset));
+            g_assert_cmpfloat(worst, <, 0.0001);
+            g_assert_cmpfloat(worst16, <, 2);
+            st_rate_stop(rate);
+        }
+    }
+}
+
+/*
  * The part of @out's frames, @n of them, a second's, that is the tone of @hz,
  * as its level against AMPLITUDE in dB, and what is not, in dB of the tone.
  */
@@ -630,6 +709,7 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/rate/trim-equal-rates", test_trim_equal_rates);
     g_test_add_func("/audio/rate/untrimmed-copies", test_untrimmed_copies);
     g_test_add_func("/audio/rate/trim-midway", test_trim_midway);
+    g_test_add_func("/audio/rate/trim-steps", test_trim_steps);
     g_test_add_func("/audio/rate/tones", test_tones);
     g_test_add_func("/audio/rate/over-full-scale", test_over_full_scale);
     g_test_add_func("/audio/mixeng/cut-formats", test_cut_formats);
