@@ -419,6 +419,16 @@ typedef struct BDRVQcow2State {
     uint64_t held_clusters[256];
     int nb_held_clusters;
 
+    /*
+     * The old clusters of copied writes whose refcounts are still to drop
+     * (qcow2_drop_replaced_clusters()), by their offsets. The L2 tables that
+     * no longer refer to the first nb_replaced_written were written by the
+     * time bs->file->bs->write_gen was replaced_written_gen.
+     */
+    GArray *replaced;
+    guint nb_replaced_written;
+    unsigned int replaced_written_gen;
+
     /* Backing file path and format as stored in the image (this is not the
      * effective path/format, which may be the result of a runtime option
      * override) */
@@ -909,6 +919,11 @@ qcow2_update_snapshot_refcount(BlockDriverState *bs, int64_t l1_table_offset,
                                int l1_size, int addend);
 
 int GRAPH_RDLOCK qcow2_flush_caches(BlockDriverState *bs);
+void GRAPH_RDLOCK
+qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry);
+void GRAPH_RDLOCK qcow2_drop_replaced_clusters(BlockDriverState *bs);
+int GRAPH_RDLOCK qcow2_drop_all_replaced_clusters(BlockDriverState *bs);
+
 int GRAPH_RDLOCK qcow2_write_caches(BlockDriverState *bs);
 int coroutine_fn qcow2_check_refcounts(BlockDriverState *bs, BdrvCheckResult *res,
                                        BdrvCheckMode fix);

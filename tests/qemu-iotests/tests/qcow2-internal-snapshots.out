@@ -104,4 +104,19 @@ Error: Device 'disk0' is writable but does not support snapshots
 (qemu) quit
 
 QEMU_PROG: 'preconfig' and 'loadvm' options are mutually exclusive
+
+=== Load and delete a snapshot whose clusters were just replaced ===
+
+QEMU X.Y.Z monitor - type 'help' for more information
+(qemu) qemu-io disk0 "write -P0x44 0 512k"
+wrote 524288/524288 bytes at offset 0
+512 KiB, X ops; XX:XX:XX.X (XXX YYY/sec and XXX ops/sec)
+(qemu) loadvm snap0
+(qemu) delvm snap0
+(qemu) qemu-io disk0 "read -P0x11 0 1M"
+read 1048576/1048576 bytes at offset 0
+1 MiB, X ops; XX:XX:XX.X (XXX YYY/sec and XXX ops/sec)
+(qemu) quit
+
+No errors were found on the image.
 *** done

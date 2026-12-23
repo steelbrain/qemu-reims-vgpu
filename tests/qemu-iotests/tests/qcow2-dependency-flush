@@ -623,6 +623,98 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'before the L2 table was on the disk; each kill read old or new '
             'data, and the closed image leaked nothing', **counts)
 
+    def start_shared(self, nb):
+        """The guest offsets of nb clusters that an internal snapshot shares
+        and that hold OLD. The first write after the snapshot copies the L2
+        table, with flushes of its own: it is in the base already."""
+        shared = [(16 + i) * CLUSTER for i in range(nb)]
+        qemu_io('-f', 'qcow2', '-c',
+                f'write -P {OLD} {shared[0]} {nb * CLUSTER}', img)
+        qemu_img('snapshot', '-c', 'snap', img)
+        qemu_io('-f', 'qcow2', '-c', f'write -P {NEW2} {8 * CLUSTER} 4096',
+                img)
+        shutil.copyfile(img, base)
+        return shared
+
+    def check_shared(self, shared):
+        """No crash leaves a cluster with fewer uses than tables that refer to
+        it, at an L2 table's write or at a refcount block's; the closed image
+        leaked nothing, and the snapshot reads as it was taken."""
+        points, entries, _ = self.check_crashes(
+            [(at, CLUSTER, (OLD, NEW)) for at in shared])
+        with open(base, 'rb') as f:
+            base_bytes = f.read()
+        blocks = 0
+        for i, keep in crash_images(entries, refblock_ranges(img)):
+            blocks += 1
+            with open(recon, 'wb') as f:
+                f.write(build(base_bytes, entries, keep))
+            res = qemu_img_check('-f', 'qcow2', recon)
+            self.assertEqual(res.get('corruptions', 0), 0,
+                             f'crash at log entry {i}: {res}')
+        self.assertGreater(blocks, 0)
+        res = qemu_img_check('-f', 'qcow2', img)
+        self.assertEqual(res.get('leaks', 0), 0, res)
+        qemu_img('convert', '-l', 'snap', '-f', 'qcow2', '-O', 'raw', img,
+                 recon_raw)
+        with open(recon_raw, 'rb') as f:
+            f.seek(shared[0])
+            self.assertEqual(set(f.read(len(shared) * CLUSTER)), {OLD})
+        return entries, dict(crash_points=points, refblock_points=blocks,
+                             log_entries=len(entries))
+
+    def test_writes_after_snapshot(self):
+        # Each write to a cluster an internal snapshot shares takes a new
+        # cluster and drops a use of the old one.
+        count = 8
+        shared = self.start_shared(2 * count)
+        writes = [f'write -P {NEW} {at} {CLUSTER}' for at in shared]
+        self.run_io(*writes[:count], 'flush', *writes[count:], 'flush')
+        entries, counts = self.check_shared(shared)
+
+        data = [i for i, e in enumerate(entries)
+                if e[3] == bytes([NEW]) * CLUSTER]
+        self.assertEqual(len(data), 2 * count)
+        for half in (data[:count], data[count:]):
+            self.assertFalse(any(e[2] & LOG_FLUSH
+                                 for e in entries[half[0]:half[-1]]),
+                             'a flush between two writes')
+        say('writes_after_snapshot',
+            'writes to clusters a snapshot shares flushed nothing between '
+            'them; no crash point left a refcount too low, and the closed '
+            'image leaked nothing', **counts)
+
+    def test_writes_after_snapshot_failed_flush(self):
+        # The flush after the L2 write fails, so the next one may not drop
+        # the old clusters' uses yet: the disk may still lack that write.
+        shared = self.start_shared(8)
+        with open(blkdebug_conf, 'w', encoding='utf-8') as f:
+            f.write('[inject-error]\nevent = "flush_to_disk"\n'
+                    'iotype = "flush"\nerrno = "5"\nonce = "on"\n')
+        proc = self.run_io(*[f'write -P {NEW} {at} {CLUSTER}'
+                             for at in shared],
+                           'flush', 'flush', blkdebug=True, check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        _, counts = self.check_shared(shared)
+        say('writes_after_snapshot_failed_flush',
+            'the flush after the L2 write failed with EIO; no crash point '
+            'left a refcount too low, and the closed image leaked nothing',
+            **counts)
+
+    def test_writes_after_snapshot_unflushed(self):
+        # No flush after the writes but those of the close, or of a reopen
+        # read only, which can write no refcount later.
+        shared = self.start_shared(8)
+        for at, then in (shared[0], []), (shared[4], ['-c', 'reopen -r']):
+            qemu_io('-f', 'qcow2', '-c',
+                    f'write -P {NEW} {at} {4 * CLUSTER}', *then, img)
+            res = qemu_img_check('-f', 'qcow2', img)
+            self.assertEqual(res.get('corruptions', 0), 0, res)
+            self.assertEqual(res.get('leaks', 0), 0, res)
+        say('writes_after_snapshot_unflushed',
+            'closed right after the writes, and closed after a reopen read '
+            'only: nothing leaked')
+
     def inject(self, event, iotype, cmds, expect, target, rounds, writes):
         """Fails, once, the request blkdebug's rule names, checks that it
         failed, and returns the evidence: qemu-io's exit status after its

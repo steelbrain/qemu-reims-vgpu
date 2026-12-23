@@ -10,8 +10,11 @@ abort_before_flush: killed by SIGABRT after its write reached the file, with no 
 .new_cluster: its refcount block, a flush, then its L2 entry; each crash point read zeros or new data
 .unflagged_cluster_replaced: no write landed in a replaced cluster whose entry lacked its flag before the L2 table was on the disk; each kill read old or new data, and the closed image leaked nothing
 .write_during_unlocked_flush: a write linked while the lock was dropped raised the dependency again, and flush-to-os flushed once more; each crash point read zeros or new data
+.writes_after_snapshot: writes to clusters a snapshot shares flushed nothing between them; no crash point left a refcount too low, and the closed image leaked nothing
+.writes_after_snapshot_failed_flush: the flush after the L2 write failed with EIO; no crash point left a refcount too low, and the closed image leaked nothing
+.writes_after_snapshot_unflushed: closed right after the writes, and closed after a reopen read only: nothing leaked
 .
 ----------------------------------------------------------------------
-Ran 12 tests
+Ran 15 tests
 
 OK

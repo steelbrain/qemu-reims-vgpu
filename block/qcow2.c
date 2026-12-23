@@ -1713,6 +1713,7 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
 
     QLIST_INIT(&s->cluster_allocs);
     QTAILQ_INIT(&s->discards);
+    s->replaced = g_array_new(false, false, sizeof(uint64_t));
 
     /* read qcow2 extensions */
     if (qcow2_read_extensions(bs, header.header_length, ext_end, NULL,
@@ -1989,6 +1990,7 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
     return ret;
 
  fail:
+    g_clear_pointer(&s->replaced, g_array_unref);
     g_free(s->image_data_file);
     if (open_data_file && has_data_file(bs)) {
         bdrv_graph_co_rdunlock();
@@ -2882,6 +2884,9 @@ static int GRAPH_RDLOCK qcow2_inactivate(BlockDriverState *bs)
 
     ret = qcow2_free_held_clusters(bs);
     if (!ret) {
+        ret = qcow2_drop_all_replaced_clusters(bs);
+    }
+    if (!ret) {
         ret = qcow2_cache_flush(bs, s->l2_table_cache);
     }
     if (ret) {
@@ -2923,6 +2928,7 @@ qcow2_do_close(BlockDriverState *bs, bool close_data_file)
     cache_clean_timer_del_and_wait(bs);
     qcow2_cache_destroy(s->l2_table_cache);
     qcow2_cache_destroy(s->refcount_block_cache);
+    g_clear_pointer(&s->replaced, g_array_unref);
 
     qcrypto_block_free(s->crypto);
     s->crypto = NULL;
@@ -5082,6 +5088,10 @@ static int GRAPH_RDLOCK make_completely_empty(BlockDriverState *bs)
     /* Every refcount goes, those of the held clusters too */
     s->nb_held_clusters = 0;
 
+    /* Every refcount goes, those that wait to drop too */
+    g_array_set_size(s->replaced, 0);
+    s->nb_replaced_written = 0;
+
     /* Refcounts will be broken utterly */
     ret = qcow2_mark_dirty(bs);
     if (ret < 0) {
@@ -5290,6 +5300,7 @@ static coroutine_fn GRAPH_RDLOCK int qcow2_co_flush_to_os(BlockDriverState *bs)
         Qcow2DepState state;
 
         qemu_co_mutex_lock(&s->lock);
+        qcow2_drop_replaced_clusters(bs);
         state = qcow2_cache_dependency_state(bs, s->l2_table_cache);
         trace_qcow2_flush_to_os_round(qemu_coroutine_self(), round, state);
         if (state != QCOW2_DEP_FLUSH || round == QCOW2_FLUSH_UNLOCKED_ROUNDS) {

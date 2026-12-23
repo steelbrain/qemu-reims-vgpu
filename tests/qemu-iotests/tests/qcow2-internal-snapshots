@@ -163,6 +163,21 @@ _qemu -loadvm snap0 -incoming defer
 echo
 _qemu -loadvm snap0 -preconfig
 
+echo
+echo "=== Load and delete a snapshot whose clusters were just replaced ==="
+echo
+
+{
+    echo 'qemu-io disk0 "write -P0x44 0 512k"'
+    echo "loadvm snap0"
+    echo "delvm snap0"
+    echo 'qemu-io disk0 "read -P0x11 0 1M"'
+    echo "quit"
+} | _qemu
+
+echo
+_check_test_img
+
 # success, all done
 echo "*** done"
 rm -f $seq.full
