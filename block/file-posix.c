@@ -658,7 +658,8 @@ static int raw_claim_device(const char *filename, Error **errp)
 
     if (fd < 0 && errno == EBUSY) {
         error_setg(errp, "The host is using '%s' or a partition of it: it is "
-                   "mounted, swap, or part of another device", filename);
+                   "mounted, swap, part of another device, or another "
+                   "program's alone", filename);
     } else if (fd < 0) {
         error_setg_errno(errp, errno, "Could not claim '%s'", filename);
     }

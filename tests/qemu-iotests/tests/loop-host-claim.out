@@ -9,5 +9,5 @@ while a VM has it: not mounted
 after the VM ended: mounted
 
 === The host has it mounted ===
-The host is using 'LOOPDEV' or a partition of it: it is mounted, swap, or part of another device
+The host is using 'LOOPDEV' or a partition of it: it is mounted, swap, part of another device, or another program's alone
 *** done
