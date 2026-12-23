@@ -29,6 +29,12 @@
  * VM runs again; only frames for the guest are written as the netdev hands
  * them over. What one run of it does is bounded.
  *
+ * Where a buffer is and where an interrupt goes are the guest's to say, and a
+ * write to either can land in configuration space, which the device answers at
+ * once: with its bus mastering off the rings end, and with its slot's power
+ * off the whole device does. So nothing here goes by a ring after an interrupt
+ * or a transfer before it has seen that the device still runs.
+ *
  * The property `running` (qom-get) says whether the guest's driver has the
  * device started, which is when macOS has its Wi-Fi: until then, and while it
  * is on no network, the guest needs another network card. `wired` names that
@@ -163,22 +169,33 @@ struct ReimsWlanState {
     bool sending;
     /* The netdev holds frames back until the guest has room for them. */
     bool holding;
+    /* The netdev is handing a frame over, and is not to lose its NIC in it. */
+    bool receiving;
     /* The log has said once why the rings ended. */
     bool complained;
 };
 
-/* A 32-bit field of a ring, by its offset. */
+/* A 32-bit field of a ring, by its offset; 0 where the ring has ended. */
 static uint32_t reims_wlan_get(ReimsWlanRing *r, hwaddr at)
 {
+    if (!r->address) {
+        return 0;
+    }
     return address_space_ldl_le_cached(&r->cache, at, MEMTXATTRS_UNSPECIFIED,
                                        NULL);
 }
 
 static void reims_wlan_put(ReimsWlanRing *r, hwaddr at, uint32_t value)
 {
+    if (!r->address) {
+        return;
+    }
     address_space_stl_le_cached(&r->cache, at, value, MEMTXATTRS_UNSPECIFIED,
                                 NULL);
-    address_space_cache_invalidate(&r->cache, at, sizeof(value));
+    /* A ring that is no memory can be registers, whose write may end it. */
+    if (r->address) {
+        address_space_cache_invalidate(&r->cache, at, sizeof(value));
+    }
 }
 
 /* Where a field of the slot of an index is. */
@@ -227,6 +244,8 @@ static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
     reims_wlan_follow_address(s);
     for (i = 0; i < RWL_RINGS; i++) {
         address_space_cache_destroy(&s->ring[i].cache);
+        /* That leaves the pointer to the guest's memory set. */
+        s->ring[i].cache = (MemoryRegionCache) { };
         g_clear_pointer(&s->ring[i].address, g_free);
     }
     if (!was_running) {
@@ -258,8 +277,8 @@ static void reims_wlan_refuse(ReimsWlanState *s, const char *why)
 
 /*
  * How many slots the guest filled, of a ring the device takes from, or how
- * many it left free, of one the device fills. False, with the rings ended,
- * for an index that cannot be.
+ * many it left free, of one the device fills. False where the rings have
+ * ended, as they do for an index that cannot be.
  */
 static bool reims_wlan_count(ReimsWlanState *s, uint32_t which, uint32_t *n)
 {
@@ -269,6 +288,9 @@ static bool reims_wlan_count(ReimsWlanState *s, uint32_t which, uint32_t *n)
         reims_wlan_get(r, offsetof(RwlRingState, producer)) - r->next :
         r->next - reims_wlan_get(r, offsetof(RwlRingState, consumer));
 
+    if (!reims_wlan_running(s)) {
+        return false;
+    }
     if (used > r->slots) {
         reims_wlan_refuse(s, "an index the ring cannot hold");
         return false;
@@ -281,7 +303,8 @@ static bool reims_wlan_count(ReimsWlanState *s, uint32_t which, uint32_t *n)
 
 /*
  * Shows the guest the device's own index, after what it covers, and
- * interrupts it where the guest asked for that.
+ * interrupts it where the guest asked for that. The rings may have ended after
+ * it.
  */
 static void reims_wlan_tell(ReimsWlanState *s, uint32_t which)
 {
@@ -295,6 +318,9 @@ static void reims_wlan_tell(ReimsWlanState *s, uint32_t which)
     smp_wmb();
     reims_wlan_put(r, takes ? offsetof(RwlRingState, consumer) :
                               offsetof(RwlRingState, producer), r->next);
+    if (!reims_wlan_running(s)) {
+        return;
+    }
     r->told = r->next;
     /* The guest writes the index it waits past, then looks at ours. */
     smp_mb();
@@ -335,7 +361,7 @@ static bool reims_wlan_next(ReimsWlanState *s, uint32_t which, uint32_t *n)
         return true;
     }
     reims_wlan_tell(s, which);
-    return reims_wlan_wait(s, which, n) && *n;
+    return reims_wlan_running(s) && reims_wlan_wait(s, which, n) && *n;
 }
 
 /* Clears a copy of a key, though nothing reads it again. */
@@ -357,6 +383,7 @@ static bool reims_wlan_take_requests(ReimsWlanState *s, bool *more)
     ReimsWlanRing *r = &s->ring[RWL_RING_REQUEST];
     uint8_t record[RWL_REQUEST_MAX];
     uint32_t n, len, done = 0;
+    MemTxResult result;
 
     if (!reims_wlan_count(s, RWL_RING_REQUEST, &n)) {
         return false;
@@ -369,11 +396,14 @@ static bool reims_wlan_take_requests(ReimsWlanState *s, bool *more)
         len = MIN(reims_wlan_get(r, reims_wlan_slot(r, r->next,
                                                     offsetof(RwlSlot, length))),
                   sizeof(record));
-        if (pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), record, len) !=
-            MEMTX_OK) {
+        result = pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), record,
+                              len);
+        if (result != MEMTX_OK || !reims_wlan_running(s)) {
             /* It may have read a part. */
             reims_wlan_clear(record, len);
-            reims_wlan_refuse(s, "a request's buffer is no memory");
+            if (reims_wlan_running(s)) {
+                reims_wlan_refuse(s, "a request's buffer is no memory");
+            }
             return false;
         }
         rvg_station_request(s->station, record, len);
@@ -385,7 +415,7 @@ static bool reims_wlan_take_requests(ReimsWlanState *s, bool *more)
         return false;
     }
     reims_wlan_tell(s, RWL_RING_REQUEST);
-    return true;
+    return reims_wlan_running(s);
 }
 
 static void reims_wlan_sent(NetClientState *nc, ssize_t len)
@@ -525,6 +555,7 @@ static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
     ReimsWlanRing *r = &s->ring[RWL_RING_TRANSMIT];
     uint8_t frame[RWL_FRAME_MAX];
     uint32_t n, len, done = 0;
+    MemTxResult result;
 
     if (s->sending) {
         return true;
@@ -545,8 +576,11 @@ static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
             n--;
             continue;
         }
-        if (pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), frame, len) !=
-            MEMTX_OK) {
+        result = pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), frame, len);
+        if (!reims_wlan_running(s)) {
+            return false;
+        }
+        if (result != MEMTX_OK) {
             reims_wlan_refuse(s, "a frame's buffer is no memory");
             return false;
         }
@@ -569,20 +603,24 @@ static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
         return false;
     }
     reims_wlan_tell(s, RWL_RING_TRANSMIT);
-    return true;
+    return reims_wlan_running(s);
 }
 
 /*
- * Fills the next slot of a ring the guest takes from, which has room. False,
- * with the rings ended, where its buffer is no memory.
+ * Fills the next slot of a ring the guest takes from, which has room. False
+ * where the rings have ended, as they do for a buffer that is no memory.
  */
 static bool reims_wlan_fill(ReimsWlanState *s, uint32_t which,
                             const uint8_t *data, uint32_t len)
 {
     ReimsWlanRing *r = &s->ring[which];
+    MemTxResult result;
 
-    if (pci_dma_write(PCI_DEVICE(s), reims_wlan_buffer(r), data, len) !=
-        MEMTX_OK) {
+    result = pci_dma_write(PCI_DEVICE(s), reims_wlan_buffer(r), data, len);
+    if (!reims_wlan_running(s)) {
+        return false;
+    }
+    if (result != MEMTX_OK) {
         reims_wlan_refuse(s, "a buffer to fill is no memory");
         return false;
     }
@@ -591,7 +629,7 @@ static bool reims_wlan_fill(ReimsWlanState *s, uint32_t which,
     reims_wlan_put(r, reims_wlan_slot(r, r->next, offsetof(RwlSlot, flags)),
                    0);
     r->next++;
-    return true;
+    return reims_wlan_running(s);
 }
 
 static bool reims_wlan_give_events(ReimsWlanState *s, bool *more)
@@ -622,7 +660,7 @@ static bool reims_wlan_give_events(ReimsWlanState *s, bool *more)
         return false;
     }
     reims_wlan_tell(s, RWL_RING_EVENT);
-    return true;
+    return reims_wlan_running(s);
 }
 
 static bool reims_wlan_let_frames_in(ReimsWlanState *s)
@@ -647,6 +685,8 @@ static void reims_wlan_work(void *opaque)
     ReimsWlanState *s = opaque;
     bool more = false;
 
+    /* This keeps the device, too, where a step of it takes it off its bus. */
+    RCU_READ_LOCK_GUARD();
     /* A stopped VM's memory is left as it is; its next start runs this. */
     if (!runstate_is_running()) {
         return;
@@ -657,7 +697,6 @@ static void reims_wlan_work(void *opaque)
     if (s->link_up) {
         reims_wlan_set_wired(s, true);
     }
-    RCU_READ_LOCK_GUARD();
     if (reims_wlan_take_requests(s, &more) &&
         reims_wlan_give_events(s, &more) &&
         reims_wlan_send_frames(s, &more) &&
@@ -670,10 +709,9 @@ static void reims_wlan_work(void *opaque)
  * A frame for the guest. One it cannot take is dropped while it has no Wi-Fi
  * running, and held in the netdev, with 0, while its ring is full.
  */
-static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
-                                  size_t size)
+static ssize_t reims_wlan_take_frame(ReimsWlanState *s, const uint8_t *buf,
+                                     size_t size)
 {
-    ReimsWlanState *s = qemu_get_nic_opaque(nc);
     uint8_t copy[RWL_FRAME_MAX];
     uint32_t n;
 
@@ -681,7 +719,6 @@ static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
         size > RWL_FRAME_MAX) {
         return size;
     }
-    RCU_READ_LOCK_GUARD();
     if (!reims_wlan_count(s, RWL_RING_RECEIVE, &n)) {
         return size;
     }
@@ -699,6 +736,19 @@ static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
         reims_wlan_tell(s, RWL_RING_RECEIVE);
     }
     return size;
+}
+
+static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
+                                  size_t size)
+{
+    ReimsWlanState *s = qemu_get_nic_opaque(nc);
+    ssize_t taken;
+
+    RCU_READ_LOCK_GUARD();
+    s->receiving = true;
+    taken = reims_wlan_take_frame(s, buf, size);
+    s->receiving = false;
+    return taken;
 }
 
 static NetClientInfo reims_wlan_net_info = {
@@ -913,6 +963,15 @@ static void reims_wlan_set_station(Object *obj, const char *value,
     }
 }
 
+static void reims_wlan_delete_nic(void *opaque)
+{
+    ReimsWlanState *s = opaque;
+
+    qemu_del_nic(s->nic);
+    s->nic = NULL;
+    object_unref(OBJECT(s));
+}
+
 static void reims_wlan_exit(PCIDevice *dev)
 {
     ReimsWlanState *s = REIMS_WLAN(dev);
@@ -921,8 +980,14 @@ static void reims_wlan_exit(PCIDevice *dev)
         reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
         reims_wlan_set_wired(s, false);
         g_clear_pointer(&s->wired_back, timer_free);
-        qemu_del_nic(s->nic);
-        s->nic = NULL;
+        object_ref(OBJECT(s));
+        if (s->receiving) {
+            /* The netdev still works on the frame it gave: once it is done. */
+            aio_bh_schedule_oneshot(qemu_get_aio_context(),
+                                    reims_wlan_delete_nic, s);
+        } else {
+            reims_wlan_delete_nic(s);
+        }
     }
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);

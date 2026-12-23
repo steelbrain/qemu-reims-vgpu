@@ -16,7 +16,8 @@
  *  - a guest that means harm: an index of each ring ahead, behind or far off,
  *    a buffer with no memory behind it, a ring or a buffer in the device's own
  *    registers, a length past its slot, and a stop, a reset and the slot's
- *    power off in the middle of a transfer;
+ *    power off in the middle of a transfer, by the guest's own access and by
+ *    the interrupt or the transfer itself, aimed at configuration space;
  *  - the wired card's link, down while macOS has the Wi-Fi link by the guest's
  *    word and for 5 s after it, up whatever else the guest was told, and back
  *    with every end of the device; and the wired card's address in place of
@@ -462,6 +463,69 @@ static void test_requests(void)
     guest_close(&g);
 }
 
+/* Where the configuration space of a function is, as memory. */
+#define ECAM_AT 0xb0000000
+#define CONFIG_SPACE_AT(bus, devfn) (ECAM_AT + ((bus) << 20) + ((devfn) << 12))
+
+static void map_config_space(Guest *g)
+{
+    QPCIDevice *host = qpci_device_find(g->bus, QPCI_DEVFN(0, 0));
+
+    g_assert(host);
+    qpci_config_writel(host, 0x64, 0);
+    qpci_config_writel(host, 0x60, ECAM_AT | 1);
+    g_assert_cmphex(qtest_readl(g->qts, CONFIG_SPACE_AT(0, 0)), ==,
+                    qpci_config_readl(host, 0));
+    g_free(host);
+}
+
+/* Waits for a stop, by the property: the registers may be out of reach. */
+static void await_stop(Guest *g)
+{
+    gint64 until = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+
+    while (running(g)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, until);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The buffer of an event is the device's own configuration space, where the
+ * event's number falls on the command register and turns bus mastering off:
+ * the rings end inside the transfer, and the device leaves them as they are.
+ */
+static void test_event_to_config(void)
+{
+    uint8_t join[sizeof(RwlJoin) - sizeof(RwlHeader)] = { };
+    uint32_t on = cpu_to_le32(1);
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    map_config_space(&g);
+    describe(&g);
+    qtest_writeq(g.qts, slot_address(RWL_RING_EVENT, 0),
+                 CONFIG_SPACE_AT(0, QPCI_DEVFN(0x1c, 0)) + PCI_COMMAND -
+                 offsetof(RwlHeader, id));
+    qtest_writel(g.qts, slot_address(RWL_RING_EVENT, 0) +
+                 offsetof(RwlSlot, length), 0x5a5a5a5a);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    request(&g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
+    memcpy(join, "none", 4);
+    join[offsetof(RwlJoin, ssid_length) - sizeof(RwlHeader)] = 4;
+    request(&g, RWL_REQUEST_JOIN, PCI_COMMAND_MEMORY, join, sizeof(join));
+    await_stop(&g);
+    g_assert_cmphex(qpci_config_readw(g.dev, PCI_COMMAND), ==,
+                    PCI_COMMAND_MEMORY);
+    g_assert_cmphex(qtest_readl(g.qts, slot_address(RWL_RING_EVENT, 0) +
+                                offsetof(RwlSlot, length)), ==, 0x5a5a5a5a);
+    g_assert_cmpint(index_of(&g, RWL_RING_EVENT,
+                             offsetof(RwlRingState, producer)), ==, 0);
+    guest_close(&g);
+}
+
 /*
  * Where the host gives no radio, the VM starts and its guest finds nothing.
  * On a host with a system bus the device would have the host's own Wi-Fi,
@@ -643,23 +707,16 @@ static void test_frames_harm(void)
     guest_close(&g);
 }
 
-/*
- * The guest turns the power of the device's slot off with frames held back
- * and a scan under way: the device goes, and QEMU goes on.
- */
-static void test_slot_power_off(void)
+/* The VM with the device behind a root port at 1c.0, on bus 1. */
+static bool guest_open_slot(Guest *g, QPCIDevice **port)
 {
     g_autofree char *args = NULL;
-    uint32_t on = cpu_to_le32(1);
-    uint8_t scan[sizeof(RwlScan) - sizeof(RwlHeader)] = { };
-    QPCIDevice *port;
-    uint8_t cap;
-    Guest g = { };
     int sv[2];
 
+    memset(g, 0, sizeof(*g));
     if (!qtest_has_device("reims-wlan")) {
         g_test_skip("the device is not built");
-        return;
+        return false;
     }
     g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
     args = g_strdup_printf("-M q35 -nodefaults "
@@ -670,31 +727,55 @@ static void test_slot_power_off(void)
                            "\"reims-wlan\",\"id\":\"wlan\",\"bus\":\"rp1\","
                            "\"netdev\":\"n0\",\"x-station\":"
                            "\"net name=cafe channel=6\"}'", sv[1]);
-    g.qts = qtest_init(args);
+    g->qts = qtest_init(args);
     close(sv[1]);
-    g.host = sv[0];
-    g.bus = qpci_new_pc(g.qts, NULL);
-    port = qpci_device_find(g.bus, QPCI_DEVFN(0x1c, 0));
-    g_assert(port);
+    g->host = sv[0];
+    g->bus = qpci_new_pc(g->qts, NULL);
+    *port = qpci_device_find(g->bus, QPCI_DEVFN(0x1c, 0));
+    g_assert(*port);
     /* Bus 1 behind the port, and a window for the device's registers. */
-    qpci_device_enable(port);
-    qpci_config_writeb(port, PCI_SECONDARY_BUS, 1);
-    qpci_config_writeb(port, PCI_SUBORDINATE_BUS, 1);
-    qpci_config_writew(port, PCI_MEMORY_BASE, 0xe000);
-    qpci_config_writew(port, PCI_MEMORY_LIMIT, 0xe010);
-    g.dev = qpci_device_find(g.bus, QPCI_DEVFN(1 << 5, 0));
-    g_assert(g.dev);
-    qpci_device_enable(g.dev);
-    g.bar = qpci_iomap(g.dev, 0, NULL);
+    qpci_device_enable(*port);
+    qpci_config_writeb(*port, PCI_SECONDARY_BUS, 1);
+    qpci_config_writeb(*port, PCI_SUBORDINATE_BUS, 1);
+    qpci_config_writew(*port, PCI_MEMORY_BASE, 0xe000);
+    qpci_config_writew(*port, PCI_MEMORY_LIMIT, 0xe010);
+    g->dev = qpci_device_find(g->bus, QPCI_DEVFN(1 << 5, 0));
+    g_assert(g->dev);
+    qpci_device_enable(g->dev);
+    g->bar = qpci_iomap(g->dev, 0, NULL);
+    return true;
+}
+
+/* Where the slot's control is in the port's configuration space. */
+static uint8_t slot_control(QPCIDevice *port)
+{
+    uint8_t cap = qpci_find_capability(port, PCI_CAP_ID_EXP, 0);
+
+    g_assert_cmpint(cap, !=, 0);
+    return cap + PCI_EXP_SLTCTL;
+}
+
+/*
+ * The guest turns the power of the device's slot off with frames held back
+ * and a scan under way: the device goes, and QEMU goes on.
+ */
+static void test_slot_power_off(void)
+{
+    uint32_t on = cpu_to_le32(1);
+    uint8_t scan[sizeof(RwlScan) - sizeof(RwlHeader)] = { };
+    QPCIDevice *port;
+    Guest g;
+
+    if (!guest_open_slot(&g, &port)) {
+        return;
+    }
     describe(&g);
     g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
     request(&g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
     request(&g, RWL_REQUEST_SCAN, 1, scan, sizeof(scan));
     fill_up(&g, 6);
 
-    cap = qpci_find_capability(port, PCI_CAP_ID_EXP, 0);
-    g_assert_cmpint(cap, !=, 0);
-    qpci_config_writew(port, cap + PCI_EXP_SLTCTL,
+    qpci_config_writew(port, slot_control(port),
                        PCI_EXP_SLTCTL_PCC | PCI_EXP_SLTCTL_PWR_IND_OFF);
     /* The scan's answer comes now, to a device that is gone. */
     g_usleep(600 * 1000);
@@ -702,6 +783,101 @@ static void test_slot_power_off(void)
     g_free(port);
     guest_close(&g);
 }
+
+/*
+ * The device's own interrupt turns that power off, as it says that a frame has
+ * come: the device goes with the netdev's frame still in its hands.
+ */
+static void test_interrupt_powers_off(void)
+{
+    gint64 until;
+    QPCIDevice *port;
+    Guest g;
+
+    if (!guest_open_slot(&g, &port)) {
+        return;
+    }
+    map_config_space(&g);
+    describe(&g);
+    qtest_writel(g.qts, RING_AT(RWL_RING_RECEIVE) +
+                 offsetof(RwlRingState, wake_at), 0);
+    qpci_msix_enable(g.dev);
+    qpci_msix_set_entry(g.dev, 0, CONFIG_SPACE_AT(0, QPCI_DEVFN(0x1c, 0)) +
+                        slot_control(port),
+                        PCI_EXP_SLTCTL_PCC | PCI_EXP_SLTCTL_PWR_IND_OFF);
+    qpci_msix_set_masked(g.dev, 0, false);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    host_sends(&g, 1);
+    host_sends(&g, 2);
+    until = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+    while (qpci_config_readw(g.dev, PCI_VENDOR_ID) != 0xffff) {
+        g_assert_cmpint(g_get_monotonic_time(), <, until);
+        g_usleep(1000);
+    }
+    /* The one frame was in the guest's memory first; the other never is. */
+    g_assert_cmpint(index_of(&g, RWL_RING_RECEIVE,
+                             offsetof(RwlRingState, producer)), ==, 1);
+    host_sends(&g, 3);
+    g_usleep(100 * 1000);
+    g_assert_cmpint(index_of(&g, RWL_RING_RECEIVE,
+                             offsetof(RwlRingState, producer)), ==, 1);
+    g_free(port);
+    guest_close(&g);
+}
+
+#ifdef CONFIG_SLIRP
+/*
+ * The device's own interrupt turns its bus mastering off between two frames.
+ * A guest moves its index on meanwhile; here the netdev's answer to the first
+ * frame does, as it is written over the ring's index before the interrupt: an
+ * ARP reply, whose last bytes are the asker's own address, then zeros.
+ */
+static void test_interrupt_to_config(void)
+{
+    static const uint8_t ask[] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1,
+        0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 2, 0, 0, 0, /* index 2 */
+        0, 0, 0, 0, 0, 0, 10, 0, 2, 2,
+    };
+    const uint64_t ring = RING_AT(RWL_RING_TRANSMIT);
+    g_autofree char *device = NULL;
+    g_autofree char *args = NULL;
+    Guest g = { .host = -1 };
+
+    if (!qtest_has_device("reims-wlan")) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    device = g_strdup_printf(WLAN_ARGS, "\"netdev\":\"n0\",");
+    args = g_strdup_printf("-netdev user,id=n0,restrict=on %s", device);
+    guest_start(&g, args);
+    map_config_space(&g);
+    describe(&g);
+    qtest_writeq(g.qts, slot_address(RWL_RING_RECEIVE, 0),
+                 ring + offsetof(RwlRingState, producer) - 38);
+    qpci_msix_set_entry(g.dev, 0, CONFIG_SPACE_AT(0, QPCI_DEVFN(0x1c, 0)) +
+                        PCI_COMMAND, PCI_COMMAND_MEMORY);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    put(&g, RWL_RING_TRANSMIT, ask, sizeof(ask));
+    await_stop(&g);
+    g_assert_cmpint(reg(&g, RWL_REG_STATUS), ==, RWL_STATUS_STOPPED);
+    /* The answer came, and then the interrupt after the first frame. */
+    g_assert_cmpint(qtest_readl(g.qts, ring), ==, 2);
+    g_assert_cmpint(qtest_readl(g.qts, ring +
+                                offsetof(RwlRingState, consumer)), ==, 1);
+    /* The device asked for no doorbell in a ring that had ended. */
+    g_assert_cmphex(qtest_readl(g.qts, ring +
+                                offsetof(RwlRingState, wake_at)), ==, ~0u);
+    /* And it starts again. */
+    qpci_device_enable(g.dev);
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    g_free(g.dev);
+    qpci_free_pc(g.bus);
+    qtest_quit(g.qts);
+}
+#endif
 
 /* The wired card's address, the one the guest gave itself, the server's. */
 static const uint8_t wired_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
@@ -1048,11 +1224,18 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-wlan/requests", test_requests);
     qtest_add_func("/reims-wlan/indices", test_indices);
     qtest_add_func("/reims-wlan/addresses", test_addresses);
+    qtest_add_func("/reims-wlan/event-to-config", test_event_to_config);
     qtest_add_func("/reims-wlan/no-radio", test_no_radio);
 #ifndef _WIN32
     qtest_add_func("/reims-wlan/frames", test_frames);
     qtest_add_func("/reims-wlan/frames-harm", test_frames_harm);
     qtest_add_func("/reims-wlan/slot-power-off", test_slot_power_off);
+    qtest_add_func("/reims-wlan/interrupt-powers-off",
+                   test_interrupt_powers_off);
+#ifdef CONFIG_SLIRP
+    qtest_add_func("/reims-wlan/interrupt-to-config",
+                   test_interrupt_to_config);
+#endif
     qtest_add_func("/reims-wlan/wired", test_wired);
     qtest_add_func("/reims-wlan/not-wired", test_not_wired);
 #endif
