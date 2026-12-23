@@ -1141,6 +1141,19 @@ int qemu_main_loop(void)
      */
     qemu_thread_ask_wake_slice("main-loop", &slice_logged);
 #endif
+#ifdef CONFIG_DARWIN
+    /*
+     * reims-vgpu: under HVF each interrupt of a device that raises it
+     * by a BH is delivered here, so the main loop runs at the QoS the
+     * HVF vCPU threads ask for (hvf_cpu_thread_fn's), above a host
+     * build's default. A main thread macOS runs higher, as it does the
+     * one of an application, keeps its own. The threads QEMU makes
+     * start at the default QoS whatever their creator's.
+     */
+    if (qos_class_self() < QOS_CLASS_USER_INITIATED) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
 
     while (!main_loop_should_exit(&status)) {
         main_loop_wait(false);
