@@ -120,11 +120,9 @@ static QTestState *hda_init(const char *codec, const char *audiodev)
     return s;
 }
 
-/* Bytes the stream at sd moves in a second of the guest's clock */
-static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid,
-                               unsigned fmt)
+/* Runs the stream at sd over the two buffers at BUF_ADDR */
+static void hda_start(QTestState *s, uint64_t sd, unsigned nid, unsigned fmt)
 {
-    uint32_t moved;
     int i;
 
     for (i = 0; i < 2; i++) {
@@ -139,9 +137,23 @@ static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid,
     hda_verb(s, nid, 0x200, fmt);
     hda_verb(s, nid, 0x706, 1 << 4);
     qtest_writel(s, sd + SD_CTL, 1 << 20 | 2);
-    for (i = 0; i < 1000; i++) {
+}
+
+static void hda_step_ms(QTestState *s, int ms)
+{
+    while (ms--) {
         qtest_clock_step(s, 1000000);
     }
+}
+
+/* Bytes the stream at sd moves in a second of the guest's clock */
+static uint32_t hda_run_second(QTestState *s, uint64_t sd, unsigned nid,
+                               unsigned fmt)
+{
+    uint32_t moved;
+
+    hda_start(s, sd, nid, fmt);
+    hda_step_ms(s, 1000);
     moved = qtest_readl(s, sd + SD_LPIB);
     qtest_writel(s, sd + SD_CTL, 1 << 20);
 
@@ -230,6 +242,52 @@ static void test_volume_before_format(const void *fixed_settings)
     rmdir(dir);
 }
 
+/*
+ * With ahead-ms, an output takes that much of the guest's sound in a fraction
+ * of its length, and plays it to its end, whole and in order, once the guest
+ * has stopped the stream.
+ */
+static void test_ahead(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("intel-hda-test-XXXXXX", NULL);
+    g_autofree char *wav = g_build_filename(dir, "out.wav", NULL);
+    g_autofree char *opts = g_strdup_printf(
+        "wav,id=audio0,path=%s,out.fixed-settings=off", wav);
+    g_autofree int16_t *sound = g_malloc(2 * BUF_LEN);
+    g_autofree char *file = NULL;
+    QTestState *s = hda_init("hda-output,ahead-ms=2000", opts);
+    uint32_t moved, i;
+    int16_t got, last = 0;
+    gsize len;
+
+    for (i = 0; i < BUF_LEN; i++) {
+        sound[i] = cpu_to_le16(i / 8);
+    }
+    qtest_memwrite(s, BUF_ADDR, sound, 2 * BUF_LEN);
+
+    hda_start(s, HDA_OUT0, HDA_DAC, HDA_FMT_48K);
+    hda_step_ms(s, 200);
+    moved = qtest_readl(s, HDA_OUT0 + SD_LPIB);
+    qtest_writel(s, HDA_OUT0 + SD_CTL, 1 << 20);
+    g_assert_cmpuint(moved, >=, 2 * BYTES_PER_SEC);
+    g_assert_cmpuint(moved, <, 2 * BYTES_PER_SEC * 12 / 10);
+    hda_step_ms(s, 2500);
+    qtest_quit(s);
+
+    g_assert_true(g_file_get_contents(wav, &file, &len, NULL));
+    for (i = 44; i + sizeof(got) <= len; i += sizeof(got)) {
+        memcpy(&got, file + i, sizeof(got));
+        got = le16_to_cpu(got);
+        g_assert_cmpint(got, >=, last);
+        g_assert_cmpint(got, <=, last + 2);
+        last = got;
+    }
+    g_assert_cmpint(last, >=, moved / 16 - 2);
+
+    unlink(wav);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -243,6 +301,7 @@ int main(int argc, char **argv)
                             test_volume_before_format);
         qtest_add_data_func("/intel-hda/volume-before-format/same-voice", "on",
                             test_volume_before_format);
+        qtest_add_func("/intel-hda/ahead", test_ahead);
         qtest_add_func("/intel-hda/fuzz/issue542", test_issue542_ich6);
     }
     return g_test_run();
