@@ -162,6 +162,32 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
 
 }
 
+/*
+ * Whether the tablet's newest event @curr joins @prev, the last one the guest
+ * has not read. Moves and wheel steps join a move or wheel step. A button's
+ * change takes over an unread move, as it brings its own place, so that it
+ * goes with the guest's next read and not behind a move that a fast mouse
+ * always has waiting; not a wheel step, which would come at the change's
+ * place and state. Nothing joins a change, which keeps its place and its turn:
+ * the unread events are the changes, in order, and at most one move or wheel
+ * step after each.
+ */
+static bool hid_tablet_event_joins(const HIDState *hs,
+                                   const HIDPointerEvent *prev,
+                                   const HIDPointerEvent *curr)
+{
+    /* the event before @prev, unread or the last one read */
+    const HIDPointerEvent *last =
+        &hs->ptr.queue[(hs->head + hs->n - 2) & QUEUE_MASK];
+
+    if (prev->buttons_state != last->buttons_state) {
+        /* a change: only what says nothing new */
+        return curr->buttons_state == prev->buttons_state && !curr->dz &&
+               curr->xdx == prev->xdx && curr->ydy == prev->ydy;
+    }
+    return curr->buttons_state == prev->buttons_state || !prev->dz;
+}
+
 static void hid_pointer_sync(DeviceState *dev)
 {
     HIDState *hs = (HIDState *)dev;
@@ -180,7 +206,9 @@ static void hid_pointer_sync(DeviceState *dev)
     curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
     next = &hs->ptr.queue[(hs->head + hs->n + 1) & QUEUE_MASK];
 
-    if (hs->n > 0) {
+    if (hs->n > 0 && hs->kind == HID_TABLET) {
+        event_compression = hid_tablet_event_joins(hs, prev, curr);
+    } else if (hs->n > 0) {
         /*
          * No button state change between previous and current event
          * (and previous wasn't seen by the guest yet), so there is
@@ -202,6 +230,7 @@ static void hid_pointer_sync(DeviceState *dev)
         } else {
             prev->xdx = curr->xdx;
             prev->ydy = curr->ydy;
+            prev->buttons_state = curr->buttons_state;
         }
         prev->dz += curr->dz;
         curr->dz = 0;
