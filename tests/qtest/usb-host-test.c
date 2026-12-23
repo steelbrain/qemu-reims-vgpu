@@ -92,9 +92,12 @@ static void write32(Guest *g, uint64_t addr, uint32_t val)
 /* Give the controller the queue, or nothing */
 static void schedule(Guest *g, bool queue)
 {
-    for (int i = 0; i < 1024; i++) {
-        write32(g, g->frames + 4 * i, queue ? g->mem | 2 : 1);
+    uint32_t list[1024];
+
+    for (int i = 0; i < ARRAY_SIZE(list); i++) {
+        list[i] = cpu_to_le32(queue ? g->mem | 2 : 1);
     }
+    qtest_memwrite(g->qs->qts, g->frames, list, sizeof(list));
 }
 
 static void port_write(Guest *g, uint16_t val)
@@ -301,7 +304,7 @@ static void test_unplug(void)
     Guest g;
 
     boot(&g);
-    put("hold", "reset 500");
+    put("hold", "reset 3000");
     port_reset(&g);
     ask(&g, clear_halt, NULL);
     qtest_qmp_device_del(g.qs->qts, "dev");
@@ -314,7 +317,7 @@ static void test_quit(void)
     Guest g;
 
     boot(&g);
-    put("hold", "reset 500");
+    put("hold", "reset 3000");
     port_reset(&g);
     ask(&g, clear_halt, NULL);
     end(&g);
