@@ -595,12 +595,13 @@ typedef struct {
     int64_t start_ns;
 } Snd;
 
-static void snd_ctrl(Snd *s, const void *req, size_t len)
+/* Send a request, for the device's status. */
+static uint32_t snd_ask(Snd *s, const void *req, size_t len)
 {
     QTestState *qts = s->qs->qts;
     uint64_t r = guest_alloc(&s->qs->alloc, len);
     uint64_t resp = guest_alloc(&s->qs->alloc, sizeof(struct virtio_snd_hdr));
-    uint32_t head;
+    uint32_t head, status;
 
     qtest_memwrite(qts, r, req, len);
     head = qvirtqueue_add(qts, s->ctrl, r, len, false, true);
@@ -609,9 +610,15 @@ static void snd_ctrl(Snd *s, const void *req, size_t len)
     qvirtqueue_kick(qts, &s->dev->vdev, s->ctrl, head);
     qvirtio_wait_used_elem(qts, &s->dev->vdev, s->ctrl, head, NULL,
                            10 * G_USEC_PER_SEC);
-    g_assert_cmphex(qtest_readl(qts, resp), ==, VIRTIO_SND_S_OK);
+    status = qtest_readl(qts, resp);
     guest_free(&s->qs->alloc, r);
     guest_free(&s->qs->alloc, resp);
+    return status;
+}
+
+static void snd_ctrl(Snd *s, const void *req, size_t len)
+{
+    g_assert_cmphex(snd_ask(s, req, len), ==, VIRTIO_SND_S_OK);
 }
 
 static void snd_pcm(Snd *s, uint32_t code)
@@ -636,7 +643,7 @@ static void snd_start(Snd *s, const char *driver, uint8_t format)
         .channels = 2,
         .format = format,
         .rate = VIRTIO_SND_PCM_RATE_48000,
-    };
+    }, none = params;
 
     s->qs = qtest_pc_boot("-machine q35 -audiodev %s,id=snd0 "
                           "-device virtio-sound-pci,id=audioin,"
@@ -653,6 +660,13 @@ static void snd_start(Snd *s, const char *driver, uint8_t format)
                                VIRTIO_SND_VQ_CONTROL);
     s->rx = qvirtqueue_setup(&s->dev->vdev, &s->qs->alloc, VIRTIO_SND_VQ_RX);
     qvirtio_set_driver_ok(&s->dev->vdev);
+
+    /* Periods, or a buffer, of no bytes are refused, and no more happens. */
+    none.period_bytes = 0;
+    g_assert_cmphex(snd_ask(s, &none, sizeof(none)), ==, VIRTIO_SND_S_BAD_MSG);
+    none = params;
+    none.buffer_bytes = 0;
+    g_assert_cmphex(snd_ask(s, &none, sizeof(none)), ==, VIRTIO_SND_S_BAD_MSG);
 
     snd_ctrl(s, &params, sizeof(params));
     snd_pcm(s, VIRTIO_SND_R_PCM_PREPARE);
