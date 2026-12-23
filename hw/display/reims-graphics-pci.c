@@ -2480,7 +2480,8 @@ static void reims_graphics_stop_request_set(Object *obj, Visitor *v,
  *
  * Where the display still shows the console's frame the library gives none,
  * with no use of the GPU, and nothing is told to QEMU's displays. Where it has
- * no such memory for a frame, it copies the frame into memory of its own.
+ * no such memory for a frame, the read fails with a log line, and the console
+ * shows the last frame.
  */
 typedef struct ReimsGraphicsReadJob {
     ReimsGraphicsHead *head;
