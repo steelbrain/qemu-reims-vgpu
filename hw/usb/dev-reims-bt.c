@@ -422,29 +422,45 @@ static void reims_bt_packet_in(USBReimsBtState *s, BtQueue *queue,
 /*
  * The guest's data on an OUT endpoint, whose packets have a header of
  * `header` bytes that ends in a length of `field` bytes: each whole packet
- * goes to the controller.
+ * goes to the controller, and what is left of one waits for the next transfer.
+ * The guest chooses a transfer's size, up to gigabytes over the same few
+ * pages. A guest's driver sends each packet in a transfer of its own, so one
+ * longer than the longest packet stalls, before any of it is taken: `out`
+ * never holds more than two packets, and a transfer holds the main loop for
+ * no longer than one packet's bytes take.
  */
 static void reims_bt_data_out(USBReimsBtState *s, GByteArray *out,
                               uint8_t kind, size_t header, size_t field,
                               USBPacket *p)
 {
+    size_t max = header + (field == 2 ? UINT16_MAX : UINT8_MAX);
     size_t size = p->iov.size - p->actual_length;
     size_t had = out->len;
+    size_t taken = 0;
 
+    if (size > max) {
+        g_byte_array_set_size(out, 0);
+        p->status = USB_RET_STALL;
+        return;
+    }
     if (!size) {
         return;
     }
     g_byte_array_set_size(out, had + size);
     usb_packet_copy(p, out->data + had, size);
-    while (out->len >= header) {
-        const uint8_t *length = out->data + header - field;
+    while (out->len - taken >= header) {
+        const uint8_t *packet = out->data + taken;
+        const uint8_t *length = packet + header - field;
         size_t len = header + (field == 2 ? lduw_le_p(length) : *length);
 
-        if (out->len < len) {
+        if (out->len - taken < len) {
             break;
         }
-        reims_bt_send(s, kind, out->data, len);
-        g_byte_array_remove_range(out, 0, len);
+        reims_bt_send(s, kind, packet, len);
+        taken += len;
+    }
+    if (taken) {
+        g_byte_array_remove_range(out, 0, taken);
     }
 }
 

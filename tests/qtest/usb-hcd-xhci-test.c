@@ -73,6 +73,7 @@
 #define TR_DATA                 3
 #define TR_STATUS               4
 #define TR_ISOCH                5
+#define TR_LINK                 6
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
 #define CR_CONFIGURE_ENDPOINT   12
@@ -98,6 +99,7 @@
 #define SPEED_ID_HIGH           3
 
 #define EP_TYPE_ISOCH_OUT       1
+#define EP_TYPE_BULK_OUT        2
 #define EP_TYPE_CONTROL         4
 #define EP_TYPE_ISOCH_IN        5
 #define EP_TYPE_INTR_IN         7
@@ -1538,6 +1540,80 @@ static void test_xhci_reims_bt_host_address(void)
     g_rmdir(dir);
 }
 
+/*
+ * The guest chooses the size of an ACL transfer. One of the longest packet's
+ * size, all of it headers of empty packets, is taken; one longer stalls, and
+ * so does one of more than 4 GiB, whose TRBs all name the same memory: its
+ * size must be neither cut to 32 bits nor allocated. The adapter answers
+ * commands after them all.
+ */
+static void test_xhci_reims_bt_long_transfers(void)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    static const uint8_t request[2] = { 0x20, 0x00 };
+    static const uint8_t reset[3] = { 0x03, 0x0c, 0 };
+    enum { TRB_BYTES = 0x1ffff, TRBS = 0x8001, LONGEST = 4 + 0xffff };
+    static const struct {
+        unsigned int trbs; /* of the transfer */
+        uint32_t bytes; /* of each TRB */
+        unsigned int ccode;
+    } cases[] = {
+        { 1, LONGEST, CC_SUCCESS },
+        { 1, LONGEST + 1, CC_STALL_ERROR },
+        { TRBS, TRB_BYTES, CC_STALL_ERROR },
+    };
+    int i;
+
+    QEMU_BUILD_BUG_ON((uint64_t)TRBS * TRB_BYTES <= UINT32_MAX);
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree uint32_t *td = g_new0(uint32_t, 4 * cases[i].trbs);
+        BtControl control = { 0 };
+        uint64_t events, acl, data, zeros, ring;
+        uint32_t status;
+        uint8_t got[6];
+        unsigned int j;
+        XHCITest x;
+
+        g_test_message("case %d", i);
+        xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+        control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+        bt_control(&x, &control, set_configuration, NULL, 0);
+
+        zeros = guest_alloc(&x.alloc, TRB_BYTES + 1);
+        qtest_memset(x.qts, zeros, 0, TRB_BYTES + 1);
+        ring = guest_alloc(&x.alloc, 16 * cases[i].trbs);
+        for (j = 0; j < cases[i].trbs; j++) {
+            bool last = j + 1 == cases[i].trbs;
+
+            stq_le_p(&td[4 * j], zeros);
+            stl_le_p(&td[4 * j + 2], cases[i].bytes);
+            stl_le_p(&td[4 * j + 3], TRB_TYPE(TR_NORMAL) | TRB_C |
+                                     (last ? TRB_TR_IOC : TRB_TR_CH));
+        }
+        qtest_memwrite(x.qts, ring, td, 16 * cases[i].trbs);
+        acl = xhci_configure_ep(&x, 4, EP_TYPE_BULK_OUT, 0, 64);
+        xhci_write_trb(&x, acl, ring, 0, TRB_TYPE(TR_LINK) | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 4);
+        xhci_transfer_event(&x, &status);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, cases[i].ccode);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+        data = xhci_alloc_page(&x);
+        xhci_write_trb(&x, events, data, BT_READ,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        g_assert_cmpuint(bt_command(&x, &control, request, reset,
+                                    sizeof(reset), events, data, got,
+                                    sizeof(got)), ==, sizeof(got));
+        xhci_test_end(&x);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -1577,6 +1653,8 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
     qtest_add_func("/xhci/pci/reims-bt/host-address",
                    test_xhci_reims_bt_host_address);
+    qtest_add_func("/xhci/pci/reims-bt/long-transfers",
+                   test_xhci_reims_bt_long_transfers);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
