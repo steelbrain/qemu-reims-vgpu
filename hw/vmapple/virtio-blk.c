@@ -20,7 +20,6 @@
 #include "hw/vmapple/vmapple.h"
 #include "hw/virtio/virtio-blk.h"
 #include "hw/virtio/virtio-pci.h"
-#include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 
@@ -54,10 +53,15 @@ static bool vmapple_virtio_blk_handle_unknown_request(VirtIOBlockReq *req,
 {
     switch (type) {
     case VIRTIO_BLK_T_APPLE_BARRIER:
-        qemu_log_mask(LOG_UNIMP, "%s: Barrier requests are currently no-ops\n",
-                      __func__);
-        virtio_blk_req_complete(req, VIRTIO_BLK_S_OK);
-        g_free(req);
+        /*
+         * After a crash or a power cut, no write that the guest makes after
+         * the barrier may be on the disk without every write before it. macOS
+         * sends barriers with writes under way, and waits for the barrier
+         * before a write that depends on it. A flush is more than a barrier
+         * on every host but a Mac, where it is the drive's barrier
+         * (qemu_fdatasync()).
+         */
+        virtio_blk_handle_barrier(req, mrb);
         return true;
     default:
         return false;
@@ -84,6 +88,11 @@ static void vmapple_virtio_blk_get_config(VirtIODevice *vdev, uint8_t *config)
     stl_he_p(&blkcfg->max_secure_erase_sectors, dev->apple_type);
 }
 
+static void vmapple_virtio_blk_instance_init(Object *obj)
+{
+    VIRTIO_BLK(obj)->has_barriers = true;
+}
+
 static void vmapple_virtio_blk_class_init(ObjectClass *klass, const void *data)
 {
     VirtIOBlkClass *vbk = VIRTIO_BLK_CLASS(klass);
@@ -99,6 +108,7 @@ static const TypeInfo vmapple_virtio_blk_info = {
     .name          = TYPE_VMAPPLE_VIRTIO_BLK,
     .parent        = TYPE_VIRTIO_BLK,
     .instance_size = sizeof(VMAppleVirtIOBlk),
+    .instance_init = vmapple_virtio_blk_instance_init,
     .class_size    = sizeof(VMAppleVirtIOBlkClass),
     .class_init    = vmapple_virtio_blk_class_init,
 };
@@ -139,8 +149,16 @@ static void vmapple_virtio_blk_pci_realize(VirtIOPCIProxy *vpci_dev, Error **err
         return;
     }
 
+    /*
+     * A barrier in one queue would not cover a write that the guest made
+     * before it in another, where the device has not taken that write yet.
+     */
     if (conf->num_queues == VIRTIO_BLK_AUTO_NUM_QUEUES) {
-        conf->num_queues = virtio_pci_optimal_num_queues(0);
+        conf->num_queues = 1;
+    } else if (conf->num_queues != 1) {
+        error_setg(errp, "num-queues must be 1: the guest's barriers cover "
+                   "the writes of one queue");
+        return;
     }
 
     if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {

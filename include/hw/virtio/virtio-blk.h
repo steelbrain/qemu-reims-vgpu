@@ -57,6 +57,14 @@ struct VirtIOBlock {
     BlockBackend *blk;
     QemuMutex rq_lock;
     struct VirtIOBlockReq *rq; /* protected by rq_lock */
+    /*
+     * With has_barriers, the writes and barriers that are not done, in the
+     * order they came: a write leaves it as it is answered, and a barrier as
+     * its flush starts. Protected by rq_lock.
+     */
+    QTAILQ_HEAD(, VirtIOBlockReq) ordered;
+    /* Set by a subclass that calls virtio_blk_handle_barrier() */
+    bool has_barriers;
     VirtIOBlkConf conf;
     unsigned short sector_mask;
     bool original_wce;
@@ -90,6 +98,9 @@ typedef struct VirtIOBlockReq {
     size_t in_len;
     struct VirtIOBlockReq *next;
     struct VirtIOBlockReq *mr_next;
+    QTAILQ_ENTRY(VirtIOBlockReq) order; /* where ordered is set */
+    bool ordered;
+    bool is_barrier;
     BlockAcctCookie acct;
 } VirtIOBlockReq;
 
@@ -112,5 +123,6 @@ typedef struct VirtIOBlkClass {
 
 void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq);
 void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status);
+void virtio_blk_handle_barrier(VirtIOBlockReq *req, MultiReqBuffer *mrb);
 
 #endif

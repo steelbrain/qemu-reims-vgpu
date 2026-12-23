@@ -62,6 +62,84 @@ static void virtio_blk_init_request(VirtIOBlock *s, VirtQueue *vq,
     req->in_len = 0;
     req->next = NULL;
     req->mr_next = NULL;
+    req->ordered = false;
+    req->is_barrier = false;
+}
+
+static void virtio_blk_flush_complete(void *opaque, int ret);
+
+/*
+ * Keep a write's place among the device's writes and barriers, until
+ * virtio_blk_free_req(). A write that is tried again has its place already.
+ */
+static void virtio_blk_order_req(VirtIOBlockReq *req)
+{
+    VirtIOBlock *s = req->dev;
+
+    if (!s->has_barriers || req->ordered) {
+        return;
+    }
+    req->ordered = true;
+    WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+        QTAILQ_INSERT_TAIL(&s->ordered, req, order);
+    }
+}
+
+/*
+ * Flush for each barrier that has no write left ahead of it. While the VM is
+ * stopped they stay where virtio_blk_save_device() finds them, and
+ * virtio_blk_dma_restart_cb() comes back to them.
+ */
+static void virtio_blk_start_barriers(VirtIOBlock *s)
+{
+    while (runstate_is_running()) {
+        VirtIOBlockReq *req;
+
+        WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+            req = QTAILQ_FIRST(&s->ordered);
+            if (!req || !req->is_barrier) {
+                return;
+            }
+            QTAILQ_REMOVE(&s->ordered, req, order);
+        }
+        req->ordered = false;
+
+        trace_virtio_blk_barrier_flush(VIRTIO_DEVICE(s), req);
+        block_acct_start(blk_get_stats(s->blk), &req->acct, 0,
+                         BLOCK_ACCT_FLUSH);
+        blk_aio_flush(s->blk, virtio_blk_flush_complete, req);
+    }
+}
+
+/* Free a request that is done: a barrier may have waited for it. */
+static void virtio_blk_free_req(VirtIOBlockReq *req)
+{
+    VirtIOBlock *s = req->dev;
+    bool ordered = req->ordered;
+
+    if (ordered) {
+        WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+            QTAILQ_REMOVE(&s->ordered, req, order);
+        }
+    }
+    g_free(req);
+    if (ordered) {
+        virtio_blk_start_barriers(s);
+    }
+}
+
+/* Free a request that the device gives up without an answer. */
+static void virtio_blk_drop_req(VirtIOBlockReq *req)
+{
+    VirtIOBlock *s = req->dev;
+
+    if (req->ordered) {
+        WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+            QTAILQ_REMOVE(&s->ordered, req, order);
+        }
+    }
+    virtqueue_detach_element(req->vq, &req->elem, 0);
+    g_free(req);
 }
 
 void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status)
@@ -96,7 +174,7 @@ static int virtio_blk_handle_rw_error(VirtIOBlockReq *req, int error,
     } else if (action == BLOCK_ERROR_ACTION_REPORT) {
         virtio_blk_req_complete(req, VIRTIO_BLK_S_IOERR);
         block_acct_failed(blk_get_stats(s->blk), &req->acct);
-        g_free(req);
+        virtio_blk_free_req(req);
     }
 
     blk_error_action(s->blk, action, is_read, error);
@@ -139,7 +217,7 @@ static void virtio_blk_rw_complete(void *opaque, int ret)
 
         virtio_blk_req_complete(req, VIRTIO_BLK_S_OK);
         block_acct_done(blk_get_stats(s->blk), &req->acct);
-        g_free(req);
+        virtio_blk_free_req(req);
     }
 }
 
@@ -168,7 +246,7 @@ static void virtio_blk_discard_write_zeroes_complete(void *opaque, int ret)
 
     virtio_blk_req_complete(req, VIRTIO_BLK_S_OK);
     block_acct_done(blk_get_stats(s->blk), &req->acct);
-    g_free(req);
+    virtio_blk_free_req(req);
 }
 
 static VirtIOBlockReq *virtio_blk_get_request(VirtIOBlock *s, VirtQueue *vq)
@@ -384,6 +462,30 @@ static void virtio_blk_handle_flush(VirtIOBlockReq *req, MultiReqBuffer *mrb)
     blk_aio_flush(s->blk, virtio_blk_flush_complete, req);
 }
 
+/*
+ * A barrier covers every write that came before it, those still under way
+ * too, where a flush covers only the writes that are done. So it waits for
+ * them, then flushes, and is done as the flush is. Nothing waits for it here:
+ * reads and later writes go on, and a guest that needs a write to come after
+ * the barrier sends it once the barrier is done.
+ */
+void virtio_blk_handle_barrier(VirtIOBlockReq *req, MultiReqBuffer *mrb)
+{
+    VirtIOBlock *s = req->dev;
+
+    assert(s->has_barriers);
+    if (mrb->is_write && mrb->num_reqs > 0) {
+        virtio_blk_submit_multireq(s, mrb);
+    }
+    trace_virtio_blk_handle_barrier(VIRTIO_DEVICE(s), req);
+    /* It may be saved as it waits, and is then read from its start again */
+    iov_discard_undo(&req->inhdr_undo);
+    iov_discard_undo(&req->outhdr_undo);
+    req->is_barrier = true;
+    virtio_blk_order_req(req);
+    virtio_blk_start_barriers(s);
+}
+
 static bool virtio_blk_sect_range_ok(VirtIOBlock *dev,
                                      uint64_t sector, size_t size)
 {
@@ -485,6 +587,7 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
         block_acct_start(blk_get_stats(s->blk), &req->acct, bytes,
                          BLOCK_ACCT_WRITE);
 
+        virtio_blk_order_req(req);
         blk_aio_pwrite_zeroes(s->blk, sector << BDRV_SECTOR_BITS,
                               bytes, blk_aio_flags,
                               virtio_blk_discard_write_zeroes_complete, req);
@@ -501,6 +604,7 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
         block_acct_start(blk_get_stats(s->blk), &req->acct, bytes,
                          BLOCK_ACCT_UNMAP);
 
+        virtio_blk_order_req(req);
         blk_aio_pdiscard(s->blk, sector << BDRV_SECTOR_BITS, bytes,
                          virtio_blk_discard_write_zeroes_complete, req);
     }
@@ -974,7 +1078,7 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
             virtio_blk_req_complete(req, VIRTIO_BLK_S_IOERR);
             block_acct_invalid(blk_get_stats(s->blk),
                                is_write ? BLOCK_ACCT_WRITE : BLOCK_ACCT_READ);
-            g_free(req);
+            virtio_blk_free_req(req);
             return 0;
         }
 
@@ -983,12 +1087,15 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
                                                   req->qiov.size)) {
             virtio_blk_req_complete(req, VIRTIO_BLK_S_ZONE_UNALIGNED_WP);
             block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_WRITE);
-            g_free(req);
+            virtio_blk_free_req(req);
             return 0;
         }
 
         block_acct_start(blk_get_stats(s->blk), &req->acct, req->qiov.size,
                          is_write ? BLOCK_ACCT_WRITE : BLOCK_ACCT_READ);
+        if (is_write) {
+            virtio_blk_order_req(req);
+        }
 
         /* merge would exceed maximum number of requests or IO direction
          * changes */
@@ -1094,7 +1201,7 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
                                                             is_write_zeroes);
         if (err_status != VIRTIO_BLK_S_OK) {
             virtio_blk_req_complete(req, err_status);
-            g_free(req);
+            virtio_blk_free_req(req);
         }
 
         break;
@@ -1181,8 +1288,7 @@ static void virtio_blk_dma_restart_bh(void *opaque)
              */
             while (req) {
                 next = req->next;
-                virtqueue_detach_element(req->vq, &req->elem, 0);
-                g_free(req);
+                virtio_blk_drop_req(req);
                 req = next;
             }
             break;
@@ -1194,6 +1300,15 @@ static void virtio_blk_dma_restart_bh(void *opaque)
         virtio_blk_submit_multireq(s, &mrb);
     }
 
+    /* Paired with inc in virtio_blk_dma_restart_cb() */
+    blk_dec_in_flight(s->conf.conf.blk);
+}
+
+static void virtio_blk_start_barriers_bh(void *opaque)
+{
+    VirtIOBlock *s = opaque;
+
+    virtio_blk_start_barriers(s);
     /* Paired with inc in virtio_blk_dma_restart_cb() */
     blk_dec_in_flight(s->conf.conf.blk);
 }
@@ -1242,6 +1357,13 @@ static void virtio_blk_dma_restart_cb(void *opaque, bool running,
                                 virtio_blk_dma_restart_bh,
                                 vq_rq[i]);
     }
+
+    if (s->has_barriers) {
+        /* Paired with dec in virtio_blk_start_barriers_bh() */
+        blk_inc_in_flight(s->conf.conf.blk);
+        aio_bh_schedule_oneshot(s->vq_aio_context[0],
+                                virtio_blk_start_barriers_bh, s);
+    }
 }
 
 static void virtio_blk_reset(VirtIODevice *vdev)
@@ -1252,6 +1374,19 @@ static void virtio_blk_reset(VirtIODevice *vdev)
     /* Dataplane has stopped... */
     assert(!s->ioeventfd_started);
 
+    /* A write that ends in blk_drain() shall start no barrier behind it. */
+    WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+        VirtIOBlockReq *next;
+
+        QTAILQ_FOREACH_SAFE(req, &s->ordered, order, next) {
+            if (req->is_barrier) {
+                QTAILQ_REMOVE(&s->ordered, req, order);
+                virtqueue_detach_element(req->vq, &req->elem, 0);
+                g_free(req);
+            }
+        }
+    }
+
     /* ...but requests may still be in flight. */
     blk_drain(s->blk);
 
@@ -1261,6 +1396,9 @@ static void virtio_blk_reset(VirtIODevice *vdev)
         while (s->rq) {
             req = s->rq;
             s->rq = req->next;
+            if (req->ordered) {
+                QTAILQ_REMOVE(&s->ordered, req, order);
+            }
 
             /* No other threads can access req->vq here */
             virtqueue_detach_element(req->vq, &req->elem, 0);
@@ -1457,22 +1595,36 @@ static int virtio_blk_set_status(VirtIODevice *vdev, uint8_t status)
     return 0;
 }
 
+static void virtio_blk_save_req(VirtIOBlock *s, QEMUFile *f,
+                                VirtIOBlockReq *req)
+{
+    qemu_put_sbyte(f, 1);
+
+    if (s->conf.num_queues > 1) {
+        qemu_put_be32(f, virtio_get_queue_index(req->vq));
+    }
+
+    qemu_put_virtqueue_element(VIRTIO_DEVICE(s), f, &req->elem);
+}
+
 static void virtio_blk_save_device(VirtIODevice *vdev, QEMUFile *f)
 {
     VirtIOBlock *s = VIRTIO_BLK(vdev);
 
     WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
-        VirtIOBlockReq *req = s->rq;
+        VirtIOBlockReq *req;
 
-        while (req) {
-            qemu_put_sbyte(f, 1);
-
-            if (s->conf.num_queues > 1) {
-                qemu_put_be32(f, virtio_get_queue_index(req->vq));
+        for (req = s->rq; req; req = req->next) {
+            virtio_blk_save_req(s, f, req);
+        }
+        /*
+         * virtio_blk_dma_restart_cb() handles what is loaded in the order it
+         * was saved, so a barrier comes after every write that is tried again.
+         */
+        QTAILQ_FOREACH(req, &s->ordered, order) {
+            if (req->is_barrier) {
+                virtio_blk_save_req(s, f, req);
             }
-
-            qemu_put_virtqueue_element(vdev, f, &req->elem);
-            req = req->next;
         }
     }
 
@@ -1970,6 +2122,7 @@ static void virtio_blk_device_realize(DeviceState *dev, Error **errp)
 
     s->blk = conf->conf.blk;
     s->rq = NULL;
+    QTAILQ_INIT(&s->ordered);
     s->sector_mask = (s->conf.conf.logical_block_size / BDRV_SECTOR_SIZE) - 1;
 
     for (i = 0; i < conf->num_queues; i++) {
