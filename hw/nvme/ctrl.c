@@ -10721,6 +10721,9 @@ static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
         }
     }
 
+    /* Not in the stream, and at 0 every deallocated range is skipped. */
+    nvme_update_dsm_limits(n, NULL);
+
     /* schedule SQ processing */
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];

@@ -1,0 +1,4 @@
+What the image holds of each 4 MiB:
+deallocated before the save: 0 KiB
+deallocated after the load: 0 KiB
+never deallocated: 4096 KiB
