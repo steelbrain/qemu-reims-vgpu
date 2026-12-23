@@ -75,7 +75,8 @@ static const uint8_t hid_usage_keys[0x100] = {
 
 bool hid_has_events(HIDState *hs)
 {
-    return hs->n > 0 || hs->idle_pending;
+    return hs->n > 0 || hs->idle_pending ||
+           (hs->kind == HID_KEYBOARD && hs->kbd.lost);
 }
 
 static void hid_idle_timer(void *opaque)
@@ -221,17 +222,33 @@ static void hid_pointer_sync(DeviceState *dev)
     }
 }
 
+/*
+ * A full queue drops a key, and every key after it until the guest has read
+ * the queue empty, which then gets the keys as they are, from
+ * hid_keyboard_catch_up(): a key let go while the guest reads nothing would
+ * otherwise stay down in it, and repeat, until it was pressed again.
+ */
 static void hid_keyboard_event(DeviceState *dev, QemuConsole *src,
                                QemuInputEvent *evt)
 {
     HIDState *hs = (HIDState *)dev;
     int scancodes[3], i, count;
     int slot;
+    uint8_t usage;
 
     count = qemu_input_linux_to_scancode(evt->key.key, evt->key.down,
                                          scancodes);
-    if (hs->n + count > QUEUE_LENGTH) {
+    /* As hid_keyboard_process_keycode() reads them, 0xe0 or 0xe1 first. */
+    usage = hid_usage_keys[(scancodes[count - 1] & 0x7f) |
+                           (count > 1 ? 0x80 : 0)];
+    if (usage && evt->key.down) {
+        set_bit(usage, hs->kbd.down);
+    } else {
+        clear_bit(usage, hs->kbd.down);
+    }
+    if (hs->kbd.lost || hs->n + count > QUEUE_LENGTH) {
         trace_hid_kbd_queue_full();
+        hs->kbd.lost = true;
         return;
     }
     for (i = 0; i < count; i++) {
@@ -431,6 +448,37 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     return l;
 }
 
+/*
+ * The guest has read every key queued before one was dropped: what it is told
+ * is down becomes the keys down on the host, in one report.
+ */
+static void hid_keyboard_catch_up(HIDState *hs)
+{
+    HIDKeyboardState *kbd = &hs->kbd;
+    int i = 0;
+    unsigned long usage;
+
+    kbd->lost = false;
+    kbd->modifiers = 0;
+    while (i < kbd->keys) {
+        if (test_bit(kbd->key[i], kbd->down)) {
+            i++;
+        } else {
+            kbd->key[i] = kbd->key[--kbd->keys];
+            kbd->key[kbd->keys] = 0x00;
+        }
+    }
+    for (usage = find_first_bit(kbd->down, 256); usage < 256;
+         usage = find_next_bit(kbd->down, 256, usage + 1)) {
+        if (usage >= 0xe0 && usage <= 0xe7) {
+            kbd->modifiers |= 1 << (usage & 0x07);
+        } else if (kbd->keys < sizeof(kbd->key) &&
+                   !memchr(kbd->key, usage, kbd->keys)) {
+            kbd->key[kbd->keys++] = usage;
+        }
+    }
+}
+
 int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
 {
     hs->idle_pending = false;
@@ -439,7 +487,11 @@ int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
         return 0;
     }
 
-    hid_keyboard_process_keycode(hs);
+    if (!hs->n && hs->kbd.lost) {
+        hid_keyboard_catch_up(hs);
+    } else {
+        hid_keyboard_process_keycode(hs);
+    }
 
     buf[0] = hs->kbd.modifiers & 0xff;
     buf[1] = 0;
@@ -485,6 +537,7 @@ void hid_reset(HIDState *hs)
         memset(hs->kbd.key, 0, sizeof(hs->kbd.key));
         hs->kbd.keys = 0;
         hs->kbd.modifiers = 0;
+        hs->kbd.lost = false;
         break;
     case HID_MOUSE:
     case HID_TABLET:
@@ -548,6 +601,15 @@ static int hid_post_load(void *opaque, int version_id)
     HIDState *s = opaque;
 
     hid_set_next_idle(s);
+
+    if (s->kind == HID_KEYBOARD) {
+        /*
+         * The keys down as the VM was saved were let go where it ran: no key
+         * went down on this host yet.
+         */
+        bitmap_zero(s->kbd.down, 256);
+        s->kbd.lost = true;
+    }
 
     if (s->n == QUEUE_LENGTH && (s->kind == HID_TABLET ||
                                  s->kind == HID_MOUSE)) {

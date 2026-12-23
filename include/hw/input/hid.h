@@ -1,6 +1,7 @@
 #ifndef QEMU_HID_H
 #define QEMU_HID_H
 
+#include "qemu/bitmap.h"
 #include "ui/input.h"
 
 #define HID_MOUSE     1
@@ -30,6 +31,10 @@ typedef struct HIDKeyboardState {
     uint8_t leds;
     uint8_t key[16];
     int32_t keys;
+    /* The keys down on the host, by their usages */
+    DECLARE_BITMAP(down, 256);
+    /* The guest is owed them: keys went up or down that it was not told of */
+    bool lost;
 } HIDKeyboardState;
 
 struct HIDState {

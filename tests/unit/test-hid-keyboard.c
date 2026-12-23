@@ -75,7 +75,7 @@ static void assert_nothing_down(const uint8_t report[8])
     g_assert_cmpmem(report, 8, none, 8);
 }
 
-/* A keyboard's keys, but Num Lock's block, ISO's # and the modifiers. */
+/* Keys of each kind, those past a PC keyboard's and the modifiers whole. */
 static void test_each_key_arrives_as_itself(void)
 {
     static const uint8_t keys[] = {
@@ -118,9 +118,67 @@ static void test_each_key_arrives_as_itself(void)
     }
 }
 
+/* B goes down and up until the queue takes no more. */
+static void fill(HIDState *hs)
+{
+    for (int i = 0; i < 2 * QUEUE_LENGTH; i++) {
+        key(hs, 0x05, true);
+        key(hs, 0x05, false);
+    }
+    g_assert_cmpuint(hs->n, >=, QUEUE_LENGTH - 1);
+}
+
+/*
+ * A key and a modifier let go while the queue is full come up once the guest
+ * reads again, a key held then stays down and one pressed then goes down.
+ */
+static void test_a_full_queue_leaves_no_key_down(void)
+{
+    static const uint8_t held[8] = { 0x08, 0, 0x06, 0x07 };
+    g_autofree HIDState *hs = keyboard();
+    uint8_t report[8];
+
+    key(hs, 0xe1, true);
+    key(hs, 0x04, true);
+    key(hs, 0x06, true);
+    read_all(hs, report);
+    fill(hs);
+    key(hs, 0x04, false);
+    key(hs, 0xe1, false);
+    key(hs, 0xe3, true);
+    key(hs, 0x07, true);
+    read_all(hs, report);
+    g_assert_cmpmem(report, 8, held, 8);
+    /* The queue takes keys again. */
+    key(hs, 0x06, false);
+    key(hs, 0x07, false);
+    key(hs, 0xe3, false);
+    g_assert_false(hs->kbd.lost);
+    read_all(hs, report);
+    assert_nothing_down(report);
+}
+
+/* A VM saved with keys down gets them up as it is loaded. */
+static void test_a_load_lifts_the_keys_of_the_save(void)
+{
+    g_autofree HIDState *hs = keyboard();
+    uint8_t report[8];
+
+    key(hs, 0xe3, true);
+    key(hs, 0x04, true);
+    read_all(hs, report);
+    g_assert_cmpint(vmstate_hid_keyboard_device.post_load(hs, 1), ==, 0);
+    g_assert_cmpuint(read_all(hs, report), ==, 1);
+    assert_nothing_down(report);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/hid-keyboard/keys", test_each_key_arrives_as_itself);
+    g_test_add_func("/hid-keyboard/full-queue",
+                    test_a_full_queue_leaves_no_key_down);
+    g_test_add_func("/hid-keyboard/load",
+                    test_a_load_lifts_the_keys_of_the_save);
     return g_test_run();
 }
