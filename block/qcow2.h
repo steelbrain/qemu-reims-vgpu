@@ -428,6 +428,8 @@ typedef struct BDRVQcow2State {
     GArray *replaced;
     guint nb_replaced_written;
     unsigned int replaced_written_gen;
+    /* A write flushes the image so that these can drop, s->lock dropped */
+    bool flushing_replaced;
 
     /* Backing file path and format as stored in the image (this is not the
      * effective path/format, which may be the result of a runtime option
@@ -919,6 +921,11 @@ qcow2_update_snapshot_refcount(BlockDriverState *bs, int64_t l1_table_offset,
                                int l1_size, int addend);
 
 int GRAPH_RDLOCK qcow2_flush_caches(BlockDriverState *bs);
+
+/* The most clusters whose refcounts wait to drop: 1 GiB of a guest's writes at
+ * the default cluster size, with no flush in between */
+#define QCOW2_MAX_REPLACED 16384
+
 void GRAPH_RDLOCK
 qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry);
 void GRAPH_RDLOCK qcow2_drop_replaced_clusters(BlockDriverState *bs);

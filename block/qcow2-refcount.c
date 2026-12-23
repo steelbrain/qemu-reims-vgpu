@@ -1281,10 +1281,6 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
     }
 }
 
-/* The most clusters whose refcounts wait to drop: 1 GiB of a guest's writes at
- * the default cluster size, with no flush in between */
-#define QCOW2_MAX_REPLACED 16384
-
 /*
  * Frees the cluster of @l2_entry, which a write just replaced with a copy, as
  * qcow2_free_any_cluster(QCOW2_DISCARD_NEVER) does, but drops its refcount
