@@ -869,7 +869,7 @@ static void reims_graphics_cursor_update(ReimsGraphicsHead *head)
     if (!head->con || !s->device) {
         return;
     }
-    at = rvg_graphics_device_cursor_position_at(s->device, head->index);
+    at = rvg_graphics_device_cursor_position(s->device, head->index);
     if (head->cursor) {
         hot_x = head->cursor->hot_x;
         hot_y = head->cursor->hot_y;
@@ -1026,9 +1026,7 @@ static void reims_graphics_window_scroll_cb(void *ctx,
     ReimsGraphicsEvent *event =
         reims_graphics_event_new(REIMS_GRAPHICS_EVENT_SCROLL, head->index);
 
-    /* The fields the library's version has; the rest stay 0. */
-    memcpy(&event->scroll, scroll,
-           MIN(scroll->struct_size, sizeof(event->scroll)));
+    event->scroll = *scroll;
     reims_graphics_event_push(head->s, event);
 }
 
@@ -1054,12 +1052,11 @@ static void reims_graphics_window_close_cb(void *ctx)
 }
 
 /*
- * The cursors' callbacks, on the library's display thread: display 0's
- * (cursor_glyph, cursor_show, cursor_move) and, naming it, each other
- * display's (the _at three), for a display the device has.
+ * The cursors' callbacks, on the library's display thread, each naming a
+ * display the device has.
  */
-static void reims_graphics_cursor_glyph_at_cb(void *ctx, uint32_t display,
-                                              const RvgCursorGlyph *glyph)
+static void reims_graphics_cursor_glyph_cb(void *ctx, uint32_t display,
+                                           const RvgCursorGlyph *glyph)
 {
     ReimsGraphicsPCIState *s = ctx;
     ReimsGraphicsEvent *event;
@@ -1079,15 +1076,9 @@ static void reims_graphics_cursor_glyph_at_cb(void *ctx, uint32_t display,
     reims_graphics_event_push(s, event);
 }
 
-static void reims_graphics_cursor_glyph_cb(void *ctx,
-                                           const RvgCursorGlyph *glyph)
-{
-    reims_graphics_cursor_glyph_at_cb(ctx, 0, glyph);
-}
-
 /* show is the library's byte: any value but 0 shows the cursor. */
-static void reims_graphics_cursor_show_at_cb(void *ctx, uint32_t display,
-                                             uint8_t show)
+static void reims_graphics_cursor_show_cb(void *ctx, uint32_t display,
+                                          uint8_t show)
 {
     ReimsGraphicsPCIState *s = ctx;
     ReimsGraphicsEvent *event;
@@ -1101,12 +1092,7 @@ static void reims_graphics_cursor_show_at_cb(void *ctx, uint32_t display,
     reims_graphics_event_push(s, event);
 }
 
-static void reims_graphics_cursor_show_cb(void *ctx, uint8_t show)
-{
-    reims_graphics_cursor_show_at_cb(ctx, 0, show);
-}
-
-static void reims_graphics_cursor_move_at_cb(void *ctx, uint32_t display)
+static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
 {
     ReimsGraphicsPCIState *s = ctx;
 
@@ -1116,11 +1102,6 @@ static void reims_graphics_cursor_move_at_cb(void *ctx, uint32_t display)
     reims_graphics_event_push(
         s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                     display));
-}
-
-static void reims_graphics_cursor_move_cb(void *ctx)
-{
-    reims_graphics_cursor_move_at_cb(ctx, 0);
 }
 
 /* The greatest common divisor of a and b. */
@@ -3517,9 +3498,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .route_doorbell = reims_graphics_route_doorbell_cb,
         .route_doorbell_page = reims_graphics_route_doorbell_page_cb,
 #endif
-        .cursor_glyph_at = reims_graphics_cursor_glyph_at_cb,
-        .cursor_show_at = reims_graphics_cursor_show_at_cb,
-        .cursor_move_at = reims_graphics_cursor_move_at_cb,
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
