@@ -31,13 +31,23 @@
  *
  * The property `running` (qom-get) says whether the guest's driver has the
  * device started, which is when macOS has its Wi-Fi: until then the guest
- * needs another network card.
+ * needs another network card. `wired` names that card's netdev, whose link is
+ * down while the guest's driver has this device started and up otherwise, so
+ * that the guest uses one of the two at a time. The two are meant to be on one
+ * hub, over one backend. So that the backend's forwards and the guest's
+ * address stay as they are, the guest then has the wired card's address in the
+ * backend's eyes where a DHCP server looks: its DHCP requests name the wired
+ * card's hardware address as the client, and what comes back for that address
+ * goes to the guest's own, which may be one macOS made up for the network.
+ * Nothing else in a frame is changed, and without `wired` nothing is.
  *
- * The library has no radio of the host's yet, only one with made-up networks,
- * for a harness: x-station gives it its networks, and realize refuses without
- * it, so that no guest is given invented Wi-Fi unasked. It may be written
- * again while the VM runs (qom-set). Its text names networks and may hold
- * keys, so it is not in any message.
+ * `radio` says whose Wi-Fi the guest gets: network-manager is the host's, as
+ * its NetworkManager has it. Where the library cannot have it as the VM
+ * starts, the VM starts all the same, with Wi-Fi that finds no network until
+ * the VM's next start, and the log says so. In its place x-station names
+ * made-up networks, for a harness; it may be written again while the VM runs
+ * (qom-set). Its text names networks and may hold keys, so it is not in any
+ * message.
  *
  * The device is not migratable.
  */
@@ -50,6 +60,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "qapi/error.h"
+#include "qapi/qapi-commands-net.h"
 #include "qom/object.h"
 #include "migration/vmstate.h"
 #include "net/net.h"
@@ -83,6 +94,12 @@ QEMU_BUILD_BUG_ON(RWL_WIRE_SIZES_VERSION != RWL_VERSION);
 /* The most slots of one ring that one run of the bottom half takes. */
 #define REIMS_WLAN_BUDGET 256
 
+/* DHCP's ports, and where the client's address is from the UDP header on. */
+#define DHCP_SERVER_PORT 67
+#define DHCP_CLIENT_PORT 68
+#define DHCP_HARDWARE 9
+#define DHCP_CLIENT 36
+
 /*
  * One ring. The device is the consumer of two and the producer of two; `next`
  * is its own index, and `told` that index as the guest last saw it.
@@ -108,8 +125,16 @@ struct ReimsWlanState {
     QEMUBH *work;
     VMChangeStateEntry *vm_state;
     RvgStation *station;
+    char *radio;
     /* The made-up radio's networks, until realize gives them to it. */
     char *networks;
+    /* The netdev of the wired card, whether this device has its link down... */
+    char *wired;
+    bool wired_down;
+    /* ...and then its address, where it has a card, and the guest's own. */
+    bool as_wired;
+    MACAddr wired_mac;
+    MACAddr guest_mac;
 
     uint32_t status;
     uint32_t config_lo;
@@ -168,6 +193,8 @@ static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
         return;
     }
     rvg_station_reset(s->station);
+    /* The wired card's link comes back from there. */
+    qemu_bh_schedule(s->work);
     s->sending = false;
     qemu_purge_queued_packets(qemu_get_queue(s->nic));
     if (s->holding) {
@@ -327,6 +354,99 @@ static void reims_wlan_sent(NetClientState *nc, ssize_t len)
     qemu_bh_schedule(s->work);
 }
 
+/* Has the wired card's link follow: down while the guest has its Wi-Fi. */
+static void reims_wlan_set_wired(ReimsWlanState *s, bool down)
+{
+    NetClientState *nc;
+
+    if (!s->wired || s->wired_down == down) {
+        return;
+    }
+    nc = qemu_find_netdev(s->wired);
+    if (!nc) {
+        return;
+    }
+    s->wired_down = down;
+    s->as_wired = down && nc->peer &&
+                  nc->peer->info->type == NET_CLIENT_DRIVER_NIC;
+    if (s->as_wired) {
+        s->wired_mac = qemu_get_nic(nc->peer)->conf->macaddr;
+        s->guest_mac = s->conf.macaddr;
+    }
+    qmp_set_link(s->wired, !down, NULL);
+}
+
+/*
+ * Puts one hardware address in another's place as the client of a DHCP
+ * message to a port, and has the UDP checksum follow. Any other frame, one
+ * too short for a message's fixed part among them, is left as it is.
+ */
+static void reims_wlan_dhcp_client(uint8_t *frame, size_t len, uint16_t port,
+                                   const MACAddr *from, const MACAddr *to)
+{
+    uint8_t *ip = frame + ETH_HLEN, *udp;
+    uint32_t sum;
+    size_t at;
+    int i;
+
+    if (len < ETH_HLEN + sizeof(struct ip_header) ||
+        lduw_be_p(frame + 2 * ETH_ALEN) != ETH_P_IP || ip[0] >> 4 != 4 ||
+        (ip[0] & 15) < 5 || ip[9] != IP_PROTO_UDP ||
+        (lduw_be_p(ip + 6) & 0x1fff)) {
+        return;
+    }
+    at = ETH_HLEN + (ip[0] & 15) * 4;
+    udp = frame + at;
+    if (len < at + DHCP_CLIENT + ETH_ALEN || lduw_be_p(udp + 2) != port ||
+        udp[DHCP_HARDWARE] != 1 || udp[DHCP_HARDWARE + 1] != ETH_ALEN ||
+        memcmp(udp + DHCP_CLIENT, from->a, ETH_ALEN)) {
+        return;
+    }
+    memcpy(udp + DHCP_CLIENT, to->a, ETH_ALEN);
+    sum = lduw_be_p(udp + 6);
+    if (!sum) {
+        return; /* the sender took none */
+    }
+    /* RFC 1624, for the three words changed. */
+    sum = ~sum & 0xffff;
+    for (i = 0; i < ETH_ALEN; i += 2) {
+        sum += (~lduw_be_p(from->a + i) & 0xffff) + lduw_be_p(to->a + i);
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = ~sum & 0xffff;
+    stw_be_p(udp + 6, sum ? sum : 0xffff);
+}
+
+/* A frame of the guest's, before the netdev has it. */
+static void reims_wlan_from_guest(ReimsWlanState *s, uint8_t *frame,
+                                  size_t len)
+{
+    if (!s->as_wired || is_multicast_ether_addr(frame + ETH_ALEN)) {
+        return;
+    }
+    memcpy(s->guest_mac.a, frame + ETH_ALEN, ETH_ALEN);
+    reims_wlan_dhcp_client(frame, len, DHCP_SERVER_PORT, &s->guest_mac,
+                           &s->wired_mac);
+}
+
+/* A frame for the guest: itself, or as changed in `copy`, which has room. */
+static const uint8_t *reims_wlan_for_guest(ReimsWlanState *s,
+                                           const uint8_t *frame, size_t len,
+                                           uint8_t *copy)
+{
+    if (!s->as_wired) {
+        return frame;
+    }
+    memcpy(copy, frame, len);
+    if (!memcmp(copy, s->wired_mac.a, ETH_ALEN)) {
+        memcpy(copy, s->guest_mac.a, ETH_ALEN);
+    }
+    reims_wlan_dhcp_client(copy, len, DHCP_CLIENT_PORT, &s->wired_mac,
+                           &s->guest_mac);
+    return copy;
+}
+
 static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
 {
     ReimsWlanRing *r = &s->ring[RWL_RING_TRANSMIT];
@@ -359,6 +479,7 @@ static bool reims_wlan_send_frames(ReimsWlanState *s, bool *more)
         }
         r->next++;
         n--;
+        reims_wlan_from_guest(s, frame, len);
         /* The netdev keeps a copy of one it cannot take yet. */
         s->sending = qemu_send_packet_async(qemu_get_queue(s->nic), frame,
                                             len, reims_wlan_sent) == 0;
@@ -453,7 +574,11 @@ static void reims_wlan_work(void *opaque)
     bool more = false;
 
     /* A stopped VM's memory is left as it is; its next start runs this. */
-    if (!reims_wlan_running(s) || !runstate_is_running()) {
+    if (!runstate_is_running()) {
+        return;
+    }
+    reims_wlan_set_wired(s, reims_wlan_running(s));
+    if (!reims_wlan_running(s)) {
         return;
     }
     RCU_READ_LOCK_GUARD();
@@ -473,6 +598,7 @@ static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
                                   size_t size)
 {
     ReimsWlanState *s = qemu_get_nic_opaque(nc);
+    uint8_t copy[RWL_FRAME_MAX];
     uint32_t n;
 
     if (!reims_wlan_running(s) || size < RWL_FRAME_MIN ||
@@ -492,7 +618,8 @@ static ssize_t reims_wlan_receive(NetClientState *nc, const uint8_t *buf,
             return 0;
         }
     }
-    if (reims_wlan_fill(s, RWL_RING_RECEIVE, buf, size)) {
+    if (reims_wlan_fill(s, RWL_RING_RECEIVE,
+                        reims_wlan_for_guest(s, buf, size, copy), size)) {
         reims_wlan_tell(s, RWL_RING_RECEIVE);
     }
     return size;
@@ -700,7 +827,8 @@ static void reims_wlan_set_station(Object *obj, const char *value,
     if (!s->station) {
         g_free(s->networks);
         s->networks = g_strdup(value);
-    } else if (rvg_station_command(s->station, value) != RVG_OK) {
+    } else if (s->radio ||
+               rvg_station_command(s->station, value) != RVG_OK) {
         error_setg(errp, "%s: x-station: no command of the made-up radio's",
                    TYPE_REIMS_WLAN);
     }
@@ -712,6 +840,7 @@ static void reims_wlan_exit(PCIDevice *dev)
 
     if (s->nic) {
         reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
+        reims_wlan_set_wired(s, false);
         qemu_del_nic(s->nic);
         s->nic = NULL;
     }
@@ -745,15 +874,24 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
     };
     RvgStationConfig c = {
         .struct_size = sizeof(c),
-        .radio = RVG_STATION_RADIO_MADE_UP,
+        .radio = s->radio ? RVG_STATION_RADIO_NETWORK_MANAGER :
+                            RVG_STATION_RADIO_MADE_UP,
         .callbacks = &callbacks,
     };
     RvgStatus status;
     int i;
 
-    if (!s->networks) {
-        error_setg(errp, "%s: the host's own Wi-Fi is not carried yet: "
-                   "x-station names made-up networks", TYPE_REIMS_WLAN);
+    if (!s->radio == !s->networks) {
+        error_setg(errp, "%s: give radio, or x-station for made-up networks",
+                   TYPE_REIMS_WLAN);
+        return;
+    }
+    if (s->radio && strcmp(s->radio, "network-manager")) {
+        error_setg(errp, "%s: radio is network-manager", TYPE_REIMS_WLAN);
+        return;
+    }
+    if (s->wired && !qemu_find_netdev(s->wired)) {
+        error_setg(errp, "%s: wired: no netdev %s", TYPE_REIMS_WLAN, s->wired);
         return;
     }
     if (is_multicast_ether_addr(s->conf.macaddr.a)) {
@@ -787,12 +925,21 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
     s->work = qemu_bh_new_guarded(reims_wlan_work, s,
                                   &qdev->mem_reentrancy_guard);
     status = rvg_station_create(&c, &s->station);
+    if (status != RVG_OK && s->radio) {
+        /* The library's own line has the cause. */
+        warn_report("%s: the guest's Wi-Fi finds no network until the VM "
+                    "starts again: the host's cannot be used: %s",
+                    TYPE_REIMS_WLAN, rvg_status_message(status));
+        c.radio = RVG_STATION_RADIO_MADE_UP;
+        status = rvg_station_create(&c, &s->station);
+    }
     if (status != RVG_OK) {
         error_setg(errp, "%s: rvg_station_create: %s", TYPE_REIMS_WLAN,
                    rvg_status_message(status));
         goto fail;
     }
-    if (rvg_station_command(s->station, s->networks) != RVG_OK) {
+    if (s->networks &&
+        rvg_station_command(s->station, s->networks) != RVG_OK) {
         error_setg(errp, "%s: x-station: no command of the made-up radio's",
                    TYPE_REIMS_WLAN);
         goto fail;
@@ -824,6 +971,8 @@ static const VMStateDescription vmstate_reims_wlan = {
 
 static const Property reims_wlan_properties[] = {
     DEFINE_NIC_PROPERTIES(ReimsWlanState, conf),
+    DEFINE_PROP_STRING("radio", ReimsWlanState, radio),
+    DEFINE_PROP_STRING("wired", ReimsWlanState, wired),
 };
 
 static void reims_wlan_class_init(ObjectClass *klass, const void *data)
