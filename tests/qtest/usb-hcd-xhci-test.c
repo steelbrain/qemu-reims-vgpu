@@ -1183,9 +1183,10 @@ static void tablet_send(XHCITest *x, const TabletEvent *e)
 
 /*
  * What usb-tablet reports, a read at a time, of the events that came between
- * two of the guest's reads. A press or a release goes with the next read, at
- * its own place, unless another one still waits; each keeps its turn. The
- * moves in between leave the last place alone, and wheel steps add up.
+ * two of the guest's reads. A press goes with the next read, at its own place,
+ * unless another change still waits; a release comes behind the drag's last
+ * place, at its own; each keeps its turn. The moves in between leave the last
+ * place alone, and wheel steps add up.
  */
 static void test_xhci_tablet_events_between_reads(void)
 {
@@ -1206,7 +1207,7 @@ static void test_xhci_tablet_events_between_reads(void)
         { "a drag's end: its last place, then the release at its own",
           { { TABLET_MOVE, 500, 600 }, { TABLET_MOVE, 510, 610 },
             { TABLET_RELEASE, 520, 620 }, { TABLET_MOVE, 900, 901 } }, 4,
-          { { 0, 520, 620, 0 }, { 0, 900, 901, 0 } }, 2 },
+          { { 1, 510, 610, 0 }, { 0, 520, 620, 0 }, { 0, 900, 901, 0 } }, 3 },
         { "a press keeps its place when the pointer moves on",
           { { TABLET_PRESS, 300, 400 }, { TABLET_MOVE, 310, 410 },
             { TABLET_MOVE, 320, 420 } }, 3,
@@ -1214,7 +1215,7 @@ static void test_xhci_tablet_events_between_reads(void)
         { "a release that names no place is at the drag's last",
           { { TABLET_MOVE, 700, 800 }, { TABLET_MOVE, 710, 810 },
             { TABLET_RELEASE_IN_PLACE } }, 3,
-          { { 0, 710, 810, 0 } }, 1 },
+          { { 1, 710, 810, 0 }, { 0, 710, 810, 0 } }, 2 },
         { "a double click: four changes in order",
           { { TABLET_MOVE, 100, 100 }, { TABLET_PRESS, 101, 102 },
             { TABLET_RELEASE, 103, 104 }, { TABLET_MOVE, 104, 104 },
