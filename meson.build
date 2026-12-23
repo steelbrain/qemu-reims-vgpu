@@ -833,6 +833,7 @@ libm = cc.find_library('m', required: false)
 threads = dependency('threads')
 util = cc.find_library('util', required: false)
 winmm = []
+powrprof = []
 socket = []
 version_res = []
 coref = []
@@ -853,6 +854,7 @@ if host_os == 'windows'
   synchronization = cc.find_library('synchronization', required: true)
   socket = cc.find_library('ws2_32', required: true)
   winmm = cc.find_library('winmm', required: true)
+  powrprof = cc.find_library('powrprof', required: true)
 
   win = import('windows')
   version_res = win.compile_resources('version.rc',
