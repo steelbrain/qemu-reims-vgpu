@@ -875,6 +875,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
     TPMIf *tpm = tpm_find();
 #endif
     bool cxl_present = false;
+    bool several_ports;
     int i;
     VMBusBridge *vmbus_bridge = vmbus_bridge_find();
     AcpiTable table = { .sig = "DSDT", .rev = 1, .oem_id = x86ms->oem_id,
@@ -906,14 +907,16 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
         aml_append(dev, aml_name_decl("_UID", aml_int(pcmc->pci_root_uid)));
         /*
-         * The host bridge's address, slot 0 function 0: the path of a device
-         * below it then names PCI0@0, the form by which the guest's
-         * Bluetooth stack finds the ACPI methods of reims-bt-uart's node.
-         * The node then holds both _HID and _ADR, where ACPI says a device
-         * should hold one, and iasl warns about it. It is kept: the guest
-         * needs the path, and boots with both there reach the methods.
+         * With a reims-bt-uart, the host bridge's address, slot 0 function 0:
+         * the path of a device below it then names PCI0@0, the form by which
+         * the guest's Bluetooth stack finds the ACPI methods of the port's
+         * node. PCI0 then holds both _HID and _ADR, where ACPI says a device
+         * should hold one, and iasl warns about it.
          */
-        aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
+        if (object_resolve_path_type("", "reims-bt-uart", &several_ports) ||
+            several_ports) {
+            aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
+        }
         aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
         aml_append(dev, build_pci_bridge_edsm());
         aml_append(sb_scope, dev);

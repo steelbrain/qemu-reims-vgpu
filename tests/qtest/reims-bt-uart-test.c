@@ -18,7 +18,8 @@
  * kind 4, the kind, a zero and mode 2; for any other kind, the kind and two
  * zeros.
  *
- * The machine's table: q35's Device (PCI0) holds Name (_ADR, 0).
+ * The machine's table: q35's Device (PCI0) holds Name (_ADR, 0). Without the
+ * port it holds none, which bios-tables-test checks.
  *
  * Its config space: the method registers, 0xe8 to 0xff, read zero after a
  * write.
@@ -414,7 +415,7 @@ static uint8_t *bt_dsdt(QTestState *qts, uint8_t **tables, uint32_t *len)
     return dsdt;
 }
 
-/* q35's Device (PCI0) holds Name (_ADR, 0). */
+/* With the port, q35's Device (PCI0) holds Name (_ADR, 0). */
 static void test_pci0_adr(void)
 {
     static const uint8_t adr[] = { 0x08, '_', 'A', 'D', 'R', 0x00 };
