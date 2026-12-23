@@ -9,6 +9,7 @@
 #include "hw/intc/arm_gicv3_common.h"
 #include "migration/vmstate.h"
 #include "qemu/typedefs.h"
+#include "system/hvf.h"
 
 static bool needed_never(void *opaque)
 {
@@ -23,3 +24,13 @@ const VMStateDescription vmstate_gicv3_hvf = {
     .version_id = 1,
     .minimum_version_id = 1,
 };
+
+uint32_t hvf_msi_spi(uint64_t address, uint32_t data)
+{
+    return 0;
+}
+
+bool hvf_pulse_spi(uint32_t intid)
+{
+    return false;
+}

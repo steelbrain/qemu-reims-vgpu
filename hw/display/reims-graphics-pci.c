@@ -56,17 +56,18 @@
  *    ours into the library waits for. An interrupt is raised by a write of
  *    the vector's irqfd, where the accelerator injects MSI-X through one
  *    (KVM's in-kernel irqchip) and MSI-X is enabled; by a request to the
- *    hypervisor's APIC on the raising thread, where the accelerator has no
- *    irqfds but its APIC is the hypervisor's (WHPX's kernel-irqchip) and the
- *    enabled vector is unmasked; and by a BH otherwise. Neither the irqfd's
- *    write nor the request waits for the BQL or the main loop, and the lock
- *    the request takes is held for nothing that waits. The BH runs in the
- *    main loop, so a long turn of the main loop holds the interrupt back,
- *    and the guest takes no completion meanwhile. route_doorbell applies
- *    its change under the BQL before it returns. The BQL's holders wait for
- *    a library thread inside it in the device's quiesce and its save alone,
- *    for 5 s at most, which are then refused (docs/api.md section 5); the
- *    release at QEMU's quit runs with the BQL let go.
+ *    hypervisor's APIC or GIC on the raising thread, where the accelerator
+ *    has no irqfds but its interrupt controller is the hypervisor's (WHPX's
+ *    and HVF's kernel-irqchip) and the enabled vector is unmasked; and by a
+ *    BH otherwise. Neither the irqfd's write nor the request waits for the
+ *    BQL or the main loop, and the lock the request takes is held for nothing
+ *    that waits. The BH runs in the main loop, so a long turn of the main
+ *    loop holds the interrupt back, and the guest takes no completion
+ *    meanwhile. route_doorbell applies its change under the BQL before it
+ *    returns. The BQL's holders wait for a library thread inside it in the
+ *    device's quiesce and its save alone, for 5 s at most, which are then
+ *    refused (docs/api.md section 5); the release at QEMU's quit runs with
+ *    the BQL let go.
  *
  * The device has the displays property's count of displays, 1 to
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
@@ -147,6 +148,7 @@
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/host-wake.h"
+#include "system/hvf.h"
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
@@ -355,15 +357,17 @@ struct ReimsGraphicsPCIState {
     /* The windows were told that the hypervisor gave up on the VM. */
     bool vm_failed;
     /*
-     * Where the accelerator has no irqfds and its APIC is the hypervisor's
-     * (WHPX), the vector's message while MSI-X is enabled, which a raise
-     * delivers on its own thread (whpx_send_msi_direct).
+     * Where the accelerator has no irqfds and its APIC or GIC is the
+     * hypervisor's (WHPX, HVF), the vector's message while MSI-X is enabled,
+     * which a raise delivers on its own thread (whpx_send_msi_direct,
+     * hvf_pulse_spi).
      */
     bool msi_direct_made;   /* set at realize, msi_lock initialised */
     QemuMutex msi_lock;     /* held for no call of the library's */
     bool msi_direct_on;     /* BQL protected: the vector notifiers are ours */
     bool msi_unmasked;      /* msi_lock protected: the message is current */
     MSIMessage msi_message; /* msi_lock protected */
+    uint32_t msi_spi;       /* msi_lock protected: the message's SPI on HVF */
 
     /*
      * The guest's Shared pool: the range reserved for it at realize, and the
@@ -429,7 +433,8 @@ static void reims_graphics_pci_raise_interrupt_cb(void *ctx, uint32_t vector)
         smp_mb();
         qemu_mutex_lock(&s->msi_lock);
         if (s->msi_unmasked) {
-            sent = whpx_send_msi_direct(s->msi_message.address,
+            sent = s->msi_spi ? hvf_pulse_spi(s->msi_spi) :
+                   whpx_send_msi_direct(s->msi_message.address,
                                         s->msi_message.data);
         }
         qemu_mutex_unlock(&s->msi_lock);
@@ -563,9 +568,11 @@ static int reims_graphics_pci_direct_unmask(PCIDevice *dev, unsigned vector,
                                             MSIMessage msg)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
+    uint32_t spi = hvf_msi_spi(msg.address, msg.data);
 
     WITH_QEMU_LOCK_GUARD(&s->msi_lock) {
         s->msi_message = msg;
+        s->msi_spi = spi;
         s->msi_unmasked = true;
     }
     return 0;
@@ -3828,7 +3835,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
             goto fail;
         }
         s->irqfd_made = true;
-    } else if (whpx_enabled() && whpx_irqchip_in_kernel()) {
+    } else if ((whpx_enabled() && whpx_irqchip_in_kernel()) ||
+               (hvf_enabled() && hvf_irqchip_in_kernel())) {
         qemu_mutex_init(&s->msi_lock);
         s->msi_direct_made = true;
     }

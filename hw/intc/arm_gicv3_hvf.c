@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "hw/intc/arm_gicv2m.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
@@ -622,6 +623,29 @@ static void hvf_gicv3_set_irq(void *opaque, int irq, int level)
         return;
     }
     hv_gic_set_spi(GIC_INTERNAL + irq, !!level);
+}
+
+uint32_t hvf_msi_spi(uint64_t address, uint32_t data)
+{
+    return hvf_enabled() && hvf_irqchip_in_kernel() ?
+           gicv2m_msi_intid(address, data) : 0;
+}
+
+/*
+ * hv_gic_set_spi reads no state of QEMU's, and is not among the calls that
+ * Hypervisor.framework's header keeps to a vCPU's own thread, so no BQL is
+ * needed. Each call that sets the level makes an edge, whatever the line was,
+ * so a pulse from another thread between the two calls hides none. The second
+ * call is for an SPI the guest configured as level: the GIC ignores it for an
+ * edge.
+ */
+bool hvf_pulse_spi(uint32_t intid)
+{
+    if (hv_gic_set_spi(intid, true) != HV_SUCCESS) {
+        return false;
+    }
+    hv_gic_set_spi(intid, false);
+    return true;
 }
 
 static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)

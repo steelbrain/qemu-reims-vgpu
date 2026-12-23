@@ -29,9 +29,12 @@
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/intc/arm_gicv2m.h"
 #include "hw/pci/msi.h"
 #include "hw/core/qdev-properties.h"
+#include "system/address-spaces.h"
 #include "system/kvm.h"
+#include "system/memory.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qom/object.h"
@@ -135,6 +138,30 @@ static const MemoryRegionOps gicv2m_ops = {
     .write = gicv2m_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
+
+uint32_t gicv2m_msi_intid(hwaddr address, uint32_t data)
+{
+    MemoryRegionSection section = memory_region_find(get_system_memory(),
+                                                     address, 4);
+    uint32_t intid = data & 0x3ff;
+    ARMGICv2mState *s;
+
+    if (!section.mr) {
+        return 0;
+    }
+    if (section.mr->ops != &gicv2m_ops ||
+        section.offset_within_region != V2M_MSI_SETSPI_NS) {
+        intid = 0;
+    } else {
+        s = section.mr->opaque;
+        if (intid < s->base_spi + 32 ||
+            intid >= s->base_spi + 32 + s->num_spi) {
+            intid = 0;
+        }
+    }
+    memory_region_unref(section.mr);
+    return intid;
+}
 
 static void gicv2m_realize(DeviceState *dev, Error **errp)
 {

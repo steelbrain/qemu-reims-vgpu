@@ -38,6 +38,20 @@ extern bool hvf_nested_virt;
 
 void hvf_nested_virt_enable(bool nested_virt);
 
+/*
+ * The interrupt ID of the SPI of the hypervisor's GIC that the MSI of
+ * @address and @data pulses, for hvf_pulse_spi, or 0 where the GIC is not the
+ * hypervisor's (hvf_irqchip_in_kernel()) or the message is no GICv2m frame's.
+ * Called with the BQL held.
+ */
+uint32_t hvf_msi_spi(uint64_t address, uint32_t data);
+/*
+ * Pulses the SPI hvf_msi_spi answered as the MSI's write does, on any thread,
+ * with the BQL held or not. False, with nothing delivered, where the
+ * hypervisor refused it.
+ */
+bool hvf_pulse_spi(uint32_t intid);
+
 #define TYPE_HVF_ACCEL ACCEL_CLASS_NAME("hvf")
 
 typedef struct HVFState HVFState;
