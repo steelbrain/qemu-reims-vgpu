@@ -349,9 +349,10 @@ typedef struct WhpxMappedAhead {
     QSLIST_ENTRY(WhpxMappedAhead) next;
 } WhpxMappedAhead;
 
-static QSLIST_HEAD(, WhpxMappedAhead) whpx_mapped_ahead =
+typedef QSLIST_HEAD(, WhpxMappedAhead) WhpxAheadList;
+static WhpxAheadList whpx_mapped_ahead =
     QSLIST_HEAD_INITIALIZER(whpx_mapped_ahead);
-static QSLIST_HEAD(, WhpxMappedAhead) whpx_unmapped_ahead =
+static WhpxAheadList whpx_unmapped_ahead =
     QSLIST_HEAD_INITIALIZER(whpx_unmapped_ahead);
 static QemuMutex whpx_mapped_ahead_lock;
 
@@ -361,18 +362,20 @@ static void __attribute__((__constructor__)) whpx_mapped_ahead_init(void)
 }
 
 /*
- * Takes the entry a device mapped ahead for exactly @gpa, @size and @host, if
- * any: true where the listener's map of that section is already done.
+ * Takes the entry for exactly @gpa, @size and @host off @list, if any: true
+ * where the listener's map or unmap of that section is already done. An unmap
+ * ahead has no host address: NULL.
  */
-static bool whpx_take_mapped_ahead(uint64_t gpa, uint64_t size, void *host)
+static bool whpx_take_ahead(WhpxAheadList *list, uint64_t gpa, uint64_t size,
+                            void *host)
 {
     WhpxMappedAhead *m;
     bool found = false;
 
     qemu_mutex_lock(&whpx_mapped_ahead_lock);
-    QSLIST_FOREACH(m, &whpx_mapped_ahead, next) {
+    QSLIST_FOREACH(m, list, next) {
         if (m->gpa == gpa && m->size == size && m->host == host) {
-            QSLIST_REMOVE(&whpx_mapped_ahead, m, WhpxMappedAhead, next);
+            QSLIST_REMOVE(list, m, WhpxMappedAhead, next);
             g_free(m);
             found = true;
             break;
@@ -409,31 +412,9 @@ void whpx_unmap_ahead(uint64_t gpa, uint64_t size, void *host)
 {
     struct whpx_state *whpx = &whpx_global;
 
-    if (whpx_take_mapped_ahead(gpa, size, host)) {
+    if (whpx_take_ahead(&whpx_mapped_ahead, gpa, size, host)) {
         whp_dispatch.WHvUnmapGpaRange(whpx->partition, gpa, size);
     }
-}
-
-/*
- * Takes the entry a device unmapped ahead for exactly @gpa and @size, if any:
- * true where the listener's unmap of that section is already done.
- */
-static bool whpx_take_unmapped_ahead(uint64_t gpa, uint64_t size)
-{
-    WhpxMappedAhead *m;
-    bool found = false;
-
-    qemu_mutex_lock(&whpx_mapped_ahead_lock);
-    QSLIST_FOREACH(m, &whpx_unmapped_ahead, next) {
-        if (m->gpa == gpa && m->size == size) {
-            QSLIST_REMOVE(&whpx_unmapped_ahead, m, WhpxMappedAhead, next);
-            g_free(m);
-            found = true;
-            break;
-        }
-    }
-    qemu_mutex_unlock(&whpx_mapped_ahead_lock);
-    return found;
 }
 
 bool whpx_unmap_before_del(uint64_t gpa, uint64_t size)
@@ -459,7 +440,7 @@ bool whpx_unmap_before_del(uint64_t gpa, uint64_t size)
     qemu_mutex_unlock(&whpx_mapped_ahead_lock);
     hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition, gpa, size);
     if (FAILED(hr)) {
-        whpx_take_unmapped_ahead(gpa, size);
+        whpx_take_ahead(&whpx_unmapped_ahead, gpa, size, NULL);
         return false;
     }
     return true;
@@ -519,7 +500,7 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 
     if (!add) {
         /* A device unmapped it ahead, outside the BQL: the unmap is done. */
-        if (whpx_take_unmapped_ahead(gva, size)) {
+        if (whpx_take_ahead(&whpx_unmapped_ahead, gva, size, NULL)) {
             return;
         }
         hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition,
@@ -536,7 +517,8 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
 
     /* A device mapped it ahead, outside the BQL: the map is done. */
-    if (writable && whpx_take_mapped_ahead(gva, size, mem)) {
+    if (writable &&
+        whpx_take_ahead(&whpx_mapped_ahead, gva, size, mem)) {
         return;
     }
 
