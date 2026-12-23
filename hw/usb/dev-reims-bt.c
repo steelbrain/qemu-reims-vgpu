@@ -25,6 +25,15 @@
  * whatever the endpoint's packet size: a guest's driver finds each packet's
  * length in its header, and an early end reads as a short transfer.
  *
+ * Events and data come on endpoints of their own, which a guest reads each at
+ * its own pace, so the controller's order is kept here: ACL data waits until
+ * the guest has read every event the controller gave before it, each to its
+ * last byte, and no later one. An event says what the data after it is: that
+ * its link is there, or that it is encrypted. macOS 26.7.2 fails a pairing
+ * whose first key it reads before the event that encrypted the link
+ * (measured). Data that waits for a guest that reads no events goes with the
+ * adapter's reset, as the events do.
+ *
  * The address property is the VM's own, most significant byte first; unset,
  * it is QEMU's next default for a NIC. The guest's LE identity, which the
  * controller names to the arbiter, is that address with its two top bits set,
@@ -87,6 +96,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBReimsBtState, USB_REIMS_BT)
 /* One packet for the guest, its kind's byte left out. */
 typedef struct BtPacket {
     QSIMPLEQ_ENTRY(BtPacket) next;
+    /* It waits until the guest has read this many events (events_read). */
+    uint64_t after;
     uint32_t len;
     uint32_t sent;
     uint8_t data[];
@@ -109,6 +120,12 @@ struct USBReimsBtState {
     BtQueue acl;
     BtQueue sco;
     size_t held;
+    /*
+     * The events queued since the adapter's last reset, and how many of them
+     * the guest has read whole.
+     */
+    uint64_t events_queued;
+    uint64_t events_read;
 
     /* The guest's data, up to the end of the packet it starts. */
     GByteArray *acl_out;
@@ -234,6 +251,8 @@ static void reims_bt_drop_all(USBReimsBtState *s)
     reims_bt_drop_queue(s, &s->events);
     reims_bt_drop_queue(s, &s->acl);
     reims_bt_drop_queue(s, &s->sco);
+    s->events_queued = 0;
+    s->events_read = 0;
     g_byte_array_set_size(s->in, 0);
     g_byte_array_set_size(s->acl_out, 0);
     g_byte_array_set_size(s->sco_out, 0);
@@ -266,6 +285,7 @@ static void reims_bt_queue_packet(USBReimsBtState *s, size_t len)
     uint8_t kind = s->in->data[0];
     BtPacket *packet = g_malloc(sizeof(*packet) + len - 1);
 
+    packet->after = 0;
     packet->len = len - 1;
     packet->sent = 0;
     memcpy(packet->data, s->in->data + 1, len - 1);
@@ -273,8 +293,10 @@ static void reims_bt_queue_packet(USBReimsBtState *s, size_t len)
     switch (kind) {
     case H4_EVENT:
         QSIMPLEQ_INSERT_TAIL(&s->events, packet, next);
+        s->events_queued++;
         break;
     case H4_ACL:
+        packet->after = s->events_queued;
         QSIMPLEQ_INSERT_TAIL(&s->acl, packet, next);
         break;
     default:
@@ -386,10 +408,11 @@ static void reims_bt_handle_control(USBDevice *dev, USBPacket *p, int request,
 }
 
 /*
- * The next bytes of `queue`'s first packet, or a NAK where it has none, which
- * the queue's next packet ends (reims_bt_pull). An isochronous endpoint has no
- * NAK: its frame ends empty, so the guest's transfers go on at the bus's pace,
- * and it takes at most one USB packet a frame.
+ * The next bytes of `queue`'s first packet, or a NAK where it has none or the
+ * packet waits for an event the guest has not read, which reims_bt_pull ends
+ * once there is one to read. An isochronous endpoint has no NAK: its frame ends
+ * empty, so the guest's transfers go on at the bus's pace, and it takes at most
+ * one USB packet a frame.
  */
 static void reims_bt_packet_in(USBReimsBtState *s, BtQueue *queue,
                                USBPacket *p)
@@ -397,7 +420,7 @@ static void reims_bt_packet_in(USBReimsBtState *s, BtQueue *queue,
     BtPacket *packet = QSIMPLEQ_FIRST(queue);
     size_t n;
 
-    if (!packet) {
+    if (!packet || packet->after > s->events_read) {
         if (p->ep->nr != EP_SCO) {
             p->status = USB_RET_NAK;
         }
@@ -415,7 +438,10 @@ static void reims_bt_packet_in(USBReimsBtState *s, BtQueue *queue,
     QSIMPLEQ_REMOVE_HEAD(queue, next);
     s->held -= packet->len;
     g_free(packet);
-    /* Room for what the controller still holds. */
+    if (p->ep->nr == EP_EVENT) {
+        s->events_read++;
+    }
+    /* Room for what the controller still holds, and data that waited. */
     qemu_bh_schedule(s->waiting);
 }
 

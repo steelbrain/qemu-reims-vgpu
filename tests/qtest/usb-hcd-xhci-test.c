@@ -13,6 +13,11 @@
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
 #include "qobject/qdict.h"
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 
 /* capability registers */
 #define XHCI_CAPLENGTH          0x00
@@ -102,6 +107,7 @@
 #define EP_TYPE_BULK_OUT        2
 #define EP_TYPE_CONTROL         4
 #define EP_TYPE_ISOCH_IN        5
+#define EP_TYPE_BULK_IN         6
 #define EP_TYPE_INTR_IN         7
 
 #define EP_STATE_MASK           0x7
@@ -1614,6 +1620,247 @@ static void test_xhci_reims_bt_long_transfers(void)
     }
 }
 
+#ifndef _WIN32
+/* The socket of the service that shares the host's adapter (reims-vgpu). */
+#define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
+#define BT_SERVICE     BT_SERVICE_DIR "/guests"
+
+/*
+ * Listens where the service does, so that the test gives the adapter its
+ * packets, in their order. -1, and the test is skipped, where the directory
+ * cannot be made: it needs a /run of the test's own (unshare -Urm, then a
+ * tmpfs there).
+ */
+static int bt_service_listen(void)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = BT_SERVICE };
+    int fd;
+
+    if (mkdir(BT_SERVICE_DIR, 0700) < 0) {
+        g_test_skip("No directory for the service's socket");
+        return -1;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), ==, 0);
+    g_assert_cmpint(listen(fd, 4), ==, 0);
+    return fd;
+}
+
+static void bt_service_end(int listener)
+{
+    close(listener);
+    g_unlink(BT_SERVICE);
+    g_rmdir(BT_SERVICE_DIR);
+}
+
+/*
+ * The guest sends HCI Reset, at which the adapter links to the service: the
+ * link, once the guest's name and its Reset came on it.
+ */
+static int bt_service_link(XHCITest *x, BtControl *c, int listener)
+{
+    static const uint8_t request[8] = { 0x20, 0x00, [6] = 3 };
+    static const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0 };
+    struct pollfd waits = { .fd = listener, .events = POLLIN };
+    uint8_t got[11 + sizeof(reset)];
+    int link;
+
+    bt_control(x, c, request, reset + 1, 3);
+    g_assert_cmpint(poll(&waits, 1, 10000), ==, 1);
+    link = accept(listener, NULL, NULL);
+    g_assert_cmpint(link, >=, 0);
+    g_assert_cmpint(recv(link, got, sizeof(got), MSG_WAITALL), ==,
+                    sizeof(got));
+    g_assert_cmpmem(got + 11, sizeof(reset), reset, sizeof(reset));
+    return link;
+}
+
+/*
+ * The service's bytes reach the adapter on a thread of its own: up to `ms`
+ * milliseconds for the next event of the controller's, a frame of the bus in
+ * each. Whether one came.
+ */
+static bool bt_wait(XHCITest *x, int ms)
+{
+    while (!(qtest_readl(x->qts, x->event_ring + 16 * x->event_idx + 12) &
+             TRB_C)) {
+        if (ms-- == 0) {
+            return false;
+        }
+        g_usleep(1000);
+        qtest_clock_step(x->qts, BT_FRAME * XHCI_MICROFRAME_NS);
+    }
+    return true;
+}
+
+/* The next read to end is the one at `trb`, of `size` bytes, with `want`. */
+static void bt_expect(XHCITest *x, uint64_t trb, uint64_t data,
+                      unsigned int size, const uint8_t *want, unsigned int len)
+{
+    uint8_t got[BT_READ];
+    uint32_t status;
+
+    g_assert_true(bt_wait(x, 10000));
+    g_assert_cmphex(xhci_transfer_event(x, &status), ==, trb);
+    g_assert_cmpuint(size - TRB_GET_PARAM(status), ==, len);
+    qtest_memread(x->qts, data, got, len);
+    g_assert_cmpmem(got, len, want, len);
+}
+
+/* Two packets of data, each after its kind's byte. */
+static const uint8_t bt_data[2][9] = {
+    { 0x02, 0x40, 0x20, 4, 0, 0xa0, 0xa1, 0xa2, 0xa3 },
+    { 0x02, 0x40, 0x20, 4, 0, 0xb0, 0xb1, 0xb2, 0xb3 },
+};
+
+/* The answer to the guest's Reset, after its kind's byte. */
+static const uint8_t bt_reset_done[] = {
+    0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00
+};
+
+/*
+ * Data comes after the events the controller gave before it, though the guest
+ * reads both endpoints at once: here an answer and an event that takes three
+ * reads. An event the controller gave after data does not hold it.
+ */
+static void test_xhci_reims_bt_data_after_events(void)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    enum { READ = 16, LONG = 40, EVENTS = 4 };
+    uint8_t packets[sizeof(bt_reset_done) + 1 + LONG + sizeof(bt_data[0])];
+    uint8_t *event = packets + sizeof(bt_reset_done);
+    uint64_t events, acl, data, acl_data;
+    BtControl control = { 0 };
+    int listener, link, i;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return;
+    }
+    listener = bt_service_listen();
+    if (listener < 0) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+    control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    bt_control(&x, &control, set_configuration, NULL, 0);
+    events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+    acl = xhci_configure_ep(&x, 5, EP_TYPE_BULK_IN, 0, 64);
+    data = xhci_alloc_page(&x);
+    acl_data = xhci_alloc_page(&x);
+    for (i = 0; i < EVENTS; i++) {
+        xhci_write_trb(&x, events + 16 * i, data + READ * i, READ,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    }
+    for (i = 0; i < 2; i++) {
+        xhci_write_trb(&x, acl + 16 * i, acl_data + BT_READ * i, BT_READ,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 5);
+    link = bt_service_link(&x, &control, listener);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    memcpy(packets, bt_reset_done, sizeof(bt_reset_done));
+    /* an LE Meta event */
+    event[0] = 0x04;
+    event[1] = 0x3e;
+    event[2] = LONG - 2;
+    for (i = 2; i < LONG; i++) {
+        event[1 + i] = i;
+    }
+    memcpy(event + 1 + LONG, bt_data[0], sizeof(bt_data[0]));
+    g_assert_cmpint(send(link, packets, sizeof(packets), 0), ==,
+                    sizeof(packets));
+    bt_expect(&x, events, data, READ, bt_reset_done + 1,
+              sizeof(bt_reset_done) - 1);
+    for (i = 0; i < 3; i++) {
+        bt_expect(&x, events + 16 * (1 + i), data + READ * (1 + i), READ,
+                  event + 1 + READ * i, MIN(READ, LONG - READ * i));
+    }
+    bt_expect(&x, acl, acl_data, BT_READ, bt_data[0] + 1,
+              sizeof(bt_data[0]) - 1);
+
+    /* No read of events is left. */
+    memcpy(packets, bt_data[1], sizeof(bt_data[1]));
+    memcpy(packets + sizeof(bt_data[1]), event, 1 + LONG);
+    g_assert_cmpint(send(link, packets, sizeof(bt_data[1]) + 1 + LONG, 0), ==,
+                    sizeof(bt_data[1]) + 1 + LONG);
+    bt_expect(&x, acl + 16, acl_data + BT_READ, BT_READ, bt_data[1] + 1,
+              sizeof(bt_data[1]) - 1);
+
+    close(link);
+    xhci_test_end(&x);
+    bt_service_end(listener);
+}
+
+/*
+ * A guest that reads no events gets no data that came after one, and the
+ * adapter's reset drops both: the data after it comes, and that alone.
+ */
+static void test_xhci_reims_bt_reset_ends_wait(void)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    uint8_t packets[sizeof(bt_reset_done) + sizeof(bt_data[0])];
+    uint64_t events, acl, data;
+    BtControl control = { 0 };
+    int listener, link;
+    uint32_t event;
+    uint8_t end;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return;
+    }
+    listener = bt_service_listen();
+    if (listener < 0) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+    control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    bt_control(&x, &control, set_configuration, NULL, 0);
+    events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+    acl = xhci_configure_ep(&x, 5, EP_TYPE_BULK_IN, 0, 64);
+    data = xhci_alloc_page(&x);
+    xhci_write_trb(&x, acl, data, BT_READ,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 5);
+    link = bt_service_link(&x, &control, listener);
+    memcpy(packets, bt_reset_done, sizeof(bt_reset_done));
+    memcpy(packets + sizeof(bt_reset_done), bt_data[0], sizeof(bt_data[0]));
+    g_assert_cmpint(send(link, packets, sizeof(packets), 0), ==,
+                    sizeof(packets));
+    g_assert_false(bt_wait(&x, 200));
+
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), PORTSC_PP | PORTSC_PR);
+    while (xhci_next_event(&x, NULL, &event)) {
+        g_assert_cmpuint(TRB_GET_TYPE(event), !=, ER_TRANSFER);
+    }
+    g_assert_cmpint(recv(link, &end, 1, 0), ==, 0);
+    close(link);
+
+    link = bt_service_link(&x, &control, listener);
+    g_assert_cmpint(send(link, bt_data[1], sizeof(bt_data[1]), 0), ==,
+                    sizeof(bt_data[1]));
+    bt_expect(&x, acl, data, BT_READ, bt_data[1] + 1, sizeof(bt_data[1]) - 1);
+
+    xhci_write_trb(&x, events, data, BT_READ,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    g_assert_cmpint(send(link, bt_reset_done, sizeof(bt_reset_done), 0), ==,
+                    sizeof(bt_reset_done));
+    bt_expect(&x, events, data, BT_READ, bt_reset_done + 1,
+              sizeof(bt_reset_done) - 1);
+
+    close(link);
+    xhci_test_end(&x);
+    bt_service_end(listener);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -1655,6 +1902,12 @@ int main(int argc, char **argv)
                    test_xhci_reims_bt_host_address);
     qtest_add_func("/xhci/pci/reims-bt/long-transfers",
                    test_xhci_reims_bt_long_transfers);
+#ifndef _WIN32
+    qtest_add_func("/xhci/pci/reims-bt/data-after-events",
+                   test_xhci_reims_bt_data_after_events);
+    qtest_add_func("/xhci/pci/reims-bt/reset-ends-wait",
+                   test_xhci_reims_bt_reset_ends_wait);
+#endif
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
