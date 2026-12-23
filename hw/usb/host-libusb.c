@@ -54,6 +54,7 @@
 #include "qemu/module.h"
 #include "qemu/thread.h"
 #include "block/thread-pool.h"
+#include "system/host-wake.h"
 #include "system/runstate.h"
 #include "system/system.h"
 #include "trace.h"
@@ -129,6 +130,9 @@ struct USBHostDevice {
     QEMUBH                           *bh_postld;
     bool                             bh_postld_pending;
     Notifier                         exit;
+    Notifier                         wake;
+    QEMUTimer                        *back_timer;
+    int                              back_tries;
 
     /* request queues */
     QTAILQ_HEAD(, USBHostRequest)    requests;
@@ -1424,9 +1428,33 @@ static void usb_host_abort_xfers(USBHostDevice *s)
     }
 }
 
+/*
+ * Whether the host has taken the device from QEMU and given it to a driver of
+ * its own.
+ *
+ * Only Linux is asked: a Mac's libusb calls an interface that QEMU has claimed
+ * one with a driver.
+ */
+static bool usb_host_lost(USBHostDevice *s)
+{
+#ifdef CONFIG_LINUX
+    int i;
+
+    for (i = 0; s->dh && i < USB_MAX_INTERFACES; i++) {
+        if (s->ifs[i].claimed &&
+            libusb_kernel_driver_active(s->dh, i) == 1) {
+            trace_usb_host_lost(s->bus_num, s->addr, i);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 static int usb_host_close(USBHostDevice *s)
 {
     USBDevice *udev = USB_DEVICE(s);
+    bool lost;
 
     if (s->dh == NULL) {
         return -1;
@@ -1442,8 +1470,14 @@ static int usb_host_close(USBHostDevice *s)
         usb_device_detach(udev);
     }
 
+    /*
+     * A device that the host's own driver has is not QEMU's to reset. A Linux
+     * host's kernel crashes on it where usb-storage is only just taking the
+     * device up.
+     */
+    lost = usb_host_lost(s);
     usb_host_release_interfaces(s);
-    if (s->reset_on_close) {
+    if (s->reset_on_close && !lost) {
         libusb_reset_device(s->dh);
     }
     usb_host_attach_kernel(s);
@@ -1473,6 +1507,63 @@ static void usb_host_nodev(USBHostDevice *s)
                                           &DEVICE(s)->mem_reentrancy_guard);
     }
     qemu_bh_schedule(s->bh_nodev);
+}
+
+static void usb_host_take_back_in(USBHostDevice *s, int ms)
+{
+    timer_mod_anticipate(s->back_timer,
+                         qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + ms);
+}
+
+/*
+ * Resets and claims a device again that a driver of the host's has. The driver
+ * is detached first, which one that is still taking the device up refuses, as
+ * a reset must not meet it then: usb_host_close.
+ */
+static void usb_host_take_back(void *opaque)
+{
+    USBHostDevice *s = opaque;
+    int i;
+
+    if (usb_host_lost(s)) {
+        for (i = 0; i < USB_MAX_INTERFACES; i++) {
+            if (s->ifs[i].claimed) {
+                libusb_detach_kernel_driver(s->dh, i);
+            }
+        }
+        if (!usb_host_lost(s)) {
+            usb_host_set_interface_wait(s);
+            if (libusb_reset_device(s->dh) != 0) {
+                usb_host_nodev(s);
+            }
+        } else if (++s->back_tries < 10) {
+            usb_host_take_back_in(s, 100);
+            return;
+        } else {
+            usb_host_nodev(s);
+        }
+    }
+    s->back_tries = 0;
+}
+
+/*
+ * The host has woken from sleep. A Linux host resets a device whose port lost
+ * its power, as after a sleep to RAM, takes it from QEMU, as usbfs has no way
+ * to go on with it, and gives it to the host's own driver.
+ *
+ * A device with a transfer under way, a keyboard's say, is closed as that
+ * transfer ends, and the guest sees it plugged in anew. One that the guest
+ * resets, as it does a disk whose read failed, is taken back then. An idle
+ * device stays with the host, whose desktop may mount a disk that the guest
+ * has mounted. So it is taken back here, and the guest sees nothing.
+ *
+ * The host is still giving its devices to their drivers as QEMU wakes, hence
+ * the wait. It is shorter than the second for which usb-storage keeps a
+ * stick's disk from the host.
+ */
+static void usb_host_woke(Notifier *n, void *data)
+{
+    usb_host_take_back_in(container_of(n, USBHostDevice, wake), 500);
 }
 
 static void usb_host_exit_notifier(struct Notifier *n, void *data)
@@ -1576,6 +1667,9 @@ static void usb_host_realize(USBDevice *udev, Error **errp)
 
     s->exit.notify = usb_host_exit_notifier;
     qemu_add_exit_notifier(&s->exit);
+    s->back_timer = timer_new_ms(QEMU_CLOCK_REALTIME, usb_host_take_back, s);
+    s->wake.notify = usb_host_woke;
+    qemu_add_host_wake_notifier(&s->wake);
 
     QTAILQ_INSERT_TAIL(&hostdevs, s, next);
     usb_host_auto_check(NULL);
@@ -1596,6 +1690,8 @@ static void usb_host_unrealize(USBDevice *udev)
     USBHostDevice *s = USB_HOST_DEVICE(udev);
 
     qemu_remove_exit_notifier(&s->exit);
+    notifier_remove(&s->wake);
+    timer_free(s->back_timer);
     QTAILQ_REMOVE(&hostdevs, s, next);
     usb_host_close(s);
     /*
@@ -2083,6 +2179,12 @@ static void usb_host_handle_reset(USBDevice *udev)
         return;
     }
     if (!s->allow_all_guest_resets && udev->addr == 0) {
+        return;
+    }
+
+    if (usb_host_lost(s)) {
+        /* Its guest's transfer failed as the host woke: usb_host_woke. */
+        usb_host_take_back_in(s, 100);
         return;
     }
 
