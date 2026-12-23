@@ -77,7 +77,11 @@ typedef struct HWVoiceOut {
      */
     bool trimmed;
     int64_t trim_mhz;
-    /* The trim of a voice whose driver tells audio_pcm_hw_held_out(). */
+    /*
+     * The trim of a voice whose driver tells audio_pcm_hw_held_out() or
+     * audio_pcm_hw_margin_out(). One that waits, unless the driver's init_out
+     * made another (audio_trim_init()).
+     */
     AudioTrim trim;
 
     QLIST_HEAD (sw_out_listhead, SWVoiceOut) sw_head;
@@ -280,6 +284,9 @@ void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz);
  * guest's clock and its host's part (trim.h).
  */
 void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held);
+
+/* The same, for a driver that knows the voice's margin (trim.h), in us. */
+void audio_pcm_hw_margin_out(HWVoiceOut *hw, int64_t margin_us);
 
 typedef struct RateCtl {
     int64_t start_ticks;

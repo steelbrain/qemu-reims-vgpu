@@ -504,19 +504,13 @@ void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz)
     }
 }
 
-void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held)
+void audio_pcm_hw_margin_out(HWVoiceOut *hw, int64_t margin_us)
 {
     AudioTrim *t = &hw->trim;
     unsigned head = t->head;
 
-    if (!held) {
-        if (audio_trim_dry(t)) {
-            audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
-        }
-        return;
-    }
-    audio_trim_read(t, qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
-                    muldiv64(held, 1000000, hw->info.freq));
+    audio_trim_read(t, qemu_clock_get_ns(QEMU_CLOCK_REALTIME), margin_us);
+    /* A bucket closed: the offset may have changed. */
     if (t->head != head) {
         trace_audio_trim_out(hw, t->waits, audio_trim_bucket(t, 0)->least_us,
                              t->drift_mhz, t->keep_us, t->offset_hz,
@@ -524,6 +518,17 @@ void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held)
         if (!t->waits) {
             audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
         }
+    }
+}
+
+void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held)
+{
+    AudioTrim *t = &hw->trim;
+
+    if (held) {
+        audio_pcm_hw_margin_out(hw, muldiv64(held, 1000000, hw->info.freq));
+    } else if (audio_trim_dry(t)) {
+        audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
     }
 }
 

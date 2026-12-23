@@ -325,7 +325,9 @@ static HW *glue(audio_pcm_hw_add_new_, TYPE)(AudioMixengBackend *s,
 
     glue(audio_pcm_hw_alloc_resources_, TYPE)(hw);
 #ifdef DAC
-    audio_trim_init_waiting(&hw->trim, hw->info.freq);
+    if (!hw->trim.freq) {
+        audio_trim_init_waiting(&hw->trim, hw->info.freq);
+    }
 #endif
 
     QLIST_INSERT_HEAD (&s->glue (hw_head_, TYPE), hw, entries);

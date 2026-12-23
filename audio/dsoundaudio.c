@@ -134,8 +134,6 @@ typedef struct {
     bool primed;
     /* The times the audio written ran out before the write cursor. */
     uint32_t gaps;
-    /* The trim of the voice's rate. */
-    AudioTrim trim;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -397,14 +395,6 @@ static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost)
     return *buffer_lost ? dsound_restore_out(ds) : hr;
 }
 
-/* Play the voice's soft voices at its trim's offset. */
-static void dsound_trim_apply(HWVoiceOut *hw)
-{
-    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
-
-    audio_pcm_hw_trim_out(hw, (int64_t)ds->trim.offset_hz * 1000);
-}
-
 /*
  * Place the write position DSOUND_RESERVE_US past the write cursor @wpos, with
  * silence from the write cursor to it. Where the buffer is too short for that,
@@ -420,13 +410,13 @@ static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 
     if (ds->primed) {
         ds->gaps++;
-        audio_trim_gap(&ds->trim);
+        audio_trim_gap(&hw->trim);
     } else {
-        audio_trim_restart(&ds->trim);
+        audio_trim_restart(&hw->trim);
     }
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
-    dsound_trim_apply(hw);
+    audio_pcm_hw_trim_out(hw, (int64_t)hw->trim.offset_hz * 1000);
     hw->pos_emul = (wpos + reserve) % hw->size_emul;
     ds->filled = lead + reserve;
     ds->primed = false;
@@ -484,23 +474,8 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
             return hr;
         }
     } else {
-        unsigned head = ds->trim.head;
-
-        audio_trim_read(&ds->trim, now,
-                         muldiv64((ds->filled - lead) / bpf, 1000000,
-                                  hw->info.freq));
-        /*
-         * A bucket closed: the offset may have changed, and a soft voice
-         * that joined since takes it.
-         */
-        if (ds->trim.head != head) {
-            const AudioTrimBucket *b = audio_trim_bucket(&ds->trim, 0);
-
-            trace_dsound_trim(hw, b->least_us, ds->trim.drift_mhz,
-                              ds->trim.keep_us, ds->trim.offset_hz,
-                              ds->trim.buckets);
-            dsound_trim_apply(hw);
-        }
+        audio_pcm_hw_margin_out(hw, muldiv64((ds->filled - lead) / bpf,
+                                             1000000, hw->info.freq));
     }
     trace_dsound_buffer_get_free(hw, ppos, wpos, ds->filled);
 
