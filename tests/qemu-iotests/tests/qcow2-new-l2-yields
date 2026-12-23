@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# A read of a qcow2 image does not wait for the flush of what was written
+# before, when a write beside it has to make a new L2 table, or to copy one
+# that an internal snapshot shares.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import time
+
+import iotests
+from iotests import FilePath, QemuStorageDaemon, qemu_img, qemu_img_create, \
+    qemu_io, qemu_io_popen
+
+CLUSTER = 64 * 1024
+TABLE = 512 * 1024 * 1024
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_platforms=['linux'],
+                          unsupported_imgopts=['compat', 'cluster_size',
+                                               'refcount_bits=1[^0-9]',
+                                               'extended_l2', 'data_file'])
+
+for shared in (False, True):
+    with FilePath('disk.img') as disk, \
+         FilePath('nbd.sock', base_dir=iotests.sock_dir) as sock:
+        qemu_img_create('-f', iotests.imgfmt, disk, str(2 * TABLE))
+        first = ['-c', f'write -q -P 1 0 {CLUSTER}']
+        if shared:
+            qemu_io('-f', iotests.imgfmt, *first,
+                    '-c', f'write -q -P 1 {TABLE} {CLUSTER}', disk)
+            qemu_img('snapshot', '-c', 'snap', disk)
+        # The first L2 table is the active image's own from here on.
+        qemu_io('-f', iotests.imgfmt, *first, disk)
+
+        # The first flush of the file takes three seconds.
+        qsd = QemuStorageDaemon(
+            '--blockdev', f'file,node-name=file,filename={disk}',
+            '--blockdev', 'blkdebug,node-name=slow,image=file,'
+                          'inject-error.0.event=none,'
+                          'inject-error.0.iotype=flush,'
+                          'inject-error.0.errno=0,'
+                          'inject-error.0.once=on,'
+                          'inject-error.0.delay-ns=3000000000',
+            '--blockdev', f'{iotests.imgfmt},node-name=disk,file=slow',
+            '--nbd-server', f'addr.type=unix,addr.path={sock},'
+                            'max-connections=2',
+            '--export', 'nbd,id=exp,node-name=disk,name=disk,writable=on')
+        try:
+            uri = f'nbd+unix:///disk?socket={sock}'
+            write = qemu_io_popen('-f', 'raw',
+                                  '-c', f'write -P 2 {CLUSTER} {CLUSTER}',
+                                  '-c', f'write -P 2 {TABLE} {CLUSTER}', uri)
+            time.sleep(0.5)
+            started = write.poll() is None
+            # Read-only, as a process that may write flushes when it ends.
+            begun = time.monotonic()
+            qemu_io('-r', '-f', 'raw', '-c', 'read -P 1 0 4096', uri)
+            waited = time.monotonic() - begun > 1.5
+            write.communicate()
+            print(f'{"copied" if shared else "new"} table: the write under '
+                  f'way before the read: {started}, the read waited for it: '
+                  f'{waited}, ended with {write.returncode}')
+            qemu_io('-f', 'raw', '-c', f'read -P 2 {TABLE} {CLUSTER}', uri)
+        finally:
+            qsd.stop()
+            if os.path.exists(sock):
+                os.remove(sock)
+        qemu_img('check', '-f', iotests.imgfmt, disk)
