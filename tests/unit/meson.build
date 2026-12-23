@@ -136,6 +136,10 @@ if have_block
   if host_os == 'windows'
     tests += {'test-file-win32': [testblock]}
   endif
+  # it overrides the C library's calls, which only a dynamic libc lets it
+  if host_os == 'linux' and not get_option('prefer_static')
+    tests += {'test-file-quota': [testblock]}
+  endif
   if host_os != 'windows'
     tests += {
       'test-io-channel-websock': [io],

@@ -2565,6 +2565,15 @@ out:
     return result;
 }
 
+/*
+ * A quota that is reached is a full disk to the guest: its write waits for the
+ * user to make room (werror=enospc), where another error would be the guest's.
+ */
+static int raw_quota_is_nospc(int ret)
+{
+    return ret == -EDQUOT ? -ENOSPC : ret;
+}
+
 static int coroutine_fn raw_thread_pool_submit(ThreadPoolFunc func, void *arg)
 {
     return thread_pool_submit_co(func, arg);
@@ -2700,6 +2709,7 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
     goto out; /* Avoid the compiler err of unused label */
 
 out:
+    ret = raw_quota_is_nospc(ret);
 #if defined(CONFIG_BLKZONED)
     if ((type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&
         bs->bl.zoned != BLK_Z_NONE) {
@@ -2814,7 +2824,8 @@ raw_regular_truncate(BlockDriverState *bs, int fd, int64_t offset,
         },
     };
 
-    return raw_thread_pool_submit(handle_aiocb_truncate, &acb);
+    return raw_quota_is_nospc(raw_thread_pool_submit(handle_aiocb_truncate,
+                                                     &acb));
 }
 
 static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
@@ -3801,7 +3812,7 @@ raw_do_pwrite_zeroes(BlockDriverState *bs, int64_t offset, int64_t bytes,
         handler = handle_aiocb_write_zeroes;
     }
 
-    return raw_thread_pool_submit(handler, &acb);
+    return raw_quota_is_nospc(raw_thread_pool_submit(handler, &acb));
 }
 
 static int coroutine_fn raw_co_pwrite_zeroes(
