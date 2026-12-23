@@ -901,6 +901,10 @@ static void test_wired(void)
     g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
     await_wired(card, bar, false);
     qtest_system_reset(g.qts);
+    /* The reset unmapped its registers: it is found and mapped anew. */
+    g_free(card);
+    card = qpci_device_find(g.bus, QPCI_DEVFN(5, 0));
+    g_assert(card);
     qpci_device_enable(card);
     bar = qpci_iomap(card, 0, NULL);
     await_wired(card, bar, true);
