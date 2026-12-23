@@ -268,12 +268,10 @@ static void hda_write_ramp(QTestState *s)
 }
 
 /*
- * The file at wav holds the ramp whole and in order: from the byte first of
- * the sound up to the byte end, begun anew as often as again says, and then
- * silence.
+ * The file at wav holds the ramp whole and in order: from its start up to the
+ * byte end of the sound, begun anew as often as again says, and then silence.
  */
-static void hda_check_ramp(const char *wav, uint32_t first, uint32_t end,
-                           int again)
+static void hda_check_ramp(const char *wav, uint32_t end, int again)
 {
     g_autofree char *file = NULL;
     int16_t got, last = 0;
@@ -288,11 +286,7 @@ static void hda_check_ramp(const char *wav, uint32_t first, uint32_t end,
     for (i = 44; i < len; i += sizeof(got)) {
         memcpy(&got, file + i, sizeof(got));
         got = le16_to_cpu(got);
-        if (first && got) {
-            g_assert_cmpint(got, >=, first / 16 - 2);
-            g_assert_cmpint(got, <=, first / 16 + 2);
-            first = 0;
-        } else if (again && got < last) {
+        if (again && got < last) {
             g_assert_cmpint(got, <=, 2);
             again--;
         } else {
@@ -327,7 +321,7 @@ static void test_ahead(void)
     hda_step_ms(s, 2500);
     qtest_quit(s);
 
-    hda_check_ramp(wav, 0, moved, 0);
+    hda_check_ramp(wav, moved, 0);
     unlink(wav);
     rmdir(dir);
 }
@@ -375,7 +369,7 @@ static void test_ahead_cut_short(void)
         hda_step_ms(s, 1000);
         qtest_quit(s);
 
-        hda_check_ramp(wav, 0, moved, how == RESET_AND_START);
+        hda_check_ramp(wav, moved, how == RESET_AND_START);
         unlink(wav);
         rmdir(dir);
     }
@@ -383,8 +377,9 @@ static void test_ahead_cut_short(void)
 
 /*
  * A VM saved while the codec holds sound loads: a stream the guest still runs
- * goes on from its position, and one it had stopped stays so. What was held
- * at the save is not played.
+ * goes on, from the start of its buffer, where the controller puts every
+ * running stream at a load, and one it had stopped stays so. What was held at
+ * the save is not played.
  */
 static void test_ahead_saved(const void *running)
 {
@@ -427,11 +422,12 @@ static void test_ahead_saved(const void *running)
     qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming',"
                                 "  'arguments': { 'uri': %s } }", uri);
     qtest_qmp_eventwait(s, "RESUME");
-    g_assert_cmpuint(qtest_readl(s, HDA_OUT0 + SD_LPIB), ==, moved);
+    g_assert_cmpuint(qtest_readl(s, HDA_OUT0 + SD_LPIB), ==,
+                     running ? 0 : moved);
     hda_step_ms(s, 50);
     after = qtest_readl(s, HDA_OUT0 + SD_LPIB);
     if (running) {
-        g_assert_cmpuint(after, >, moved + AHEAD_BYTES_PER_SEC / 2);
+        g_assert_cmpuint(after, >, AHEAD_BYTES_PER_SEC / 2);
         qtest_writel(s, HDA_OUT0 + SD_CTL, 1 << 20);
     } else {
         g_assert_cmpuint(after, ==, moved);
@@ -440,7 +436,7 @@ static void test_ahead_saved(const void *running)
     qtest_quit(s);
 
     if (running) {
-        hda_check_ramp(wav2, moved, after, 0);
+        hda_check_ramp(wav2, after, 0);
     } else if (g_file_get_contents(wav2, &file, &len, NULL)) {
         g_assert_cmpuint(len, <=, 44);
     }
