@@ -316,12 +316,15 @@ static uint64_t slot_address(int ring, int i)
 }
 
 /*
- * Each index the device reads, set to what no ring can hold: a slot too far
- * ahead, one behind the device's own, and half the numbers away.
+ * Each index the device reads, set to what no ring can hold: a slot too many,
+ * a slot on the wrong side of the device's own, and half the numbers away.
+ * Where the device fills, the guest's index is behind its own, so there a slot
+ * too many is further behind, and the wrong side is ahead.
  */
 static void test_indices(void)
 {
-    static const uint32_t far[] = { SLOTS + 1, 0xffffffff, 0x80000000 };
+    static const uint32_t filled[] = { SLOTS + 1, 0xffffffff, 0x80000000 };
+    static const uint32_t freed[] = { -(SLOTS + 1), 1, 0x80000000 };
     size_t i;
     int r;
     Guest g;
@@ -331,12 +334,14 @@ static void test_indices(void)
     }
     for (r = 0; r < RWL_RINGS; r++) {
         bool fills = r == RWL_RING_TRANSMIT || r == RWL_RING_REQUEST;
+        const uint32_t *far = fills ? filled : freed;
 
         /* The device looks at this one as a frame comes: test_frames_harm. */
         if (r == RWL_RING_RECEIVE) {
             continue;
         }
-        for (i = 0; i < ARRAY_SIZE(far); i++) {
+        for (i = 0; i < ARRAY_SIZE(filled); i++) {
+            g_test_message("ring %d, index 0x%x", r, far[i]);
             describe(&g);
             g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
             qtest_writel(g.qts, RING_AT(r) +
