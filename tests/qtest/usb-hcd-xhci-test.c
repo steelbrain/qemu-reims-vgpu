@@ -84,6 +84,7 @@
 #define CR_CONFIGURE_ENDPOINT   12
 #define CR_STOP_ENDPOINT        15
 #define CR_SET_TR_DEQUEUE       16
+#define CR_RESET_DEVICE         17
 #define CR_SET_LATENCY_TOLERANCE 20
 #define CR_GET_PORT_BANDWIDTH   21
 #define CR_FORCE_HEADER         22
@@ -309,6 +310,24 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
     return slot;
 }
 
+/* Fill in the input context for Address Device, with a new ring for ep0. */
+static void xhci_fill_address_ctx(XHCITest *x)
+{
+    uint64_t ep0_ring;
+
+    qtest_memset(x->qts, x->input_ctx, 0, 0x1000);
+    /* input control context: add slot and ep0 */
+    qtest_writel(x->qts, x->input_ctx + 0x04, 0x3);
+    /* slot context: one context entry, root hub port */
+    qtest_writel(x->qts, x->input_ctx + 0x20, 1 << 27);
+    qtest_writel(x->qts, x->input_ctx + 0x24, (x->port + 1) << 16);
+    /* ep0 context */
+    ep0_ring = xhci_alloc_page(x);
+    qtest_writel(x->qts, x->input_ctx + 0x44,
+                 (64 << 16) | (EP_TYPE_CONTROL << 3));
+    qtest_writeq(x->qts, x->input_ctx + 0x48, ep0_ring | 1);
+}
+
 /*
  * Start xHC hc with one USB device, run the controller, enable a slot for
  * the device and fill in the input context for Address Device.
@@ -316,7 +335,7 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
 static void xhci_test_init_hc(XHCITest *x, const char *machine,
                               const char *hc, const char *usb_device)
 {
-    uint64_t erst, ep0_ring;
+    uint64_t erst;
     unsigned int maxports;
 
     memset(x, 0, sizeof(*x));
@@ -368,16 +387,7 @@ static void xhci_test_init_hc(XHCITest *x, const char *machine,
     x->dev_ctx = xhci_alloc_page(x);
     qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, x->dev_ctx);
 
-    /* input control context: add slot and ep0 */
-    qtest_writel(x->qts, x->input_ctx + 0x04, 0x3);
-    /* slot context: one context entry, root hub port */
-    qtest_writel(x->qts, x->input_ctx + 0x20, 1 << 27);
-    qtest_writel(x->qts, x->input_ctx + 0x24, (x->port + 1) << 16);
-    /* ep0 context */
-    ep0_ring = xhci_alloc_page(x);
-    qtest_writel(x->qts, x->input_ctx + 0x44,
-                 (64 << 16) | (EP_TYPE_CONTROL << 3));
-    qtest_writeq(x->qts, x->input_ctx + 0x48, ep0_ring | 1);
+    xhci_fill_address_ctx(x);
 }
 
 static void xhci_test_init(XHCITest *x, const char *usb_device)
@@ -1797,7 +1807,8 @@ static void test_xhci_reims_bt_data_after_events(void)
 
 /*
  * A guest that reads no events gets no data that came after one, and the
- * adapter's reset drops both: the data after it comes, and that alone.
+ * adapter's reset drops both: once the guest has addressed the adapter and set
+ * up its endpoints again, the data after the reset comes, and that alone.
  */
 static void test_xhci_reims_bt_reset_ends_wait(void)
 {
@@ -1821,7 +1832,7 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
     xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
     control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
     bt_control(&x, &control, set_configuration, NULL, 0);
-    events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+    xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
     acl = xhci_configure_ep(&x, 5, EP_TYPE_BULK_IN, 0, 64);
     data = xhci_alloc_page(&x);
     xhci_write_trb(&x, acl, data, BT_READ,
@@ -1840,6 +1851,18 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
     }
     g_assert_cmpint(recv(link, &end, 1, 0), ==, 0);
     close(link);
+    xhci_command(&x, 0, TRB_TYPE(CR_RESET_DEVICE) | (x.slot << 24));
+    xhci_fill_address_ctx(&x);
+    xhci_command(&x, x.input_ctx,
+                 TRB_TYPE(CR_ADDRESS_DEVICE) | (x.slot << 24));
+    control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    control.trb = 0;
+    bt_control(&x, &control, set_configuration, NULL, 0);
+    events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+    acl = xhci_configure_ep(&x, 5, EP_TYPE_BULK_IN, 0, 64);
+    xhci_write_trb(&x, acl, data, BT_READ,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 5);
 
     link = bt_service_link(&x, &control, listener);
     g_assert_cmpint(send(link, bt_data[1], sizeof(bt_data[1]), 0), ==,
