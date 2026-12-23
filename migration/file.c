@@ -16,7 +16,6 @@
 #include "io/channel-file.h"
 #include "io/channel-socket.h"
 #include "io/channel-util.h"
-#include "multifd.h"
 #include "options.h"
 #include "trace.h"
 
@@ -51,17 +50,14 @@ void file_cleanup_outgoing_migration(void)
     outgoing_args.fname = NULL;
 }
 
-static QIOChannelFile *file_open_channel(const char *path, int flags,
-                                         bool direct_io, Error **errp)
+static void file_enable_direct_io(int *flags)
 {
-    if (direct_io) {
-        /*
-         * Enable direct I/O for the secondary channels. These are used
-         * for sending/receiving ram pages and I/O is aligned to page size.
-         */
-        return qio_channel_file_new_path_direct(path, flags, 0, errp);
-    }
-    return qio_channel_file_new_path(path, flags, 0, errp);
+#ifdef O_DIRECT
+    *flags |= O_DIRECT;
+#else
+    /* it should have been rejected when setting the parameter */
+    g_assert_not_reached();
+#endif
 }
 
 bool file_send_channel_create(gpointer opaque, Error **errp)
@@ -70,7 +66,16 @@ bool file_send_channel_create(gpointer opaque, Error **errp)
     int flags = O_WRONLY;
     bool ret = true;
 
-    ioc = file_open_channel(outgoing_args.fname, flags, migrate_direct_io(), errp);
+    if (migrate_direct_io()) {
+        /*
+         * Enable O_DIRECT for the secondary channels. These are used
+         * for sending ram pages and writes should be guaranteed to be
+         * aligned to at least page size.
+         */
+        file_enable_direct_io(&flags);
+    }
+
+    ioc = qio_channel_file_new_path(outgoing_args.fname, flags, 0, errp);
     if (!ioc) {
         ret = false;
         goto out;
@@ -144,18 +149,18 @@ static void file_create_incoming_channels(QIOChannel *ioc, char *filename,
     g_autofree QIOChannel **iocs = NULL;
     int flags = O_RDONLY;
 
-    bool direct_io = false;
-
     if (migrate_multifd()) {
         channels += migrate_multifd_channels();
-        direct_io = migrate_direct_io();
+        if (migrate_direct_io()) {
+            file_enable_direct_io(&flags);
+        }
     }
 
     iocs = g_new0(QIOChannel *, channels);
     iocs[0] = ioc;
 
     for (i = 1; i < channels; i++) {
-        QIOChannelFile *fioc = file_open_channel(filename, flags, direct_io, errp);
+        QIOChannelFile *fioc = qio_channel_file_new_path(filename, flags, 0, errp);
 
         if (!fioc) {
             while (i) {
@@ -198,84 +203,6 @@ void file_connect_incoming(FileMigrationArgs *file_args, Error **errp)
     file_create_incoming_channels(QIO_CHANNEL(fioc), filename, errp);
 }
 
-#ifdef WIN32
-/*
- * NTFS sparse files allocate in 64 KiB compression units. Coalescing a
- * contiguous multifd packet's non-zero pages into one 64 KiB-aligned write
- * within the packet's exclusive [pkt_min, pkt_max) span eliminates tiny
- * unaligned sparse writes without overlapping any other multifd thread or
- * changing the mapped-ram file format or file_bmap.
- */
-static int file_write_ramblock_win32_coalesced(QIOChannel *ioc,
-                                               int niov,
-                                               MultiFDPages_t *pages,
-                                               Error **errp)
-{
-    RAMBlock *block = pages->block;
-    size_t page_size = multifd_ram_page_size();
-    uint32_t total = pages->num;
-    uint32_t norm_n = (uint32_t)niov;
-    ram_addr_t pkt_min, pkt_max, norm_min, norm_max;
-
-    if (niov <= 0 || total == 0 || norm_n != pages->normal_num ||
-        norm_n > total || page_size == 0 || block->used_length < page_size) {
-        return 1;
-    }
-
-    /* Verify strict ascending order within normal and zero partitions. */
-    for (uint32_t k = 1; k < norm_n; k++) {
-        if (pages->offset[k] <= pages->offset[k - 1]) {
-            return 1;
-        }
-    }
-    for (uint32_t k = norm_n + 1; k < total; k++) {
-        if (pages->offset[k] <= pages->offset[k - 1]) {
-            return 1;
-        }
-    }
-
-    if (pages->offset[norm_n - 1] > block->used_length - page_size) {
-        return 1;
-    }
-    norm_min = pages->offset[0];
-    norm_max = pages->offset[norm_n - 1] + page_size;
-    pkt_min = norm_min;
-    pkt_max = norm_max;
-    if (norm_n < total) {
-        if (pages->offset[total - 1] > block->used_length - page_size) {
-            return 1;
-        }
-        if (pages->offset[norm_n] < pkt_min) {
-            pkt_min = pages->offset[norm_n];
-        }
-        if (pages->offset[total - 1] + page_size > pkt_max) {
-            pkt_max = pages->offset[total - 1] + page_size;
-        }
-    }
-
-    if ((pkt_max - pkt_min) != (ram_addr_t)total * page_size) {
-        return 1;
-    }
-
-    const ram_addr_t unit = 64 * 1024;
-    ram_addr_t start = QEMU_ALIGN_DOWN(norm_min, unit);
-    ram_addr_t end = QEMU_ALIGN_UP(norm_max, unit);
-    if (start < pkt_min) {
-        start = pkt_min;
-    }
-    if (end > pkt_max) {
-        end = pkt_max;
-    }
-
-    struct iovec single = {
-        .iov_base = block->host + start,
-        .iov_len = end - start,
-    };
-    return qio_channel_pwritev_all(ioc, &single, 1,
-                                   block->pages_offset + start, errp);
-}
-#endif
-
 int file_write_ramblock_iov(QIOChannel *ioc, const struct iovec *iov,
                             int niov, MultiFDPages_t *pages, Error **errp)
 {
@@ -284,15 +211,6 @@ int file_write_ramblock_iov(QIOChannel *ioc, const struct iovec *iov,
     uintptr_t base, next, offset;
     size_t len;
     RAMBlock *block = pages->block;
-
-#ifdef WIN32
-    if (niov > 0) {
-        int cret = file_write_ramblock_win32_coalesced(ioc, niov, pages, errp);
-        if (cret <= 0) {
-            return cret;
-        }
-    }
-#endif
 
     slice_idx = 0;
     slice_num = 1;
