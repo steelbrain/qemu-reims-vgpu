@@ -735,11 +735,23 @@ typedef struct PreallocBand {
     int64_t collapse_us;
 } PreallocBand;
 
+/*
+ * A unit is collapsed with one page of it touched, and before the rest of the
+ * band is filled: the kernel zeroes a huge page once, in place of filling 512
+ * small ones and copying them, and the fill's small pages do not first break up
+ * the free memory that the next unit's huge page needs. A file's unit with no
+ * page at all is refused (collapse_file() in Linux's mm/khugepaged.c). The
+ * units refused are asked for once more after the fill, until eight in a row
+ * are refused with more than "try again": for want of a free huge page each
+ * answer costs a search of the host's memory.
+ */
 static void *prealloc_collapse_band(void *opaque)
 {
     PreallocBand *b = opaque;
     uintptr_t first = QEMU_ALIGN_UP((uintptr_t)b->start, b->unit);
     uintptr_t last = QEMU_ALIGN_DOWN((uintptr_t)b->end, b->unit);
+    g_autoptr(GArray) refused = g_array_new(false, false, sizeof(uintptr_t));
+    unsigned want = 0;
     int64_t t0;
 
     /* As do_touch_pages(): no fault before every thread's stack is made. */
@@ -749,20 +761,42 @@ static void *prealloc_collapse_band(void *opaque)
     }
     qemu_mutex_unlock(&b->all->lock);
 
+    t0 = g_get_monotonic_time();
+    for (uintptr_t addr = first; addr < last; addr += b->unit) {
+        if (qemu_madvise((void *)addr, qemu_real_host_page_size(),
+                         QEMU_MADV_POPULATE_WRITE)) {
+            b->populate_errno = errno;
+            return NULL;
+        }
+        if (madvise((void *)addr, b->unit, MADV_COLLAPSE) == 0) {
+            b->collapsed += b->unit;
+        } else {
+            g_array_append_val(refused, addr);
+        }
+    }
+    b->collapse_us = g_get_monotonic_time() - t0;
+
     if (b->end > b->start &&
         qemu_madvise(b->start, b->end - b->start, QEMU_MADV_POPULATE_WRITE)) {
         b->populate_errno = errno;
         return NULL;
     }
+
     t0 = g_get_monotonic_time();
-    for (uintptr_t addr = first; addr < last; addr += b->unit) {
+    for (unsigned i = 0; i < refused->len && want < 8; i++) {
+        uintptr_t addr = g_array_index(refused, uintptr_t, i);
+
         if (madvise((void *)addr, b->unit, MADV_COLLAPSE) == 0) {
             b->collapsed += b->unit;
-        } else if (!b->collapse_errno) {
+            want = 0;
+            continue;
+        }
+        if (!b->collapse_errno) {
             b->collapse_errno = errno;
         }
+        want = errno == EAGAIN ? 0 : want + 1;
     }
-    b->collapse_us = g_get_monotonic_time() - t0;
+    b->collapse_us += g_get_monotonic_time() - t0;
     return NULL;
 }
 

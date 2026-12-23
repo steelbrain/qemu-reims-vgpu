@@ -346,8 +346,8 @@ size_t host_memory_backend_pagesize(HostMemoryBackend *memdev)
  * before any device is realized, so before a device pins guest pages, which
  * would keep them where they are.
  *
- * The prealloc's own threads do it, each populating its band of the RAM and
- * then collapsing that band 2 MiB at a time (qemu_prealloc_mem_collapse()). A
+ * The prealloc's own threads do it, each collapsing its band of the RAM 2 MiB
+ * at a time and then populating the rest (qemu_prealloc_mem_collapse()). A
  * range it cannot collapse stays on its pages. One line says how much is on
  * huge pages, with the longest band's collapse as its time, the threads and the
  * time of their prealloc and collapse, and the first failure. Returns 1 where
