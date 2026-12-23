@@ -27,9 +27,6 @@
 #include "qemu/module.h"
 #include "qemu/sockets.h"
 #include "trace.h"
-#ifdef WIN32
-#include <winioctl.h>
-#endif
 
 QIOChannelFile *
 qio_channel_file_new_fd(int fd)
@@ -93,88 +90,10 @@ qio_channel_file_new_path(const char *path,
     if (lseek(ioc->fd, 0, SEEK_CUR) != (int64_t)-1) {
         qio_channel_set_feature(QIO_CHANNEL(ioc), QIO_CHANNEL_FEATURE_SEEKABLE);
     }
-#ifdef WIN32
-    if (flags & O_CREAT) {
-        HANDLE h = (HANDLE)_get_osfhandle(ioc->fd);
-        if (h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_DISK) {
-            DWORD br = 0;
-            DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &br, NULL);
-        }
-    }
-#endif
 
     trace_qio_channel_file_new_path(ioc, path, flags, mode, ioc->fd);
 
     return ioc;
-}
-
-QIOChannelFile *
-qio_channel_file_new_path_direct(const char *path,
-                                 int flags,
-                                 mode_t mode,
-                                 Error **errp)
-{
-#ifdef O_DIRECT
-    return qio_channel_file_new_path(path, flags | O_DIRECT, mode, errp);
-#elif defined(WIN32)
-    QIOChannelFile *ioc;
-    g_autofree gunichar2 *wpath = NULL;
-    DWORD access = 0;
-    DWORD disp = (flags & O_CREAT) ? OPEN_ALWAYS : OPEN_EXISTING;
-    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    int accmode = flags & O_ACCMODE;
-    int crt_flags = _O_BINARY;
-    HANDLE h;
-    int fd;
-
-    if (accmode == O_RDONLY) {
-        access = GENERIC_READ;
-        crt_flags |= _O_RDONLY;
-    } else if (accmode == O_WRONLY) {
-        access = GENERIC_WRITE;
-    } else {
-        access = GENERIC_READ | GENERIC_WRITE;
-    }
-
-    wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
-    if (!wpath) {
-        error_setg(errp, "Invalid UTF-8 path for direct I/O: %s", path);
-        return NULL;
-    }
-
-    h = CreateFileW((LPCWSTR)wpath, access, share, NULL, disp,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        error_setg_win32(errp, GetLastError(),
-                         "Unable to open '%s' with direct I/O", path);
-        return NULL;
-    }
-
-    if ((flags & O_CREAT) && GetFileType(h) == FILE_TYPE_DISK) {
-        DWORD br = 0;
-        DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &br, NULL);
-    }
-
-    fd = _open_osfhandle((intptr_t)h, crt_flags);
-    if (fd < 0) {
-        CloseHandle(h);
-        error_setg_errno(errp, errno,
-                         "Unable to wrap direct I/O handle for '%s'", path);
-        return NULL;
-    }
-
-    ioc = QIO_CHANNEL_FILE(object_new(TYPE_QIO_CHANNEL_FILE));
-    ioc->fd = fd;
-    ioc->direct_io = true;
-    if (lseek(ioc->fd, 0, SEEK_CUR) != (int64_t)-1) {
-        qio_channel_set_feature(QIO_CHANNEL(ioc), QIO_CHANNEL_FEATURE_SEEKABLE);
-    }
-    trace_qio_channel_file_new_path(ioc, path, flags, mode, ioc->fd);
-    return ioc;
-#else
-    error_setg(errp, "Direct I/O is not supported on this platform");
-    return NULL;
-#endif
 }
 
 
@@ -300,138 +219,7 @@ static ssize_t qio_channel_file_pwritev(QIOChannel *ioc,
     }
     return ret;
 }
-#elif defined(WIN32)
-static ssize_t qio_channel_file_prw_win32(QIOChannel *ioc,
-                                          const struct iovec *iov,
-                                          size_t niov,
-                                          int64_t offset,
-                                          bool is_write,
-                                          Error **errp)
-{
-    static const size_t max_chunk = 16U * 1024U * 1024U;
-    QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
-    HANDLE h = (HANDLE)_get_osfhandle(fioc->fd);
-    LARGE_INTEGER zero = { .QuadPart = 0 };
-    LARGE_INTEGER saved = { .QuadPart = 0 };
-    bool have_saved = false;
-    uint64_t cur;
-    ssize_t total = 0;
-    ssize_t ret = -1;
-    size_t i = 0;
-
-    if (offset < 0) {
-        error_setg_errno(errp, EINVAL, "Invalid negative offset for %s",
-                         is_write ? "pwritev" : "preadv");
-        return -1;
-    }
-    if (h == INVALID_HANDLE_VALUE) {
-        error_setg_errno(errp, EBADF, "Invalid file handle for %s",
-                         is_write ? "pwritev" : "preadv");
-        return -1;
-    }
-
-    cur = (uint64_t)offset;
-    have_saved = SetFilePointerEx(h, zero, &saved, FILE_CURRENT);
-
-    while (i < niov) {
-        uint8_t *base = (uint8_t *)iov[i].iov_base;
-        size_t run = iov[i].iov_len;
-        size_t j = i + 1;
-
-        while (j < niov && (uint8_t *)iov[j].iov_base == base + run &&
-               run < max_chunk && iov[j].iov_len <= max_chunk - run) {
-            run += iov[j].iov_len;
-            j++;
-        }
-        if (run == 0) {
-            i = j;
-            continue;
-        }
-
-        size_t done = 0;
-        while (done < run) {
-            DWORD chunk = (DWORD)MIN(run - done, max_chunk);
-            DWORD xfer = 0;
-            OVERLAPPED ov;
-            BOOL ok;
-
-            memset(&ov, 0, sizeof(ov));
-            ov.Offset = (DWORD)(cur & 0xFFFFFFFFULL);
-            ov.OffsetHigh = (DWORD)(cur >> 32);
-            if (is_write) {
-                ok = WriteFile(h, base + done, chunk, &xfer, &ov);
-            } else {
-                ok = ReadFile(h, base + done, chunk, &xfer, &ov);
-            }
-            if (!ok) {
-                DWORD err = GetLastError();
-                const char *msg = is_write ? "Unable to pwritev to file"
-                                           : "Unable to preadv from file";
-
-                if (!is_write && err == ERROR_HANDLE_EOF) {
-                    ret = total;
-                    goto out;
-                }
-                /*
-                 * A volume can accept the handle and reject an unbuffered
-                 * write. Keep this distinct from disk or media failures
-                 * so the caller can retry with buffering.
-                 */
-                if (is_write && fioc->direct_io &&
-                    (err == ERROR_INVALID_PARAMETER ||
-                     err == ERROR_INVALID_FUNCTION ||
-                     err == ERROR_NOT_SUPPORTED)) {
-                    msg = "Unable to pwritev to file with direct I/O";
-                }
-                error_setg_win32(errp, err, "%s", msg);
-                goto out;
-            }
-            if (xfer == 0) {
-                if (!is_write || total > 0) {
-                    ret = total;
-                    goto out;
-                }
-                error_setg_errno(errp, EIO, "pwritev made no progress");
-                goto out;
-            }
-            done += xfer;
-            cur += xfer;
-            total += xfer;
-            if (is_write && xfer < chunk) {
-                /* Preserve short-write semantics for caller retry/error handling. */
-                ret = total;
-                goto out;
-            }
-        }
-        i = j;
-    }
-
-    ret = total;
-out:
-    if (have_saved) {
-        SetFilePointerEx(h, saved, NULL, FILE_BEGIN);
-    }
-    return ret;
-}
-
-static ssize_t qio_channel_file_preadv(QIOChannel *ioc,
-                                       const struct iovec *iov,
-                                       size_t niov,
-                                       int64_t offset,
-                                       Error **errp)
-{
-    return qio_channel_file_prw_win32(ioc, iov, niov, offset, false, errp);
-}
-
-static ssize_t qio_channel_file_pwritev(QIOChannel *ioc,
-                                        const struct iovec *iov,
-                                        size_t niov,
-                                        int64_t offset,
-                                        Error **errp)
-{
-    return qio_channel_file_prw_win32(ioc, iov, niov, offset, true, errp);
-}
-#endif /* CONFIG_PREADV || WIN32 */
+#endif /* CONFIG_PREADV */
 
 static int qio_channel_file_set_blocking(QIOChannel *ioc,
                                          bool enabled,
@@ -537,7 +325,7 @@ static void qio_channel_file_class_init(ObjectClass *klass,
     ioc_klass->io_writev = qio_channel_file_writev;
     ioc_klass->io_readv = qio_channel_file_readv;
     ioc_klass->io_set_blocking = qio_channel_file_set_blocking;
-#if defined(CONFIG_PREADV) || defined(WIN32)
+#ifdef CONFIG_PREADV
     ioc_klass->io_pwritev = qio_channel_file_pwritev;
     ioc_klass->io_preadv = qio_channel_file_preadv;
 #endif
