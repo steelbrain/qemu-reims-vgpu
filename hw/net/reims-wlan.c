@@ -95,7 +95,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanState, REIMS_WLAN)
 QEMU_BUILD_BUG_ON(RWL_WIRE_SIZES_VERSION != RWL_VERSION);
 
 #define REIMS_WLAN_BAR 0
-/* Where the PCI Express capability sits, as reims-wlan-pci's. */
+/* Where the PCI Express capability sits in the config space. */
 #define REIMS_WLAN_EXP_OFFSET 0xac
 
 /* The most slots of one ring that one run of the bottom half takes. */
@@ -1082,7 +1082,7 @@ static void reims_wlan_class_init(ObjectClass *klass, const void *data)
     pci->config_write = reims_wlan_config_write;
 }
 
-/* As reims-wlan-pci: PCI Express from its start, kept only on a PCIe bus. */
+/* PCI Express from its start; realize drops it on a conventional bus. */
 static void reims_wlan_instance_init(Object *obj)
 {
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
