@@ -18,21 +18,27 @@
  * byte that names its kind. This file moves whole packets between the two.
  * Where the host's own adapter is shared with the guest, the library links
  * the controller to the Bluetooth sharing arbiter, and the controller's bytes
- * also come on their own: the library's link thread calls bytes_waiting,
+ * also come on their own: a thread of the library's calls bytes_waiting,
  * which schedules a bottom half that takes them on the main loop.
  *
  * An IN transfer carries bytes of one packet and ends at the packet's end,
  * whatever the endpoint's packet size: a guest's driver finds each packet's
  * length in its header, and an early end reads as a short transfer.
  *
- * The controller's address is the address property's, most significant byte
- * first; unset, it is QEMU's next default for a NIC. The guest's LE identity,
- * which the controller names to the arbiter, is that address with its two top
- * bits set, a static random address. The device is not migratable.
+ * The address property is the VM's own, most significant byte first; unset,
+ * it is QEMU's next default for a NIC. The guest's LE identity, which the
+ * controller names to the arbiter, is that address with its two top bits set,
+ * a static random address. The controller has the VM's own address too, but
+ * where the host-address-file property names a file that holds the address of
+ * the host's adapter: a guest that shares it reads that one once it is linked,
+ * and macOS deletes its pairings where it starts under another, so the guest
+ * reads it from its first start on, linked or not. The device is not
+ * migratable.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -109,6 +115,7 @@ struct USBReimsBtState {
     GByteArray *sco_out;
 
     MACAddr address;
+    char *host_address_file;
 };
 
 enum {
@@ -308,9 +315,9 @@ static void reims_bt_pull(USBReimsBtState *s)
 }
 
 /*
- * The library's link thread: bytes came from the Bluetooth sharing arbiter.
- * It runs off QEMU's threads, so it schedules the bottom half and does
- * nothing else.
+ * A thread of the library's: bytes came from the Bluetooth sharing arbiter,
+ * or the controller ended an inquiry. It runs off QEMU's threads, so it
+ * schedules the bottom half and does nothing else.
  */
 static void reims_bt_bytes_waiting(void *ctx)
 {
@@ -528,6 +535,56 @@ static void reims_bt_identity(const uint8_t address[6], uint8_t identity[6])
     }
 }
 
+/*
+ * The address the file at `path` holds, least significant byte first: six
+ * bytes in lower-case hexadecimal, the most significant first, with colons
+ * between them and a newline after, and neither all zeros nor all ones. False
+ * where the file cannot be read or holds anything else; what it holds is not
+ * printed.
+ */
+static bool reims_bt_read_address(const char *path, uint8_t address[6])
+{
+    static const uint8_t zeros[6];
+    static const uint8_t ones[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    g_autoptr(GError) err = NULL;
+    g_autofree char *text = NULL;
+    uint8_t read[6] = { 0 };
+    gsize len;
+    int i;
+
+    if (!g_file_get_contents(path, &text, &len, &err)) {
+        warn_report("%s: host-address-file: %s", TYPE_USB_REIMS_BT,
+                    err->message);
+        return false;
+    }
+    if (len != 18) {
+        goto malformed;
+    }
+    for (i = 0; i < 18; i++) {
+        char c = text[i];
+
+        if (i % 3 == 2) {
+            if (c != (i == 17 ? '\n' : ':')) {
+                goto malformed;
+            }
+        } else if (g_ascii_isxdigit(c) && !g_ascii_isupper(c)) {
+            read[5 - i / 3] = read[5 - i / 3] << 4 | g_ascii_xdigit_value(c);
+        } else {
+            goto malformed;
+        }
+    }
+    if (!memcmp(read, zeros, 6) || !memcmp(read, ones, 6)) {
+        goto malformed;
+    }
+    memcpy(address, read, 6);
+    return true;
+
+malformed:
+    warn_report("%s: host-address-file: %s holds no Bluetooth address",
+                TYPE_USB_REIMS_BT, path);
+    return false;
+}
+
 static void reims_bt_realize(USBDevice *dev, Error **errp)
 {
     USBReimsBtState *s = USB_REIMS_BT(dev);
@@ -553,6 +610,10 @@ static void reims_bt_realize(USBDevice *dev, Error **errp)
         c.address[i] = s->address.a[5 - i];
     }
     reims_bt_identity(c.address, c.identity);
+    if (s->host_address_file) {
+        /* Where it gives none, the controller keeps the VM's own. */
+        reims_bt_read_address(s->host_address_file, c.address);
+    }
     /* Made first: the library may link, and call bytes_waiting, at once. */
     s->waiting = qemu_bh_new(reims_bt_waiting_bh, s);
     status = rvg_bluetooth_device_create(&c, &s->device);
@@ -594,6 +655,8 @@ static const VMStateDescription vmstate_reims_bt = {
 
 static const Property reims_bt_properties[] = {
     DEFINE_PROP_MACADDR("address", USBReimsBtState, address),
+    DEFINE_PROP_STRING("host-address-file", USBReimsBtState,
+                       host_address_file),
 };
 
 static void reims_bt_class_init(ObjectClass *klass, const void *data)

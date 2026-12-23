@@ -1344,6 +1344,39 @@ static void bt_control(XHCITest *x, BtControl *c, const uint8_t setup[8],
     g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
 }
 
+/* The bytes of a read of events, and the time between two, in microframes. */
+#define BT_READ  64
+#define BT_FRAME 8
+
+/*
+ * The HCI command `command` by `request` (bmRequestType, bRequest). Its event
+ * ends the read at `trb`, whose buffer is at `data`, and is copied to `event`,
+ * at most `size` bytes of it. Returns its length.
+ */
+static unsigned int bt_command(XHCITest *x, BtControl *c,
+                               const uint8_t request[2],
+                               const uint8_t *command, unsigned int len,
+                               uint64_t trb, uint64_t data,
+                               uint8_t *event, unsigned int size)
+{
+    const uint8_t setup[8] = { request[0], request[1], [6] = len };
+    uint32_t status;
+    unsigned int got;
+    int i;
+
+    bt_control(x, c, setup, command, len);
+    for (i = 0; i < 100 && !(qtest_readl(x->qts, x->event_ring +
+                                         16 * x->event_idx + 12) & TRB_C);
+         i++) {
+        qtest_clock_step(x->qts, BT_FRAME * XHCI_MICROFRAME_NS);
+    }
+    g_assert_cmphex(xhci_transfer_event(x, &status), ==, trb);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
+    got = BT_READ - TRB_GET_PARAM(status);
+    qtest_memread(x->qts, data, event, MIN(got, size));
+    return got;
+}
+
 /*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
@@ -1381,12 +1414,11 @@ static void test_xhci_reims_bt(void)
         { { 0x20, 0x00 }, { 0x18, 0xfc, 2, 0xaa, 0xbb }, 5,
           { 0x0e, 0x04, 0x01, 0x18, 0xfc, 0x01 }, 6 },
     };
-    const unsigned int size = 64, frame = 8;
     uint64_t events, sco, data;
     BtControl control = { 0 };
     uint32_t status;
     XHCITest x;
-    int i, j;
+    int i;
 
     if (!xhci_test_supported("usb-reims-bt")) {
         return;
@@ -1399,32 +1431,22 @@ static void test_xhci_reims_bt(void)
     events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
     data = xhci_alloc_page(&x);
     for (i = 0; i < ARRAY_SIZE(cases); i++) {
-        xhci_write_trb(&x, events + 16 * i, data + size * i, size,
+        xhci_write_trb(&x, events + 16 * i, data + BT_READ * i, BT_READ,
                        TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
     }
     xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
-    qtest_clock_step(x.qts, 2 * frame * XHCI_MICROFRAME_NS);
+    qtest_clock_step(x.qts, 2 * BT_FRAME * XHCI_MICROFRAME_NS);
     g_assert_false(xhci_next_event(&x, NULL, NULL));
 
     for (i = 0; i < ARRAY_SIZE(cases); i++) {
-        const uint8_t setup[8] = { cases[i].request[0], cases[i].request[1],
-                                   [6] = cases[i].command_len };
         uint8_t got[12];
+        unsigned int len = bt_command(&x, &control, cases[i].request,
+                                      cases[i].command, cases[i].command_len,
+                                      events + 16 * i, data + BT_READ * i,
+                                      got, sizeof(got));
 
-        bt_control(&x, &control, setup, cases[i].command,
-                   cases[i].command_len);
-        for (j = 0; j < 100 && !(qtest_readl(x.qts, x.event_ring +
-                                             16 * x.event_idx + 12) & TRB_C);
-             j++) {
-            qtest_clock_step(x.qts, frame * XHCI_MICROFRAME_NS);
-        }
-        g_assert_cmphex(xhci_transfer_event(&x, &status), ==, events + 16 * i);
-        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
-        g_assert_cmpuint(size - TRB_GET_PARAM(status), ==,
-                         cases[i].event_len);
-        qtest_memread(x.qts, data + size * i, got, cases[i].event_len);
-        g_assert_cmpmem(got, cases[i].event_len, cases[i].event,
-                        cases[i].event_len);
+        g_assert_cmpuint(len, ==, cases[i].event_len);
+        g_assert_cmpmem(got, len, cases[i].event, len);
     }
 
     bt_control(&x, &control, set_interface, NULL, 0);
@@ -1435,7 +1457,7 @@ static void test_xhci_reims_bt(void)
                        TRB_TR_IOC | TRB_C);
     }
     xhci_writel(&x, x.doorbell + 4 * x.slot, 7);
-    qtest_clock_step(x.qts, 4 * frame * XHCI_MICROFRAME_NS);
+    qtest_clock_step(x.qts, 4 * BT_FRAME * XHCI_MICROFRAME_NS);
     for (i = 0; i < 2; i++) {
         g_assert_cmphex(xhci_transfer_event(&x, &status), ==, sco + 16 * i);
         g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
@@ -1443,6 +1465,77 @@ static void test_xhci_reims_bt(void)
     }
 
     xhci_test_end(&x);
+}
+
+/*
+ * The address the guest reads where host-address-file names a file: the
+ * file's, or the address property's where the file is missing or holds
+ * anything but one address in its one form.
+ */
+static void test_xhci_reims_bt_host_address(void)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    static const uint8_t request[2] = { 0x20, 0x00 };
+    static const uint8_t read_bd_addr[3] = { 0x09, 0x10, 0 };
+    static const uint8_t own[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x00 };
+    static const uint8_t hosts[6] = { 0xff, 0x0e, 0x0d, 0x0c, 0x0b, 0x02 };
+    static const struct {
+        const char *text; /* NULL: no file */
+        const uint8_t *address;
+    } cases[] = {
+        { "02:0b:0c:0d:0e:ff\n", hosts },
+        { NULL, own },
+        { "", own },
+        { "02:0b:0c:0d:0e:ff", own },
+        { "02:0b:0c:0d:0e:ff\n\n", own },
+        { "02:0B:0C:0D:0E:FF\n", own },
+        { "02-0b-0c-0d-0e-ff\n", own },
+        { "02:0b:0c:0d:0e:fg\n", own },
+        { "00:00:00:00:00:00\n", own },
+        { "ff:ff:ff:ff:ff:ff\n", own },
+    };
+    g_autofree char *dir = NULL;
+    g_autofree char *path = NULL;
+    int i;
+
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return;
+    }
+
+    dir = g_dir_make_tmp("reims-bt-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    path = g_build_filename(dir, "address", NULL);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree char *args = g_strdup_printf(
+            "-device usb-reims-bt,address=00:22:33:44:55:66,"
+            "host-address-file=%s", path);
+        BtControl control = { 0 };
+        uint64_t events, data;
+        uint8_t got[12];
+        XHCITest x;
+
+        g_test_message("case %d", i);
+        if (cases[i].text) {
+            g_assert_true(g_file_set_contents(path, cases[i].text, -1, NULL));
+        } else {
+            g_unlink(path);
+        }
+        xhci_test_start(&x, args);
+        control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+        bt_control(&x, &control, set_configuration, NULL, 0);
+        events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+        data = xhci_alloc_page(&x);
+        xhci_write_trb(&x, events, data, BT_READ,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        g_assert_cmpuint(bt_command(&x, &control, request, read_bd_addr,
+                                    sizeof(read_bd_addr), events, data, got,
+                                    sizeof(got)), ==, sizeof(got));
+        g_assert_cmpmem(got + 6, 6, cases[i].address, 6);
+        xhci_test_end(&x);
+    }
+    g_unlink(path);
+    g_rmdir(dir);
 }
 
 int main(int argc, char **argv)
@@ -1482,6 +1575,8 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/tablet/events-between-reads",
                    test_xhci_tablet_events_between_reads);
     qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
+    qtest_add_func("/xhci/pci/reims-bt/host-address",
+                   test_xhci_reims_bt_host_address);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
