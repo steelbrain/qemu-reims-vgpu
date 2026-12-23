@@ -967,14 +967,6 @@ static struct kvm_device_attr kvm_tsc_offset_attr(uint64_t *offset)
     };
 }
 
-/* Whether KVM gives and takes a vCPU's TSC offset: Linux 5.16 and later. */
-static bool kvm_has_tsc_offset(CPUState *cs)
-{
-    struct kvm_device_attr attr = kvm_tsc_offset_attr(NULL);
-
-    return kvm_vcpu_ioctl(cs, KVM_HAS_DEVICE_ATTR, &attr) == 0;
-}
-
 /*
  * Whether a put gives @cs its TSC by the offset of vCPU 0's
  * (kvm_put_tsc_offset), rather than by MSR_IA32_TSC: every vCPU but vCPU 0,
@@ -999,7 +991,7 @@ static bool kvm_has_tsc_offset(CPUState *cs)
 static bool kvm_tsc_by_offset(CPUState *cs, KvmPutState level)
 {
     return level == KVM_PUT_FULL_STATE && cs != first_cpu &&
-           !runstate_is_running() && !is_tdx_vm() && kvm_has_tsc_offset(cs);
+           !runstate_is_running() && !is_tdx_vm();
 }
 
 /*
@@ -1897,7 +1889,6 @@ static int hyperv_init_vcpu(X86CPU *cpu)
 }
 
 static Error *invtsc_mig_blocker;
-static Error *tsc_offset_mig_blocker;
 
 static void kvm_init_xsave(CPUX86State *env)
 {
@@ -2570,20 +2561,8 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
      * An invariant TSC blocks a save only where the TSC's frequency is not
      * known: a save carries env->tsc_khz (vmstate_tsc_khz), and a load that
      * cannot give an invariant TSC that frequency fails
-     * (kvm_arch_put_registers). It blocks one too where KVM can't put the
-     * vCPUs' TSCs back in step (kvm_tsc_by_offset).
+     * (kvm_arch_put_registers).
      */
-    if ((env->features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC) &&
-        tsc_offset_mig_blocker == NULL && !is_tdx_vm() &&
-        !kvm_has_tsc_offset(cs)) {
-        error_setg(&tsc_offset_mig_blocker,
-                   "this computer's Linux can't bring a VM's CPU clocks back "
-                   "in step: that needs Linux 5.16 or newer");
-        r = migrate_add_blocker(&tsc_offset_mig_blocker, errp);
-        if (r < 0) {
-            return r;
-        }
-    }
     if (!env->user_tsc_khz && !env->tsc_khz) {
         if ((env->features[FEAT_8000_0007_EDX] & CPUID_APM_INVTSC) &&
             invtsc_mig_blocker == NULL) {
@@ -2649,7 +2628,6 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
 
  fail:
     migrate_del_blocker(&invtsc_mig_blocker);
-    migrate_del_blocker(&tsc_offset_mig_blocker);
 
     return r;
 }
