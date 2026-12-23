@@ -18,6 +18,7 @@
 #include "qemu/tsan.h"
 #include "qemu/bitmap.h"
 #include "qemu/error-report.h"
+#include "qemu/units.h"
 
 #ifdef CONFIG_LINUX
 #include <sys/syscall.h>
@@ -545,6 +546,17 @@ void qemu_thread_create(QemuThread *thread, const char *name,
     if (err) {
         error_exit(err, __func__);
     }
+
+#ifdef CONFIG_DARWIN
+    /*
+     * macOS gives a thread 512 KiB of stack where Linux gives 8 MiB. A GPU
+     * driver, which a device may call here, is written for the latter.
+     */
+    err = pthread_attr_setstacksize(&attr, 8 * MiB);
+    if (err) {
+        error_exit(err, __func__);
+    }
+#endif
 
     if (mode == QEMU_THREAD_DETACHED) {
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
