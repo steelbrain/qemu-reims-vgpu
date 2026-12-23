@@ -33,11 +33,13 @@
  * device started, which is when macOS has its Wi-Fi: until then, and while it
  * is on no network, the guest needs another network card. `wired` names that
  * card's netdev, whose link is down while the guest's Wi-Fi link is up, so
- * that the guest uses one of the two at a time and is never without one. It
- * goes down as the guest is told of its link, and comes back 5 s after the
- * guest is told that the link ended, so that one which soon comes back, or a
- * change of network, does not show on the wired card; and at once where the
- * guest's driver stops the device. The two are meant to be on one hub, over
+ * that the guest uses one of the two at a time and is never without one. The
+ * guest's driver says whether macOS has that link (RWL_REG_LINK): a link the
+ * guest was told of is not enough, as macOS may leave it at once. The wired
+ * card's link comes back 5 s after macOS's own ended, so that one which soon
+ * comes back, or a change of network, does not show on the wired card; and at
+ * once where the device stops, for the driver, a reset or anything else. The
+ * two are meant to be on one hub, over
  * one backend. So that the backend's forwards and the guest's address stay as
  * they are, the guest then has the wired card's address in the backend's eyes
  * where a DHCP server looks: its DHCP requests name the wired card's hardware
@@ -139,9 +141,16 @@ struct ReimsWlanState {
     /* The netdev of the wired card, whether this device has its link down... */
     char *wired;
     bool wired_down;
-    /* (which this ends, some time after the guest's own link did) */
+    /* (which this ends, some time after macOS's own link did) */
     QEMUTimer *wired_back;
-    /* ...and then its address, where it has a card, and the guest's own. */
+    /* The guest was told of a link; macOS has one, by its driver's word. */
+    bool link_told;
+    bool link_up;
+    /*
+     * The guest has the wired card's address in the backend's eyes, where
+     * there is such a card: from when it is told of a link, since macOS may
+     * ask for an address before its driver says that it has the link.
+     */
     bool as_wired;
     MACAddr wired_mac;
     MACAddr guest_mac;
@@ -188,6 +197,24 @@ static bool reims_wlan_running(ReimsWlanState *s)
     return s->status == RWL_STATUS_RUNNING;
 }
 
+/* Whether the guest has the wired card's address in the backend's eyes. */
+static void reims_wlan_follow_address(ReimsWlanState *s)
+{
+    bool as_wired = s->link_told || s->wired_down;
+    NetClientState *nc;
+
+    if (!s->wired || s->as_wired == as_wired) {
+        return;
+    }
+    s->as_wired = false;
+    nc = as_wired ? qemu_find_netdev(s->wired) : NULL;
+    if (nc && nc->peer && nc->peer->info->type == NET_CLIENT_DRIVER_NIC) {
+        s->as_wired = true;
+        s->wired_mac = qemu_get_nic(nc->peer)->conf->macaddr;
+        s->guest_mac = s->conf.macaddr;
+    }
+}
+
 /* Lets the rings go; frames under way are dropped, both ways. */
 static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
 {
@@ -195,6 +222,9 @@ static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
     int i;
 
     s->status = status;
+    s->link_told = false;
+    s->link_up = false;
+    reims_wlan_follow_address(s);
     for (i = 0; i < RWL_RINGS; i++) {
         address_space_cache_destroy(&s->ring[i].cache);
         g_clear_pointer(&s->ring[i].address, g_free);
@@ -379,12 +409,7 @@ static void reims_wlan_set_wired(ReimsWlanState *s, bool down)
         return;
     }
     s->wired_down = down;
-    s->as_wired = down && nc->peer &&
-                  nc->peer->info->type == NET_CLIENT_DRIVER_NIC;
-    if (s->as_wired) {
-        s->wired_mac = qemu_get_nic(nc->peer)->conf->macaddr;
-        s->guest_mac = s->conf.macaddr;
-    }
+    reims_wlan_follow_address(s);
     qmp_set_link(s->wired, !down, NULL);
 }
 
@@ -393,17 +418,31 @@ static void reims_wlan_wired_back(void *opaque)
     reims_wlan_set_wired(opaque, false);
 }
 
-/* Has the wired card's link follow an event the guest is to be given next. */
-static void reims_wlan_follow_link(ReimsWlanState *s, const uint8_t *event,
-                                   size_t len)
+/* Notes whether an event the guest is to be given next tells it of a link. */
+static void reims_wlan_follow_event(ReimsWlanState *s, const uint8_t *event,
+                                    size_t len)
 {
-    if (len < sizeof(RwlLink) ||
-        ldl_le_p(event + offsetof(RwlHeader, kind)) != RWL_EVENT_LINK) {
+    if (len >= sizeof(RwlLink) &&
+        ldl_le_p(event + offsetof(RwlHeader, kind)) == RWL_EVENT_LINK) {
+        s->link_told = ldl_le_p(event + offsetof(RwlLink, up)) != 0;
+        reims_wlan_follow_address(s);
+    }
+}
+
+/*
+ * The guest's driver says whether macOS has the link. The wired card's goes
+ * down in the bottom half, never inside the guest's access, and before the
+ * frames the guest sends after this.
+ */
+static void reims_wlan_link(ReimsWlanState *s, bool up)
+{
+    if (!reims_wlan_running(s) || s->link_up == up) {
         return;
     }
-    if (ldl_le_p(event + offsetof(RwlLink, up))) {
+    s->link_up = up;
+    if (up) {
         timer_del(s->wired_back);
-        reims_wlan_set_wired(s, true);
+        qemu_bh_schedule(s->work);
     } else if (s->wired_down) {
         timer_mod(s->wired_back, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                                  REIMS_WLAN_WIRED_BACK_MS);
@@ -573,7 +612,7 @@ static bool reims_wlan_give_events(ReimsWlanState *s, bool *more)
         if (!len) {
             break;
         }
-        reims_wlan_follow_link(s, event, len);
+        reims_wlan_follow_event(s, event, len);
         if (!reims_wlan_fill(s, RWL_RING_EVENT, event, len)) {
             return false;
         }
@@ -614,6 +653,9 @@ static void reims_wlan_work(void *opaque)
     }
     if (!reims_wlan_running(s)) {
         return;
+    }
+    if (s->link_up) {
+        reims_wlan_set_wired(s, true);
     }
     RCU_READ_LOCK_GUARD();
     if (reims_wlan_take_requests(s, &more) &&
@@ -794,6 +836,9 @@ static void reims_wlan_write(void *opaque, hwaddr addr, uint64_t value,
     case RWL_REG_DOORBELL:
         /* The bottom half looks at every ring, whichever bit is set. */
         qemu_bh_schedule(s->work);
+        break;
+    case RWL_REG_LINK:
+        reims_wlan_link(s, value == 1);
         break;
     default:
         break;
