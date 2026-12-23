@@ -31,7 +31,8 @@ if [ "$IMGOPTSSYNTAX" = "true" ]; then
     _unsupported_fmt $IMGFMT
 fi
 
-_make_test_img 1M
+# Not _make_test_img, whose filter needs a newer bash than macOS has.
+"$QEMU_IMG_PROG" create -q -f raw "$TEST_IMG" 1M
 
 echo
 echo "== Ranges that are no whole blocks of the file system =="
