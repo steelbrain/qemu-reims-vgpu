@@ -164,13 +164,15 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
 
 /*
  * Whether the tablet's newest event @curr joins @prev, the last one the guest
- * has not read. Moves and wheel steps join a move or wheel step. A button's
- * change takes over an unread move, as it brings its own place, so that it
- * goes with the guest's next read and not behind a move that a fast mouse
- * always has waiting; not a wheel step, which would come at the change's
- * place and state. Nothing joins a change, which keeps its place and its turn:
- * the unread events are the changes, in order, and at most one move or wheel
- * step after each.
+ * has not read. Moves and wheel steps join a move or wheel step. A press
+ * takes over an unread move, as it brings its own place, so that it goes with
+ * the guest's next read and not behind a move that a fast mouse always has
+ * waiting; not a wheel step, which would come at the press's place and state.
+ * With a button held the move is a drag, and stays: macOS posts a report's
+ * change of the buttons before its move (measured), so a release that took the
+ * drag over would leave the program without the drag's last place. Nothing
+ * joins a change, which keeps its place and its turn: the unread events are
+ * the changes, in order, and at most one move or wheel step after each.
  */
 static bool hid_tablet_event_joins(const HIDState *hs,
                                    const HIDPointerEvent *prev,
@@ -185,7 +187,8 @@ static bool hid_tablet_event_joins(const HIDState *hs,
         return curr->buttons_state == prev->buttons_state && !curr->dz &&
                curr->xdx == prev->xdx && curr->ydy == prev->ydy;
     }
-    return curr->buttons_state == prev->buttons_state || !prev->dz;
+    return curr->buttons_state == prev->buttons_state ||
+           (!prev->buttons_state && !prev->dz);
 }
 
 static void hid_pointer_sync(DeviceState *dev)
