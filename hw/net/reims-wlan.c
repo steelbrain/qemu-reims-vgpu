@@ -517,6 +517,7 @@ static const char *reims_wlan_map_ring(ReimsWlanState *s, uint32_t which,
     };
     ReimsWlanRing *r = &s->ring[which];
     uint64_t address = le64_to_cpu(described->address);
+    MemTxResult result = MEMTX_OK;
     uint32_t i;
     hwaddr len;
 
@@ -545,7 +546,11 @@ static const char *reims_wlan_map_ring(ReimsWlanState *s, uint32_t which,
 
         r->address[i] =
             address_space_ldq_le_cached(&r->cache, at, MEMTXATTRS_UNSPECIFIED,
-                                        NULL);
+                                        &result);
+        if (result != MEMTX_OK) {
+            /* An address with nothing behind it maps, but does not read. */
+            return "a ring that is no memory";
+        }
         if (r->address[i] > UINT64_MAX - r->slot_size) {
             return "a slot's address";
         }
