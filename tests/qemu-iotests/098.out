@@ -8,6 +8,7 @@ wrote 65536/65536 bytes at offset 0
 64 KiB, X ops; XX:XX:XX.X (XXX YYY/sec and XXX ops/sec)
 qemu-img: Failed flush for 'blkdebug:TEST_DIR/blkdebug.conf:TEST_DIR/t.IMGFMT' during close: Input/output error
 qemu-img: Failed to empty blkdebug:TEST_DIR/blkdebug.conf:TEST_DIR/t.IMGFMT: Input/output error
+qemu-io: info: qcow2: the image was not closed after its last use, so the uses of its clusters were counted again
 No errors were found on the image.
 
 === empty_image_prepare ===
@@ -18,10 +19,7 @@ wrote 65536/65536 bytes at offset 0
 64 KiB, X ops; XX:XX:XX.X (XXX YYY/sec and XXX ops/sec)
 qemu-img: Failed flush for 'blkdebug:TEST_DIR/blkdebug.conf:TEST_DIR/t.IMGFMT' during close: Input/output error
 qemu-img: Failed to empty blkdebug:TEST_DIR/blkdebug.conf:TEST_DIR/t.IMGFMT: Input/output error
-Leaked cluster 4 refcount=1 reference=0
-Leaked cluster 5 refcount=1 reference=0
-Repairing cluster 4 refcount=1 reference=0
-Repairing cluster 5 refcount=1 reference=0
+qemu-io: info: qcow2: the image was not closed after its last use, so the uses of its clusters were counted again
 No errors were found on the image.
 
 === reftable_update ===
