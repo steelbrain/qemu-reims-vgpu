@@ -83,8 +83,9 @@ try_mount "after the VM ended"
 echo
 echo "=== The host has it mounted ==="
 sudo mount "$loopdev" "$mnt"
-$QEMU -nographic -nodefaults -blockdev \
-    "host_device,node-name=disk,filename=$loopdev,locking=on" 2>&1 </dev/null |
+# One that opens it all the same quits, so that the test fails rather than hangs
+echo quit | $QEMU -nographic -nodefaults -monitor stdio -blockdev \
+    "host_device,node-name=disk,filename=$loopdev,locking=on" 2>&1 |
     _filter_qemu | sed -e 's#^QEMU_PROG: -blockdev [^ ]*: ##' \
                        -e "s#/dev/loop[0-9]\\+#LOOPDEV#g"
 sudo umount "$mnt"
