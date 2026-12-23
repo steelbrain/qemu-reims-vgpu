@@ -164,7 +164,7 @@ if have_system
     'test-bufferiszero': [],
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
-    'test-hid-keyboard': [migration, io,
+    'test-hid-keyboard': [migration, io, pixman,
                           meson.project_source_root() / 'hw/input/hid.c',
                           meson.project_source_root() / 'ui/input-keymap.c'],
     'test-cpr': [migration, io, meson.project_source_root() / 'migration/cpr.c'],

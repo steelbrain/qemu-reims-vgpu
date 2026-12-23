@@ -14,8 +14,8 @@
 
 static void assert_owed(ReimsKeys *keys, uint16_t usage, bool down)
 {
-    uint16_t next;
-    bool goes_down;
+    uint16_t next = 0;
+    bool goes_down = false;
 
     g_assert_true(reims_keys_owed(keys, &next, &goes_down));
     g_assert_cmphex(next, ==, usage);
@@ -24,8 +24,8 @@ static void assert_owed(ReimsKeys *keys, uint16_t usage, bool down)
 
 static void assert_none_owed(ReimsKeys *keys)
 {
-    uint16_t next;
-    bool goes_down;
+    uint16_t next = 0;
+    bool goes_down = false;
 
     g_assert_false(reims_keys_owed(keys, &next, &goes_down));
 }
