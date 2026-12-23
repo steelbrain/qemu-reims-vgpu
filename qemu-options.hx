@@ -1578,6 +1578,9 @@ SRST
             / POSIX locks. The default is to use the Linux Open File
             Descriptor API if available, otherwise no lock is applied.
             (auto/on/off, default: auto)
+            With ``on``, a Linux block device opened for writing is also
+            claimed from the host, which then can't mount it or a partition
+            of it; one the host uses already is refused.
 
         Example:
 
