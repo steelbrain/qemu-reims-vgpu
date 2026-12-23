@@ -610,11 +610,24 @@ writev(int fd, const struct iovec *iov, int iov_cnt)
  *
  * Unfortunately even in 2009 many operating systems do not support
  * fdatasync and have to fall back to fsync.
+ *
+ * macOS's fsync leaves the data in the drive's cache, whence it may reach the
+ * medium in any order: a guest's file system, which orders its writes by its
+ * flushes, could be damaged as the power fails. The barrier keeps the order.
+ * A file system without one, as a network share's, refuses it.
  */
 int qemu_fdatasync(int fd)
 {
 #ifdef CONFIG_FDATASYNC
     return fdatasync(fd);
+#elif defined(F_BARRIERFSYNC)
+    if (fcntl(fd, F_BARRIERFSYNC) == 0) {
+        return 0;
+    }
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) {
+        return -1;
+    }
+    return fsync(fd);
 #else
     return fsync(fd);
 #endif

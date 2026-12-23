@@ -136,6 +136,10 @@ if have_block
   if host_os == 'windows'
     tests += {'test-file-win32': [testblock]}
   endif
+  # block/file-posix.c's flush asks a Mac's drive for a barrier
+  if host_os == 'darwin'
+    tests += {'test-barrier-fsync': []}
+  endif
   # it overrides the C library's calls, which only a dynamic libc lets it
   if host_os == 'linux' and not get_option('prefer_static')
     tests += {'test-file-quota': [testblock]}
