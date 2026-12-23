@@ -37,6 +37,9 @@ tests = {
   'test-reims-pointer': [],
   # all code tested by test-reims-keys is inside hw/display/reims-keys.h
   'test-reims-keys': [],
+  # all code tested by test-reims-ram-prefault is inside
+  # hw/display/reims-ram-prefault.h
+  'test-reims-ram-prefault': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
   # all code tested by test-whpx-dirty is inside system/whpx-dirty.h

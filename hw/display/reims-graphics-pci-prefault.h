@@ -1,5 +1,5 @@
 /*
- * QEMU reims-graphics device: the pool's pre-fault
+ * QEMU reims-graphics device: the pre-fault of the pool and the guest's RAM
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
@@ -26,6 +26,12 @@
  * outside the BQL (whpx_map_ahead, whpx_unmap_before_del), and a map or
  * unmap under the BQL waits for at most the slice in flight: the populate
  * takes no pause there.
+ *
+ * On WHPX the thread also takes the guest's own RAM, slice by slice, while no
+ * piece of the pool is queued (reims-ram-prefault.h says how much, and what
+ * it leaves alone): a slice more is the most a piece waits for it. KVM's
+ * guest has its RAM made before it starts (reims-ctl's prealloc), so the
+ * thread takes none there.
  */
 
 #ifndef HW_DISPLAY_REIMS_GRAPHICS_PCI_PREFAULT_H
@@ -56,6 +62,12 @@ typedef struct ReimsGraphicsPrefaultOps {
      * pause and its resume then do nothing.
      */
     void (*kick)(void);
+    /*
+     * On the populate thread, before each slice of the guest's RAM: whether
+     * the host has the memory to spare. NULL where the thread takes none of
+     * the guest's RAM.
+     */
+    bool (*ram_spared)(void);
 } ReimsGraphicsPrefaultOps;
 
 typedef struct ReimsGraphicsPrefault ReimsGraphicsPrefault;
@@ -88,6 +100,20 @@ void reims_graphics_prefault_stop(ReimsGraphicsPrefault *pf, hwaddr gpa,
  */
 void reims_graphics_prefault_pause(ReimsGraphicsPrefault *pf);
 void reims_graphics_prefault_resume(ReimsGraphicsPrefault *pf);
+
+/*
+ * Adds [@gpa, @gpa + @size) of the machine's RAM, once the guest's address
+ * space has it, for when no piece is queued. It returns at once; nothing is
+ * taken where the accelerator's part takes no RAM.
+ */
+void reims_graphics_prefault_add_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                     uint64_t size);
+
+/*
+ * At a quit: the rest of the guest's RAM is left alone. Any thread; it waits
+ * for no call, and at most the slice in flight still ends.
+ */
+void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf);
 
 /* Traces the thread's totals so far. */
 void reims_graphics_prefault_report(ReimsGraphicsPrefault *pf);

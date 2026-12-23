@@ -139,6 +139,7 @@
 #include "migration/misc.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file.h"
+#include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msix.h"
@@ -2762,6 +2763,9 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
+    if (quit && s->prefault) {
+        reims_graphics_prefault_stop_ram(s->prefault);
+    }
     if (s->mig_notifier_added) {
         migration_remove_notifier(&s->mig_notifier);
         precopy_remove_notifier(&s->precopy_notifier);
@@ -3135,6 +3139,44 @@ static G_NORETURN void reims_graphics_pci_end(const char *where, int status)
 
 /* Whether a device registered the hooks: once per process, for every device. */
 static bool reims_graphics_pci_exit_hooked;
+
+/* Hands the pre-fault a range of the guest's address space that is its RAM. */
+static bool reims_graphics_pci_ram_range(Int128 start, Int128 len,
+                                         const MemoryRegion *mr,
+                                         hwaddr offset_in_region, void *opaque)
+{
+    const MemoryRegion *ram = MACHINE(qdev_get_machine())->ram;
+
+    if (ram && mr->ram_block && mr->ram_block == ram->ram_block) {
+        reims_graphics_prefault_add_ram(opaque, int128_get64(start),
+                                        int128_get64(len));
+    }
+    return false;
+}
+
+/*
+ * Once the machine is made, with the guest's address space whole and before
+ * a vCPU runs, under the BQL: the guest's RAM goes to the pre-fault's thread
+ * (reims-ram-prefault.h), which takes it beside the vCPUs.
+ */
+static void reims_graphics_pci_ram_ready(Notifier *notifier, void *data)
+{
+    ReimsGraphicsPrefault *prefault = reims_graphics_prefault_get();
+
+    if (prefault) {
+        RCU_READ_LOCK_GUARD();
+        flatview_for_each_range(
+            address_space_to_flatview(&address_space_memory),
+            reims_graphics_pci_ram_range, prefault);
+    }
+}
+
+static Notifier reims_graphics_pci_ram_notifier = {
+    .notify = reims_graphics_pci_ram_ready,
+};
+
+/* Whether a device registered it: once per process, for every device. */
+static bool reims_graphics_pci_ram_hooked;
 
 /*
  * Whether QEMU's cleanup quiesced the library and its answer let the exit go
@@ -3734,6 +3776,10 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     reims_graphics_pool_reserve(s);
     if (s->pool_length) {
         qatomic_set(&s->prefault, reims_graphics_prefault_get());
+    }
+    if (s->prefault && !reims_graphics_pci_ram_hooked) {
+        reims_graphics_pci_ram_hooked = true;
+        qemu_add_machine_init_done_notifier(&reims_graphics_pci_ram_notifier);
     }
 
     if (msix_init(dev, RVG_GRAPHICS_MSIX_VECTORS, &s->bar0,
