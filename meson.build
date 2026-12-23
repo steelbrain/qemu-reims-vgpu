@@ -1191,13 +1191,19 @@ linux_io_uring_test = '''
 
   int main(void) { return 0; }'''
 
+# Only where --enable-linux-io-uring asks for it, never because liburing is
+# there. With it, fdmon-io_uring runs the main loop, which can then sleep
+# through a finished disk read: a nested aio_poll() in a vCPU thread leaves the
+# main loop's own wakeup unsubmitted in the ring. The option stays "auto" by
+# default, since a build directory keeps the value it was made with, and "auto"
+# means off here in an old one too.
 linux_io_uring = not_found
-if not get_option('linux_io_uring').auto() or have_block
+if get_option('linux_io_uring').enabled()
   linux_io_uring = dependency('liburing', version: '>=0.3',
-                              required: get_option('linux_io_uring'),
                               method: 'pkg-config')
   if not cc.links(linux_io_uring_test)
-    linux_io_uring = not_found
+    error('--enable-linux-io-uring: no program builds with this liburing.h ' +
+          'and linux/errqueue.h')
   endif
 endif
 
