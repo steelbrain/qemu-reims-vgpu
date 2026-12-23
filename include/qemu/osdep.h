@@ -827,10 +827,10 @@ typedef struct QemuPreallocCollapsed {
  * Preallocate [@area, @area + @sz) with MADV_POPULATE_WRITE, as
  * qemu_prealloc_mem() does, and put it on transparent huge pages with
  * MADV_COLLAPSE, on the same threads: as many as qemu_prealloc_mem() would
- * start, and no more than the area has whole units. Each thread populates its
- * band (qemu_prealloc_band()) and then collapses that band @unit bytes at a
- * time, so a band's collapse starts once its own prealloc ends, not once
- * every band's has. A unit that does not collapse stays on its pages.
+ * start, and no more than the area has whole units. Each thread collapses its
+ * band (qemu_prealloc_band()) @unit bytes at a time and then populates what is
+ * left of it. A unit that does not collapse, then or once more after that,
+ * stays on its pages.
  *
  * Return: 0 on success; 1 where the area takes no MADV_POPULATE_WRITE, with
  * nothing touched; a negative errno where a band's prealloc failed, setting
