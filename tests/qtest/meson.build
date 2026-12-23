@@ -99,6 +99,8 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_XHCI_NEC') ? ['usb-hcd-xhci-test'] : []) +        \
+  (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
+   host_os == 'linux' and libusb.found() ? ['usb-host-test'] : []) +                        \
   (config_all_devices.has_key('CONFIG_TPM_CRB') ? ['tpm-crb-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_TPM_CRB') ? ['tpm-crb-swtpm-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-test'] : []) +              \
@@ -497,6 +499,15 @@ if dbus_display
   qtests += {'dbus-display-test': [dbus_display1, gio]}
 endif
 
+# usb-host-test loads this before the real libusb
+if host_os == 'linux' and libusb.found()
+  fake_libusb = shared_module('fake-libusb', files('fake-libusb.c'),
+                              name_prefix: '',
+                              gnu_symbol_visibility: 'default',
+                              dependencies: [glib, libusb.partial_dependency(compile_args: true,
+                                                                             includes: true)])
+endif
+
 qtest_executables = {}
 foreach dir : target_dirs
   if not dir.endswith('-softmmu')
@@ -524,6 +535,11 @@ foreach dir : target_dirs
   if have_qemu_vnc
     qtest_env.set('QTEST_QEMU_VNC_BINARY', './tools/qemu-vnc/qemu-vnc')
     test_deps += [qemu_vnc]
+  endif
+
+  if host_os == 'linux' and libusb.found()
+    qtest_env.set('QTEST_FAKE_LIBUSB', fake_libusb.full_path())
+    test_deps += [fake_libusb]
   endif
 
   qtest_env.set('PYTHON', python.full_path())
