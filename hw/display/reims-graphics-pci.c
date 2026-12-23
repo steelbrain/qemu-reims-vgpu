@@ -236,16 +236,10 @@ typedef struct ReimsGraphicsWatch {
     bool written;    /* the BH found it written, or could not tell */
 } ReimsGraphicsWatch;
 
-/*
- * A BAR's memory under the scanouts' watch, BQL protected, with what its log
- * cost since it started, which its stop logs (reims_graphics_watch_log_stop).
- */
+/* A BAR's memory under the scanouts' watch, BQL protected. */
 typedef struct ReimsGraphicsWatchLog {
     bool on;       /* the memory logs DIRTY_MEMORY_VGA */
     pcibus_t addr; /* where the guest had it mapped at the BH's last look */
-    int64_t since; /* QEMU_CLOCK_REALTIME ns, at the log's start */
-    uint64_t looks;
-    uint64_t written; /* host pages a look found written in its range */
 } ReimsGraphicsWatchLog;
 
 /*
@@ -1987,36 +1981,6 @@ static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
  *   maps a new range writable.
  */
 
-/*
- * Stops @mr's log (@log) and says what it cost since its start: how long it
- * ran, its looks and the host pages they found written in their ranges,
- * which the looks count as they go, so the stop reads nothing of the log: a
- * walk of the BAR's bitmap here would run on the main loop, under the BQL,
- * as the desktop's first presented surface shows, and grow with the BAR. It
- * states the BAR's page count, which bounds what the log's start costs under
- * HVF: the start write-protects all of the BAR, and the first write to each
- * page exits once; after that only the pages a look clears are protected
- * again, and each page found written there cost one exit more. Under KVM
- * only the pages a look clears are write-protected, and the guest's next
- * write to one faults once in the kernel.
- */
-static void reims_graphics_watch_log_stop(MemoryRegion *mr,
-                                          ReimsGraphicsWatchLog *log,
-                                          uint32_t bar)
-{
-    uint64_t page = qemu_real_host_page_size();
-
-    memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
-    info_report("%s: BAR %u's dirty log for the scanouts' watch ran %.3f s: "
-                "%" PRIu64 " looks found %" PRIu64 " pages of %" PRIu64
-                " bytes written in their ranges, of the BAR's %" PRIu64,
-                TYPE_REIMS_GRAPHICS_PCI, bar,
-                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - log->since) / 1e9,
-                log->looks, log->written, page,
-                memory_region_size(mr) / page);
-    *log = (ReimsGraphicsWatchLog) { .addr = log->addr };
-}
-
 /* Reads the log of BAR 2 (@scanouts false) or 5 into @written. */
 static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
                                       const ReimsGraphicsWatch *spans,
@@ -2054,10 +2018,10 @@ static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
     if (any && !log->on) {
         memory_region_set_log(mr, true, DIRTY_MEMORY_VGA);
         log->on = true;
-        log->since = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         moved = true;
     } else if (!any && log->on) {
-        reims_graphics_watch_log_stop(mr, log, bar);
+        memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
+        log->on = false;
     }
     if (!any) {
         return;
@@ -2069,10 +2033,6 @@ static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
     log->addr = addr;
     snap = memory_region_snapshot_and_clear_dirty(mr, start, end - start,
                                                   DIRTY_MEMORY_VGA);
-    log->looks++;
-    for (first = start; first < end; first += page) {
-        log->written += memory_region_snapshot_get_dirty(mr, snap, first, page);
-    }
     for (i = 0; i < s->displays; i++) {
         if (!spans[i].on || spans[i].bar != bar || written[i]) {
             continue;
@@ -2181,12 +2141,12 @@ static void reims_graphics_watch_close(ReimsGraphicsPCIState *s)
         }
     }
     if (s->watch_logs[0].on) {
-        reims_graphics_watch_log_stop(&s->region, &s->watch_logs[0],
-                                      RVG_GRAPHICS_PCI_BAR_REGION);
+        memory_region_set_log(&s->region, false, DIRTY_MEMORY_VGA);
+        s->watch_logs[0].on = false;
     }
     if (s->watch_logs[1].on) {
-        reims_graphics_watch_log_stop(&s->scanouts, &s->watch_logs[1],
-                                      RVG_GRAPHICS_PCI_BAR_SCANOUTS);
+        memory_region_set_log(&s->scanouts, false, DIRTY_MEMORY_VGA);
+        s->watch_logs[1].on = false;
     }
 }
 
