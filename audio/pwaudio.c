@@ -65,6 +65,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(AudioPw, AUDIO_PW)
 
 static AudioBackendClass *audio_pw_parent_class;
+static const struct pw_core_events core_events;
 
 struct AudioPw {
     AudioMixengBackend parent_obj;
@@ -75,6 +76,12 @@ struct AudioPw {
     struct pw_core *core;
     struct spa_hook core_listener;
     int last_seq, pending_seq, error;
+    /*
+     * The connection to PipeWire ended (on_core_error), as its daemon did, and
+     * when QEMU last tried for another (qpw_reconnect), in virtual time.
+     */
+    bool lost;
+    int64_t tried;
 };
 
 
@@ -447,6 +454,7 @@ static bool
 qpw_voice_unrun(PWVoice *v, bool streaming)
 {
     const char *dir = v->playback ? "playback" : "capture";
+    const char *name = v->stream ? pw_stream_get_name(v->stream) : "none";
     int64_t now, unrun;
 
     if (streaming) {
@@ -454,7 +462,7 @@ qpw_voice_unrun(PWVoice *v, bool streaming)
             v->dropping = false;
             info_report("pipewire: %s stream %s: run by PipeWire again in "
                         "enable %" PRIu64 ", after %" PRIu64 " bytes %s",
-                        dir, pw_stream_get_name(v->stream), v->enables,
+                        dir, name, v->enables,
                         v->dropped_bytes,
                         v->playback ? "dropped" : "recorded as silence");
             if (!v->playback) {
@@ -493,7 +501,7 @@ qpw_voice_unrun(PWVoice *v, bool streaming)
     info_report("pipewire: %s stream %s: not run by PipeWire %" PRId64
                 " ms into enable %" PRIu64 " (%" PRId64 " ms enabled since it "
                 "last ran): %s at its rate until PipeWire runs it",
-                dir, pw_stream_get_name(v->stream),
+                dir, name,
                 (now - v->unrun_since) / SCALE_MS, v->enables,
                 unrun / SCALE_MS,
                 v->playback ? "its audio is dropped"
@@ -518,21 +526,36 @@ qpw_voice_unrun_enable(PWVoice *v, bool enable)
     v->dropping = false;
 }
 
+static void qpw_reconnect(AudioPw *c);
+
+/*
+ * Whether PipeWire runs the voice's stream, under the thread loop's lock. A
+ * voice whose daemon has ended looks for another each second.
+ */
+static bool
+qpw_streaming(AudioPw *c, PWVoice *v)
+{
+    if (c->lost && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c->tried >=
+        NANOSECONDS_PER_SECOND) {
+        qpw_reconnect(c);
+    }
+    return v->stream &&
+        pw_stream_get_state(v->stream, NULL) == PW_STREAM_STATE_STREAMING;
+}
+
 static size_t
 qpw_read(HWVoiceIn *hw, void *data, size_t len)
 {
     AudioPw *c = AUDIO_PW(hw->s);
     PWVoiceIn *pw = (PWVoiceIn *) hw;
     PWVoice *v = &pw->v;
-    const char *error = NULL;
     size_t l;
     int32_t avail;
     uint32_t index;
     bool streaming;
 
     pw_thread_loop_lock(c->thread_loop);
-    streaming = pw_stream_get_state(v->stream, &error) ==
-        PW_STREAM_STATE_STREAMING;
+    streaming = qpw_streaming(c, v);
     if (qpw_voice_unrun(v, streaming)) {
         /* Silence, at the stream's rate, as none's input gives. */
         l = audio_rate_get_bytes(&v->rate, &hw->info, len);
@@ -591,15 +614,13 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
     AudioPw *c = AUDIO_PW(hw->s);
     PWVoiceOut *pw = (PWVoiceOut *)hw;
     PWVoice *v = &pw->v;
-    const char *error = NULL;
     int32_t filled, avail;
     uint32_t index;
     bool streaming, holds = false;
     size_t held = 0;
 
     pw_thread_loop_lock(c->thread_loop);
-    streaming = pw_stream_get_state(v->stream, &error) ==
-        PW_STREAM_STATE_STREAMING;
+    streaming = qpw_streaming(c, v);
     if (qpw_voice_unrun(v, streaming)) {
         /* Room for what qpw_write drops at the stream's rate, as none's. */
         avail = MIN(audio_generic_buffer_get_free(hw), INT32_MAX);
@@ -633,14 +654,12 @@ qpw_write(HWVoiceOut *hw, void *data, size_t len)
     AudioPw *c = AUDIO_PW(hw->s);
     PWVoiceOut *pw = (PWVoiceOut *) hw;
     PWVoice *v = &pw->v;
-    const char *error = NULL;
     int32_t filled, avail;
     uint32_t index;
     bool streaming;
 
     pw_thread_loop_lock(c->thread_loop);
-    streaming = pw_stream_get_state(v->stream, &error) ==
-        PW_STREAM_STATE_STREAMING;
+    streaming = qpw_streaming(c, v);
     if (qpw_voice_unrun(v, streaming)) {
         /*
          * Taken at the stream's rate and dropped, as none's output is: the
@@ -858,6 +877,19 @@ qpw_stream_new(AudioPw *c, PWVoice *v, const char *stream_name,
     return 0;
 }
 
+/* The voice's stream, by the options of its direction. */
+static int
+qpw_voice_open(AudioPw *c, PWVoice *v)
+{
+    Audiodev *dev = AUDIO_MIXENG_BACKEND(c)->dev;
+    AudiodevPipewirePerDirectionOptions *ppdo =
+        v->playback ? dev->u.pipewire.out : dev->u.pipewire.in;
+
+    return qpw_stream_new(c, v, ppdo->stream_name ?: dev->id, ppdo->name,
+                          v->playback ? SPA_DIRECTION_OUTPUT
+                                      : SPA_DIRECTION_INPUT);
+}
+
 static void
 qpw_set_position(uint32_t channels, uint32_t position[SPA_AUDIO_MAX_CHANNELS])
 {
@@ -920,8 +952,7 @@ qpw_init_out(HWVoiceOut *hw, struct audsettings *as)
         * 1 / 2 / 1000000 * v->frame_size;
 
     /* call the function that creates a new stream for playback */
-    r = qpw_stream_new(c, v, ppdo->stream_name ?: AUDIO_MIXENG_BACKEND(c)->dev->id,
-                       ppdo->name, SPA_DIRECTION_OUTPUT);
+    r = qpw_voice_open(c, v);
     if (r < 0) {
         pw_thread_loop_unlock(c->thread_loop);
         return -1;
@@ -967,8 +998,7 @@ qpw_init_in(HWVoiceIn *hw, struct audsettings *as)
     v->frame_size *= as->nchannels;
 
     /* call the function that creates a new stream for recording */
-    r = qpw_stream_new(c, v, ppdo->stream_name ? : AUDIO_MIXENG_BACKEND(c)->dev->id,
-                       ppdo->name, SPA_DIRECTION_INPUT);
+    r = qpw_voice_open(c, v);
     if (r < 0) {
         pw_thread_loop_unlock(c->thread_loop);
         return -1;
@@ -1035,12 +1065,70 @@ qpw_fini_in(HWVoiceIn *hw)
     qpw_voice_fini(AUDIO_PW(hw->s), &PW_VOICE_IN(hw)->v);
 }
 
+/*
+ * A new stream on the new connection for a voice of the old one. What the ring
+ * holds is of before, and the volume is set again as the stream first runs.
+ */
+static void
+qpw_voice_reopen(AudioPw *c, PWVoice *v, bool enabled)
+{
+    uint32_t index;
+
+    spa_ringbuffer_get_write_index(&v->ring, &index);
+    spa_ringbuffer_read_update(&v->ring, index);
+    v->drop_pending = false;
+    v->ran = false;
+    v->reserve = (AudioStartReserve) { 0 };
+    if (qpw_voice_open(c, v) == 0 && enabled) {
+        pw_stream_set_active(v->stream, true);
+    }
+}
+
+/*
+ * Connects to PipeWire again, under the thread loop's lock, after the
+ * connection ended: its daemon was restarted, by its user or an update.
+ * Without a daemon to connect to, everything stays as it is.
+ */
+static void
+qpw_reconnect(AudioPw *c)
+{
+    AudioMixengBackend *s = AUDIO_MIXENG_BACKEND(c);
+    struct pw_core *core = pw_context_connect(c->context, NULL, 0);
+    HWVoiceOut *out;
+    HWVoiceIn *in;
+
+    c->tried = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!core) {
+        return;
+    }
+    /* This destroys the voices' streams too (stream_destroy). */
+    spa_hook_remove(&c->core_listener);
+    pw_core_disconnect(c->core);
+    c->core = core;
+    c->error = 0;
+    c->lost = false;
+    spa_zero(c->core_listener);
+    pw_core_add_listener(c->core, &c->core_listener, &core_events, c);
+    info_report("pipewire: connected again");
+    QLIST_FOREACH(out, &s->hw_head_out, entries) {
+        qpw_voice_reopen(c, &PW_VOICE_OUT(out)->v, out->enabled);
+    }
+    QLIST_FOREACH(in, &s->hw_head_in, entries) {
+        qpw_voice_reopen(c, &PW_VOICE_IN(in)->v, in->enabled);
+    }
+}
+
 static void
 qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
 {
     pw_thread_loop_lock(c->thread_loop);
+    if (enable && c->lost) {
+        qpw_reconnect(c);
+    }
     qpw_voice_unrun_enable(v, enable);
-    pw_stream_set_active(v->stream, enable);
+    if (v->stream) {
+        pw_stream_set_active(v->stream, enable);
+    }
     pw_thread_loop_unlock(c->thread_loop);
 }
 
@@ -1085,7 +1173,9 @@ qpw_voice_set_volume(AudioPw *c, PWVoice *v, Volume *vol)
     }
 
     v->muted = vol->mute;
-    qpw_voice_apply_volume(v);
+    if (v->stream) {
+        qpw_voice_apply_volume(v);
+    }
     pw_thread_loop_unlock(c->thread_loop);
 }
 
@@ -1143,6 +1233,10 @@ on_core_error(void *data, uint32_t id, int seq, int res, const char *message)
      */
     if (id == PW_ID_CORE) {
         pw->error = res;
+        /* The connection's end, as the daemon's (qpw_reconnect) */
+        if (res == -EPIPE) {
+            pw->lost = true;
+        }
     }
 
     /* stop and exit the thread loop */
