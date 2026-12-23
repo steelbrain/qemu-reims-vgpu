@@ -135,6 +135,11 @@ config USB_CANOKEY
     default y
     depends on USB
 
+config USB_REIMS_BT
+    bool
+    default y
+    depends on REIMS_GRAPHICS && USB
+
 config IMX_USBPHY
     bool
     depends on USB

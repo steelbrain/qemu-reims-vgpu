@@ -75,6 +75,10 @@ if canokey.found()
   system_ss.add(when: 'CONFIG_USB_CANOKEY', if_true: [canokey, files('canokey.c')])
 endif
 
+# reims-vgpu's Bluetooth controller model behind a USB Bluetooth adapter
+system_ss.add(when: [reims_vgpu, 'CONFIG_USB_REIMS_BT'],
+              if_true: files('dev-reims-bt.c'))
+
 # usb redirect
 if usbredir.found()
   usbredir_ss = ss.source_set()

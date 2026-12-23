@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest-single.h"
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
@@ -51,8 +52,11 @@
 #define TRB_TR_ISP              (1 << 2)
 #define TRB_TR_CH               (1 << 4)
 #define TRB_TR_IOC              (1 << 5)
+#define TRB_TR_IDT              (1 << 6)
 #define TRB_TR_BEI              (1 << 9)
 #define TRB_TR_SIA              (1U << 31)
+#define TRB_TR_DIR_IN           (1 << 16)
+#define TRB_TR_TRT_OUT          (2 << 16)
 #define TRB_TR_FRAMEID(f)       ((f) << 20)
 #define TRB_TYPE(t)             ((t) << 10)
 #define TRB_GET_TYPE(control)   (((control) >> 10) & 0x3f)
@@ -65,6 +69,9 @@
 #define TRB_CR_DEV_SPEED(s)     ((s) << 16)
 
 #define TR_NORMAL              1
+#define TR_SETUP                2
+#define TR_DATA                 3
+#define TR_STATUS               4
 #define TR_ISOCH                5
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
@@ -1306,6 +1313,130 @@ static void test_xhci_tablet_events_between_reads(void)
     xhci_test_end(&x);
 }
 
+typedef struct BtControl {
+    uint64_t ring;
+    unsigned int trb;
+} BtControl;
+
+/*
+ * A control request with no answer: `setup` as the bus carries it, then the
+ * `len` bytes at `data`.
+ */
+static void bt_control(XHCITest *x, BtControl *c, const uint8_t setup[8],
+                       const uint8_t *data, unsigned int len)
+{
+    uint32_t status;
+
+    xhci_write_trb(x, c->ring + 16 * c->trb++, ldq_le_p(setup), 8,
+                   TRB_TYPE(TR_SETUP) | (len ? TRB_TR_TRT_OUT : 0) |
+                   TRB_TR_IDT | TRB_C);
+    if (len) {
+        uint64_t buf = xhci_alloc_page(x);
+
+        qtest_memwrite(x->qts, buf, data, len);
+        xhci_write_trb(x, c->ring + 16 * c->trb++, buf, len,
+                       TRB_TYPE(TR_DATA) | TRB_C);
+    }
+    xhci_write_trb(x, c->ring + 16 * c->trb++, 0, 0,
+                   TRB_TYPE(TR_STATUS) | TRB_TR_DIR_IN | TRB_TR_IOC | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+}
+
+/*
+ * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
+ * HCI command goes in as a class request to the device, and its Command
+ * Complete event ends the read that waits on the interrupt endpoint, each
+ * event in a transfer of its own. The controller answers with the device's
+ * address and refuses a vendor's command. With no synchronous data, a frame
+ * of the isochronous endpoint ends empty and in its time.
+ */
+static void test_xhci_reims_bt(void)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    /* interface 1's alternate setting 2: 17 bytes a frame */
+    static const uint8_t set_interface[8] = { 0x01, 0x0b, 2, 0, 1 };
+    static const struct {
+        uint8_t command[8];
+        uint8_t command_len;
+        uint8_t event[12];
+        uint8_t event_len;
+    } cases[] = {
+        /* Reset */
+        { { 0x03, 0x0c, 0 }, 3,
+          { 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 }, 6 },
+        /* Read BD_ADDR */
+        { { 0x09, 0x10, 0 }, 3,
+          { 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x00 }, 12 },
+        /* a vendor's command: Unknown HCI Command */
+        { { 0x18, 0xfc, 2, 0xaa, 0xbb }, 5,
+          { 0x0e, 0x04, 0x01, 0x18, 0xfc, 0x01 }, 6 },
+    };
+    const unsigned int size = 64, frame = 8;
+    uint64_t events, sco, data;
+    BtControl control = { 0 };
+    uint32_t status;
+    XHCITest x;
+    int i, j;
+
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+    control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    bt_control(&x, &control, set_configuration, NULL, 0);
+
+    events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
+    data = xhci_alloc_page(&x);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        xhci_write_trb(&x, events + 16 * i, data + size * i, size,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    qtest_clock_step(x.qts, 2 * frame * XHCI_MICROFRAME_NS);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        const uint8_t setup[8] = { 0x20, [6] = cases[i].command_len };
+        uint8_t got[12];
+
+        bt_control(&x, &control, setup, cases[i].command,
+                   cases[i].command_len);
+        for (j = 0; j < 100 && !(qtest_readl(x.qts, x.event_ring +
+                                             16 * x.event_idx + 12) & TRB_C);
+             j++) {
+            qtest_clock_step(x.qts, frame * XHCI_MICROFRAME_NS);
+        }
+        g_assert_cmphex(xhci_transfer_event(&x, &status), ==, events + 16 * i);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
+        g_assert_cmpuint(size - TRB_GET_PARAM(status), ==,
+                         cases[i].event_len);
+        qtest_memread(x.qts, data + size * i, got, cases[i].event_len);
+        g_assert_cmpmem(got, cases[i].event_len, cases[i].event,
+                        cases[i].event_len);
+    }
+
+    bt_control(&x, &control, set_interface, NULL, 0);
+    sco = xhci_configure_ep(&x, 7, EP_TYPE_ISOCH_IN, 3, 17);
+    for (i = 0; i < 2; i++) {
+        xhci_write_trb(&x, sco + 16 * i, data, 17,
+                       TRB_TYPE(TR_ISOCH) | TRB_TR_SIA | TRB_TR_ISP |
+                       TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 7);
+    qtest_clock_step(x.qts, 4 * frame * XHCI_MICROFRAME_NS);
+    for (i = 0; i < 2; i++) {
+        g_assert_cmphex(xhci_transfer_event(&x, &status), ==, sco + 16 * i);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
+        g_assert_cmpuint(TRB_GET_PARAM(status), ==, 17);
+    }
+
+    xhci_test_end(&x);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -1342,6 +1473,7 @@ int main(int argc, char **argv)
                    test_xhci_command_completion_fields);
     qtest_add_func("/xhci/pci/tablet/events-between-reads",
                    test_xhci_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
