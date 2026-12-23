@@ -134,6 +134,7 @@
 #include "qemu/cpuid.h"
 #endif
 #include "qapi/error.h"
+#include "qapi/qapi-commands-misc.h"
 #include "qapi/qapi-commands-ui.h"
 #include "migration/misc.h"
 #include "migration/vmstate.h"
@@ -143,6 +144,7 @@
 #include "hw/pci/msix.h"
 #include "system/accel-irq.h"
 #include "system/address-spaces.h"
+#include "system/block-backend.h"
 #include "system/host-wake.h"
 #include "system/kvm.h"
 #include "system/memory.h"
@@ -353,6 +355,8 @@ struct ReimsGraphicsPCIState {
      * interrupt once (reims_graphics_pci_vm_state_change).
      */
     bool loaded;
+    /* The library was told that the VM waits for room on the host's disk. */
+    bool disk_full;
     /*
      * Where the accelerator has no irqfds and its APIC is the hypervisor's
      * (WHPX), the vector's message while MSI-X is enabled, which a raise
@@ -639,6 +643,7 @@ typedef enum ReimsGraphicsEventKind {
     REIMS_GRAPHICS_EVENT_SCROLL,
     REIMS_GRAPHICS_EVENT_KEY,
     REIMS_GRAPHICS_EVENT_CLOSE,
+    REIMS_GRAPHICS_EVENT_RESUME,
     REIMS_GRAPHICS_EVENT_CURSOR_GLYPH,
     REIMS_GRAPHICS_EVENT_CURSOR_SHOW,
     REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
@@ -958,6 +963,21 @@ static void reims_graphics_event_bh(void *opaque)
             shutdown_action = SHUTDOWN_ACTION_POWEROFF;
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
             break;
+        case REIMS_GRAPHICS_EVENT_RESUME:
+            /*
+             * As QMP's cont. The VM may have been resumed already, or stopped
+             * for something else since the dialog came.
+             */
+            if (runstate_check(RUN_STATE_IO_ERROR)) {
+                Error *err = NULL;
+
+                qmp_cont(&err);
+                if (err) {
+                    warn_reportf_err(err, "reims-graphics-pci: the VM does not "
+                                          "run again: ");
+                }
+            }
+            break;
         case REIMS_GRAPHICS_EVENT_CURSOR_GLYPH:
             reims_graphics_cursor_glyph(head, event);
             break;
@@ -1047,6 +1067,16 @@ static void reims_graphics_window_close_cb(void *ctx)
     ReimsGraphicsHead *head = ctx;
     ReimsGraphicsEvent *event =
         reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CLOSE, head->index);
+
+    reims_graphics_event_push(head->s, event);
+}
+
+/* The person chose Resume where the VM waits for room on the host's disk. */
+static void reims_graphics_window_resume_cb(void *ctx)
+{
+    ReimsGraphicsHead *head = ctx;
+    ReimsGraphicsEvent *event =
+        reims_graphics_event_new(REIMS_GRAPHICS_EVENT_RESUME, head->index);
 
     reims_graphics_event_push(head->s, event);
 }
@@ -2957,6 +2987,19 @@ static void reims_graphics_pci_check_low_ram(void)
     }
 }
 
+/* Whether a drive's write found the host's disk full since the VM last ran. */
+static bool reims_graphics_disk_full(void)
+{
+    BlockBackend *blk;
+
+    for (blk = blk_all_next(NULL); blk; blk = blk_all_next(blk)) {
+        if (blk_iostatus(blk) == BLOCK_DEVICE_IO_STATUS_NOSPACE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /*
  * At QEMU's quit, once the main loop ended and vm_shutdown stopped the VM for
  * good, its vCPUs paused, with the BQL held: the device is torn down while
@@ -2989,6 +3032,10 @@ static void reims_graphics_pci_check_low_ram(void)
  * not run (reims_graphics_input_resume). A run after a stop has the library
  * tell the guest to set its clock, as its counter may not have counted the
  * stop; a load told it itself.
+ *
+ * A VM stopped because a write found the host's disk full, which QEMU holds
+ * (werror=enospc, a drive's default), looks at its window like a guest that
+ * hangs, so the library tells the person there, until the VM runs.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -2996,6 +3043,10 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
     ReimsGraphicsPCIState *s = opaque;
 
     if (running) {
+        if (s->disk_full) {
+            s->disk_full = false;
+            rvg_graphics_device_disk_full(s->device, false);
+        }
         reims_graphics_input_resume(s, s->loaded);
         if (s->loaded) {
             s->loaded = false;
@@ -3003,6 +3054,11 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         } else {
             rvg_graphics_device_resumed(s->device);
         }
+        return;
+    }
+    if (state == RUN_STATE_IO_ERROR && reims_graphics_disk_full()) {
+        s->disk_full = true;
+        rvg_graphics_device_disk_full(s->device, true);
         return;
     }
     if (state != RUN_STATE_SHUTDOWN ||
@@ -3570,6 +3626,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
             .key = reims_graphics_window_key_cb,
             .close = reims_graphics_window_close_cb,
             .scroll = reims_graphics_window_scroll_cb,
+            .resume = reims_graphics_window_resume_cb,
         };
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
