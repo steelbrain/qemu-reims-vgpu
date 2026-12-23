@@ -1347,10 +1347,11 @@ static void bt_control(XHCITest *x, BtControl *c, const uint8_t setup[8],
 /*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
- * request 0 or macOS 11's and 12's 0xe0, and its Command Complete event ends the read that waits on the interrupt endpoint, each
- * event in a transfer of its own. The controller answers with the device's
- * address and refuses a vendor's command. With no synchronous data, a frame
- * of the isochronous endpoint ends empty and in its time.
+ * request 0 or macOS 11's and 12's 0xe0, and its Command Complete event ends
+ * the read that waits on the interrupt endpoint, each event in a transfer of
+ * its own. The controller answers with the device's address and refuses a
+ * vendor's command. With no synchronous data, a frame of the isochronous
+ * endpoint ends empty and in its time.
  */
 static void test_xhci_reims_bt(void)
 {
