@@ -12,9 +12,16 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "system/host-wake.h"
+#include "trace.h"
 
 static NotifierList host_wake_notifiers =
     NOTIFIER_LIST_INITIALIZER(host_wake_notifiers);
+
+static void host_wake_notify(void)
+{
+    trace_host_wake();
+    notifier_list_notify(&host_wake_notifiers, NULL);
+}
 
 #if defined(CONFIG_LINUX)
 
@@ -32,7 +39,7 @@ static void host_wake_timerfd_read(void *opaque)
 
     if (read(fd, &expirations, sizeof(expirations)) < 0 &&
         errno == ECANCELED) {
-        notifier_list_notify(&host_wake_notifiers, NULL);
+        host_wake_notify();
     }
 }
 
@@ -59,7 +66,7 @@ static bool host_wake_watch(void)
 
 static void host_wake_bh(void *opaque)
 {
-    notifier_list_notify(&host_wake_notifiers, NULL);
+    host_wake_notify();
 }
 
 /* On a thread of the host's. */
@@ -123,14 +130,19 @@ static ULONG CALLBACK host_wake_power_changed(PVOID context, ULONG type,
 
 static bool host_wake_watch(void)
 {
-    static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS params = {
-        .Callback = host_wake_power_changed,
-    };
+    /*
+     * DEVICE_NOTIFY_CALLBACK and its DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, which
+     * mingw-w64's headers do not declare.
+     */
+    static struct {
+        ULONG (CALLBACK *callback)(PVOID context, ULONG type, PVOID setting);
+        PVOID context;
+    } subscription = { .callback = host_wake_power_changed };
+    const DWORD by_callback = 2;
     HPOWERNOTIFY handle;
 
-    return PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK,
-                                                  &params, &handle) ==
-           ERROR_SUCCESS;
+    return PowerRegisterSuspendResumeNotification(by_callback, &subscription,
+                                                  &handle) == ERROR_SUCCESS;
 }
 
 #endif
