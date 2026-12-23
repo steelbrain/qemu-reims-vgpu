@@ -151,6 +151,7 @@
 
 typedef struct BDRVRawState {
     int fd;
+    int claim_fd; /* holds a block device from the host's own use, or -1 */
     bool use_lock;
     int type;
     int open_flags;
@@ -641,6 +642,32 @@ static QemuOptsList raw_runtime_opts = {
 
 static const char *const mutable_opts[] = { "x-check-cache-dropped", NULL };
 
+/*
+ * Takes the block device @filename from the host for as long as the descriptor
+ * returned is open: Linux lets nothing mount it or a partition of it, swap on
+ * it or build another device on it while a program has it open with O_EXCL,
+ * and refuses that open while the host uses it so. A lock on the file does
+ * neither, as the kernel asks none. Other opens go on. Returns -1 with @errp
+ * set where the host uses the device, and on other hosts, which have no such
+ * open, -1 alone.
+ */
+static int raw_claim_device(const char *filename, Error **errp)
+{
+#ifdef __linux__
+    int fd = open(filename, O_RDONLY | O_EXCL | O_CLOEXEC);
+
+    if (fd < 0 && errno == EBUSY) {
+        error_setg(errp, "The host is using '%s' or a partition of it: it is "
+                   "mounted, swap, or part of another device", filename);
+    } else if (fd < 0) {
+        error_setg_errno(errp, errno, "Could not claim '%s'", filename);
+    }
+    return fd;
+#else
+    return -1;
+#endif
+}
+
 static int raw_open_common(BlockDriverState *bs, QDict *options,
                            int bdrv_flags, int open_flags,
                            bool device, Error **errp)
@@ -740,6 +767,7 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
     raw_parse_flags(bdrv_flags, &s->open_flags, false);
 
     s->fd = -1;
+    s->claim_fd = -1;
     fd = qemu_open(filename, s->open_flags, errp);
     ret = fd < 0 ? -errno : 0;
 
@@ -828,6 +856,15 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
                        bs->drv->format_name, bs->filename);
             ret = -EINVAL;
             goto fail;
+        }
+        if (S_ISBLK(st.st_mode) && locking == ON_OFF_AUTO_ON &&
+            (bdrv_flags & BDRV_O_RDWR)) {
+            s->claim_fd = raw_claim_device(filename, &local_err);
+            if (local_err) {
+                error_propagate(errp, local_err);
+                ret = -EBUSY;
+                goto fail;
+            }
         }
     }
 
@@ -2746,6 +2783,10 @@ static void raw_close(BlockDriverState *bs)
 #endif
         qemu_close(s->fd);
         s->fd = -1;
+    }
+    if (s->claim_fd >= 0) {
+        close(s->claim_fd);
+        s->claim_fd = -1;
     }
 }
 

@@ -3352,7 +3352,10 @@
 #     automatically.  (default: 0, since 6.2)
 #
 # @locking: whether to enable file locking.  If set to 'auto', only
-#     enable when Open File Descriptor (OFD) locking API is available
+#     enable when Open File Descriptor (OFD) locking API is available.
+#     On Linux, 'on' also claims a host block device opened for
+#     writing, so that the host can mount neither it nor a partition
+#     of it, and fails where the host uses it (since 11.2).
 #     (default: auto, since 2.10)
 #
 # @drop-cache: invalidate page cache during live migration.  This

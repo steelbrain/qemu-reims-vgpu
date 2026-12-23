@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# group: quick
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# With locking=on, a host block device that a VM writes cannot be mounted by
+# the host, and one the host has mounted is refused (Linux)
+
+seq="$(basename $0)"
+echo "QA output created by $seq"
+
+status=1	# failure is the default!
+
+_cleanup() {
+    _cleanup_qemu
+    if [ -n "$loopdev" ]; then
+        sudo umount "$mnt" &>/dev/null
+        sudo losetup --detach "$loopdev"
+    fi
+    [ -z "$mnt" ] || rmdir "$mnt"
+    _cleanup_test_img
+}
+
+trap "_cleanup; exit \$status" 0 1 2 3 15
+
+# get standard environment, filters and checks
+cd ..
+. ./common.rc
+. ./common.filter
+. ./common.qemu
+
+_supported_fmt raw
+_supported_proto file
+_supported_os Linux
+
+if ! sudo -n losetup &>/dev/null; then
+    _notrun "sudo losetup not available"
+fi
+if ! sudo -n sh -c 'command -v mkfs.ext4' &>/dev/null; then
+    _notrun "mkfs.ext4 not available"
+fi
+
+try_mount()
+{
+    if sudo mount "$loopdev" "$mnt" &>/dev/null; then
+        sudo umount "$mnt"
+        echo "$1: mounted"
+    else
+        echo "$1: not mounted"
+    fi
+}
+
+launch()
+{
+    qemu_comm_method="qmp"
+    _launch_qemu -blockdev \
+        "host_device,node-name=disk,filename=$loopdev,locking=on" \
+        -device virtio-blk,drive=disk 2>&1
+}
+
+_make_test_img 16M
+loopdev=$(sudo losetup --find --show "$TEST_IMG")
+if [ -z "$loopdev" ]; then
+    _fail
+fi
+mnt=$(mktemp -d "$TEST_DIR/mnt.XXXXXX")
+sudo mkfs.ext4 -q "$loopdev"
+sudo chmod a+rw "$loopdev"
+
+echo
+echo "=== Free ==="
+try_mount "before a VM has it"
+
+echo
+echo "=== A VM has it ==="
+launch
+_send_qemu_cmd $QEMU_HANDLE '{"execute":"qmp_capabilities"}' 'return' >/dev/null
+try_mount "while a VM has it"
+_send_qemu_cmd $QEMU_HANDLE '{"execute":"quit"}' 'return' >/dev/null
+wait=yes _cleanup_qemu >/dev/null
+try_mount "after the VM ended"
+
+echo
+echo "=== The host has it mounted ==="
+sudo mount "$loopdev" "$mnt"
+$QEMU -nographic -nodefaults -blockdev \
+    "host_device,node-name=disk,filename=$loopdev,locking=on" 2>&1 </dev/null |
+    _filter_qemu | sed -e 's#^QEMU_PROG: -blockdev [^ ]*: ##' \
+                       -e "s#/dev/loop[0-9]\\+#LOOPDEV#g"
+sudo umount "$mnt"
+
+# success, all done
+echo '*** done'
+rm -f $seq.full
+status=0
