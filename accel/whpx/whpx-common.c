@@ -502,8 +502,9 @@ static void whpx_set_section_dirty(MemoryRegionSection *section)
 /*
  * Maps @size bytes at @gpa over @mem, in place of any mapping there, tracking
  * the pages the guest writes where @track. Where Hyper-V refuses to track
- * them it maps them without: a query of the range then fails, and
- * whpx_log_sync counts every page as written.
+ * them it maps them without, and no range is tracked or asked about from then
+ * on: whpx_log_sync counts every page as written, as on a host that can't
+ * track.
  */
 static void whpx_map_gpa_range(uint64_t gpa, uint64_t size, void *mem,
                                WHV_MAP_GPA_RANGE_FLAGS flags, bool track)
@@ -518,8 +519,9 @@ static void whpx_map_gpa_range(uint64_t gpa, uint64_t size, void *mem,
         if (SUCCEEDED(hr)) {
             return;
         }
-        warn_report_once("WHPX: Hyper-V refused to track the pages the guest "
-                         "writes, hr=%08lx", hr);
+        whpx->dirty_tracking = false;
+        warn_report("WHPX: Hyper-V refused to track the pages the guest "
+                    "writes, hr=%08lx; every page counts as written", hr);
     }
     hr = whp_dispatch.WHvMapGpaRange(whpx->partition, mem, gpa, size, flags);
     if (FAILED(hr)) {
