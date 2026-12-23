@@ -773,6 +773,13 @@ static GlobalProperty vmapple_compat_defaults[] = {
      * what the host gives.
      */
     { ARM_CPU_TYPE_NAME("max"), "sme", "off", .optional = true },
+    /*
+     * Under KVM, a stopped VM's counter runs on, as under HVF: macOS counts
+     * its wall clock by it, and sets it from no other clock for minutes, so it
+     * would stay behind by the stop. Other accelerators' CPUs have no such
+     * property.
+     */
+    { TYPE_ARM_CPU, "kvm-no-adjvtime", "on", .optional = true },
 };
 
 static char *vmapple_get_tablet(Object *obj, Error **errp)

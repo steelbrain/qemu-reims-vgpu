@@ -16,6 +16,7 @@
 #include "system/runstate.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
+#include "system/host-wake.h"
 #include "system/hw_accel.h"
 #include "hvf_arm.h"
 #include "cpregs.h"
@@ -315,8 +316,12 @@ static void hvf_wfi_timer_cb(void *opaque);
 static uint32_t chosen_ipa_bit_size;
 
 typedef struct HVFVTimer {
-    /* Vtimer value during migration and paused state */
+    /* The guest's counter at the VM's last stop, which a save carries */
     uint64_t vtimer_val;
+    /* vtimer_val came with a saved VM, whose counter goes on from it */
+    bool loaded;
+    /* The host's sleep that vtimer_offset counts, in ticks since its boot */
+    uint64_t asleep;
 } HVFVTimer;
 
 static HVFVTimer vtimer;
@@ -2678,73 +2683,135 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
     return ret;
 }
 
+static int hvf_vtimer_post_load(void *opaque, int version_id)
+{
+    HVFVTimer *s = opaque;
+
+    s->loaded = true;
+    return 0;
+}
+
 static const VMStateDescription vmstate_hvf_vtimer = {
     .name = "hvf-vtimer",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = hvf_vtimer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(vtimer_val, HVFVTimer),
         VMSTATE_END_OF_LIST()
     },
 };
 
+/*
+ * How long the host has slept since its boot. The two clocks' readings differ
+ * by that, and are taken in this order so that a wait between them makes it
+ * less, never more.
+ */
+static uint64_t hvf_host_asleep(void)
+{
+    uint64_t continuous = mach_continuous_time();
+
+    return continuous - mach_absolute_time();
+}
+
+/*
+ * Sets the guest's counter as the VM runs, with every vCPU paused, for each
+ * vCPU to take before it runs again.
+ *
+ * The counter counts the time the VM was stopped and the time the host slept,
+ * neither of which Hypervisor.framework counts by itself, as
+ * mach_absolute_time() stands still while the host sleeps. A guest's wall
+ * clock is its counter and an offset, and a macOS guest takes its own sleep
+ * from the same counter, so no step at a wake would put its clock right. A
+ * saved VM's counter goes on from the value it was saved with.
+ */
+static void hvf_vtimer_run(HVFVTimer *s)
+{
+    uint64_t asleep = hvf_host_asleep();
+    CPUState *cpu;
+
+    if (s->loaded) {
+        s->loaded = false;
+        s->asleep = asleep;
+        hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
+    } else if (asleep > s->asleep) {
+        hvf_state->vtimer_offset -= asleep - s->asleep;
+        s->asleep = asleep;
+    }
+    cpu_synchronize_all_states();
+
+    /*
+     * The wfi_timer of a vCPU halted before the counter moved on, or in
+     * another QEMU, has the wrong deadline, or none, so it is armed anew.
+     *
+     * cpu_synchronize_all_states() above ensures env mirrors the
+     * authoritative vtimer state (whether that came from HVF or from
+     * the migration stream), so we can safely read it here from the
+     * iothread.
+     *
+     * Only applies when we own the wfi_timer; with an in-kernel vGIC
+     * the timer is never allocated and HVF handles vtimer wake-ups.
+     */
+    if (hvf_irqchip_in_kernel()) {
+        return;
+    }
+    CPU_FOREACH(cpu) {
+        ARMCPU *arm_cpu;
+        uint64_t ctl, cval;
+
+        if (!cpu->accel || !cpu->halted) {
+            continue;
+        }
+
+        arm_cpu = ARM_CPU(cpu);
+        ctl = arm_cpu->env.cp15.c14_timer[GTIMER_VIRT].ctl;
+        cval = arm_cpu->env.cp15.c14_timer[GTIMER_VIRT].cval;
+
+        if (hvf_arm_wfi_timer(cpu, ctl, cval) < 0) {
+            /*
+             * vtimer expired in the meantime; raise the IRQ now so the
+             * halted vCPU wakes up.
+             */
+            hvf_wfi_timer_cb(cpu);
+        }
+    }
+}
+
 static void hvf_vm_state_change(void *opaque, bool running, RunState state)
 {
     HVFVTimer *s = opaque;
 
     if (running) {
-        /* Update vtimer offset on all CPUs */
-        hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
-        cpu_synchronize_all_states();
-
-        /*
-         * After migration restore (or any resume), the wfi_timer is not
-         * scheduled on this QEMU instance, so re-arm it for any halted
-         * vCPU with a pending vtimer. For a non-migration resume the
-         * QEMU_CLOCK_VIRTUAL timer was already scheduled; recomputing the
-         * deadline produces the same value and is a harmless no-op.
-         *
-         * cpu_synchronize_all_states() above ensures env mirrors the
-         * authoritative vtimer state (whether that came from HVF or from
-         * the migration stream), so we can safely read it here from the
-         * iothread.
-         *
-         * Only applies when we own the wfi_timer; with an in-kernel vGIC
-         * the timer is never allocated and HVF handles vtimer wake-ups.
-         */
-        if (!hvf_irqchip_in_kernel()) {
-            CPUState *cpu;
-
-            CPU_FOREACH(cpu) {
-                ARMCPU *arm_cpu;
-                uint64_t ctl, cval;
-
-                if (!cpu->accel || !cpu->halted) {
-                    continue;
-                }
-
-                arm_cpu = ARM_CPU(cpu);
-                ctl = arm_cpu->env.cp15.c14_timer[GTIMER_VIRT].ctl;
-                cval = arm_cpu->env.cp15.c14_timer[GTIMER_VIRT].cval;
-
-                if (hvf_arm_wfi_timer(cpu, ctl, cval) < 0) {
-                    /*
-                     * vtimer already expired while we were paused; raise
-                     * the IRQ now so the halted vCPU wakes up.
-                     */
-                    hvf_wfi_timer_cb(cpu);
-                }
-            }
-        }
+        hvf_vtimer_run(s);
     } else {
-        /* Remember vtimer value on every pause */
         s->vtimer_val = hvf_vtimer_val_raw();
     }
 }
 
+/*
+ * The vCPUs take the counter's step together: a guest whose CPUs' counters
+ * differ panics as a thread moves between them.
+ */
+static void hvf_host_woke(Notifier *notifier, void *data)
+{
+    if (!runstate_is_running()) {
+        return;
+    }
+    pause_all_vcpus();
+    /* The pause lets go of the BQL, and the VM may have been stopped in it. */
+    if (runstate_is_running()) {
+        hvf_vtimer_run(&vtimer);
+        resume_all_vcpus();
+    }
+}
+
+static Notifier hvf_host_wake = { .notify = hvf_host_woke };
+
 int hvf_arch_init(void)
 {
     hvf_state->vtimer_offset = mach_absolute_time();
+    vtimer.asleep = hvf_host_asleep();
+    qemu_add_host_wake_notifier(&hvf_host_wake);
     vmstate_register(NULL, 0, &vmstate_hvf_vtimer, &vtimer);
     qemu_add_vm_change_state_handler(hvf_vm_state_change, &vtimer);
 
