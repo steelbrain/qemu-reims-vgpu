@@ -1729,7 +1729,8 @@ static void test_xhci_reims_bt_data_after_events(void)
     static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
     enum { READ = 16, LONG = 40, EVENTS = 4 };
     uint8_t packets[sizeof(bt_reset_done) + 1 + LONG + sizeof(bt_data[0])];
-    uint8_t *event = packets + sizeof(bt_reset_done);
+    /* an LE Meta event, after its kind's byte */
+    uint8_t event[1 + LONG] = { 0x04, 0x3e, LONG - 2 };
     uint64_t events, acl, data, acl_data;
     BtControl control = { 0 };
     int listener, link, i;
@@ -1763,15 +1764,13 @@ static void test_xhci_reims_bt_data_after_events(void)
     link = bt_service_link(&x, &control, listener);
     g_assert_false(xhci_next_event(&x, NULL, NULL));
 
-    memcpy(packets, bt_reset_done, sizeof(bt_reset_done));
-    /* an LE Meta event */
-    event[0] = 0x04;
-    event[1] = 0x3e;
-    event[2] = LONG - 2;
     for (i = 2; i < LONG; i++) {
         event[1 + i] = i;
     }
-    memcpy(event + 1 + LONG, bt_data[0], sizeof(bt_data[0]));
+    memcpy(packets, bt_reset_done, sizeof(bt_reset_done));
+    memcpy(packets + sizeof(bt_reset_done), event, sizeof(event));
+    memcpy(packets + sizeof(bt_reset_done) + sizeof(event), bt_data[0],
+           sizeof(bt_data[0]));
     g_assert_cmpint(send(link, packets, sizeof(packets), 0), ==,
                     sizeof(packets));
     bt_expect(&x, events, data, READ, bt_reset_done + 1,
@@ -1785,9 +1784,9 @@ static void test_xhci_reims_bt_data_after_events(void)
 
     /* No read of events is left. */
     memcpy(packets, bt_data[1], sizeof(bt_data[1]));
-    memcpy(packets + sizeof(bt_data[1]), event, 1 + LONG);
-    g_assert_cmpint(send(link, packets, sizeof(bt_data[1]) + 1 + LONG, 0), ==,
-                    sizeof(bt_data[1]) + 1 + LONG);
+    memcpy(packets + sizeof(bt_data[1]), event, sizeof(event));
+    g_assert_cmpint(send(link, packets, sizeof(bt_data[1]) + sizeof(event), 0),
+                    ==, sizeof(bt_data[1]) + sizeof(event));
     bt_expect(&x, acl + 16, acl_data + BT_READ, BT_READ, bt_data[1] + 1,
               sizeof(bt_data[1]) - 1);
 
