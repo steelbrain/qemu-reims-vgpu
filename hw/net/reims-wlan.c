@@ -302,6 +302,8 @@ static bool reims_wlan_take_requests(ReimsWlanState *s, bool *more)
                   sizeof(record));
         if (pci_dma_read(PCI_DEVICE(s), reims_wlan_buffer(r), record, len) !=
             MEMTX_OK) {
+            /* It may have read a part. */
+            reims_wlan_clear(record, len);
             reims_wlan_refuse(s, "a request's buffer is no memory");
             return false;
         }

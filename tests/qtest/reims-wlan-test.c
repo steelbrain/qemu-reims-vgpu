@@ -12,7 +12,11 @@
  *  - a scan and a join asked for on the request ring and answered on the
  *    event ring, with the interrupt the guest asked for;
  *  - frames to and from the netdev, over more slots than the rings have, and
- *    frames held back while the guest has no room.
+ *    frames held back while the guest has no room;
+ *  - a guest that means harm: an index of each ring ahead, behind or far off,
+ *    a buffer with no memory behind it, a ring or a buffer in the device's own
+ *    registers, a length past its slot, and a stop, a reset and the slot's
+ *    power off in the middle of a transfer.
  */
 
 #include "qemu/osdep.h"
@@ -295,6 +299,100 @@ static void test_refusals(void)
     guest_close(&g);
 }
 
+static void await_status(Guest *g, uint32_t status)
+{
+    gint64 until = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+
+    while (reg(g, RWL_REG_STATUS) != status) {
+        g_assert_cmpint(g_get_monotonic_time(), <, until);
+        g_usleep(1000);
+    }
+}
+
+/* Where a slot's address is, in the guest's memory. */
+static uint64_t slot_address(int ring, int i)
+{
+    return RING_AT(ring) + sizeof(RwlRingState) + i * sizeof(RwlSlot);
+}
+
+/*
+ * Each index the device reads, set to what no ring can hold: a slot too far
+ * ahead, one behind the device's own, and half the numbers away.
+ */
+static void test_indices(void)
+{
+    static const uint32_t far[] = { SLOTS + 1, 0xffffffff, 0x80000000 };
+    size_t i;
+    int r;
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    for (r = 0; r < RWL_RINGS; r++) {
+        bool fills = r == RWL_RING_TRANSMIT || r == RWL_RING_REQUEST;
+
+        /* The device looks at this one as a frame comes: test_frames_harm. */
+        if (r == RWL_RING_RECEIVE) {
+            continue;
+        }
+        for (i = 0; i < ARRAY_SIZE(far); i++) {
+            describe(&g);
+            g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+            qtest_writel(g.qts, RING_AT(r) +
+                         (fills ? offsetof(RwlRingState, producer) :
+                                  offsetof(RwlRingState, consumer)), far[i]);
+            set_reg(&g, RWL_REG_DOORBELL, 1u << r);
+            await_status(&g, RWL_STATUS_REFUSED);
+        }
+    }
+    guest_close(&g);
+}
+
+/* Addresses with no memory behind them, or with the device's own registers. */
+static void test_addresses(void)
+{
+    uint8_t record[RWL_REQUEST_MAX] = { };
+    uint64_t wrong[2], bar;
+    size_t i;
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    bar = qpci_config_readl(g.dev, PCI_BASE_ADDRESS_0) & ~0xfull;
+    wrong[0] = 0xffffffff00000000;
+    wrong[1] = bar;
+    stl_le_p(record, RWL_REQUEST_LEAVE);
+    stl_le_p(record + 4, sizeof(RwlHeader));
+    for (i = 0; i < ARRAY_SIZE(wrong); i++) {
+        /* A ring there: refused at the start. */
+        describe(&g);
+        qtest_writeq(g.qts, CONFIG_AT + offsetof(RwlConfig, ring) +
+                     RWL_RING_EVENT * sizeof(RwlRing), wrong[i]);
+        g_assert_cmpint(start(&g), ==, RWL_STATUS_REFUSED);
+        /* A buffer there: refused as it is read. */
+        describe(&g);
+        qtest_writeq(g.qts, slot_address(RWL_RING_REQUEST, 0), wrong[i]);
+        g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+        put(&g, RWL_RING_REQUEST, record, sizeof(RwlHeader));
+        await_status(&g, RWL_STATUS_REFUSED);
+    }
+    /* One whose end is past the last address: refused at the start. */
+    describe(&g);
+    qtest_writeq(g.qts, slot_address(RWL_RING_RECEIVE, SLOTS - 1),
+                 UINT64_MAX - 8);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_REFUSED);
+    /* An address changed after the start is not looked at. */
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    qtest_writeq(g.qts, slot_address(RWL_RING_REQUEST, 0), wrong[0]);
+    put(&g, RWL_RING_REQUEST, record, sizeof(RwlHeader));
+    await_index(&g, RWL_RING_REQUEST, offsetof(RwlRingState, consumer), 1);
+    g_assert_cmpint(reg(&g, RWL_REG_STATUS), ==, RWL_STATUS_RUNNING);
+    guest_close(&g);
+}
+
 static void test_requests(void)
 {
     uint32_t on = cpu_to_le32(1);
@@ -326,6 +424,16 @@ static void test_requests(void)
                         2);
     }
     g_assert_cmphex(qtest_readl(g.qts, MSI_AT), ==, MSI_DATA);
+    await_index(&g, RWL_RING_REQUEST, offsetof(RwlRingState, consumer),
+                g.next[RWL_RING_REQUEST]);
+    /* A slot that states more than it holds, of no request's kind. */
+    id = g.next[RWL_RING_REQUEST]++ % SLOTS;
+    qtest_memset(g.qts, BUFFER_AT(RWL_RING_REQUEST, id), 0, SLOT_SIZE);
+    qtest_writel(g.qts, slot_address(RWL_RING_REQUEST, id) +
+                 offsetof(RwlSlot, length), 0xffffffff);
+    qtest_writel(g.qts, RING_AT(RWL_RING_REQUEST) +
+                 offsetof(RwlRingState, producer), g.next[RWL_RING_REQUEST]);
+    set_reg(&g, RWL_REG_DOORBELL, 1u << RWL_RING_REQUEST);
     await_index(&g, RWL_RING_REQUEST, offsetof(RwlRingState, consumer),
                 g.next[RWL_RING_REQUEST]);
     memcpy(join, "cafe", 4);
@@ -406,6 +514,138 @@ static void test_frames(void)
     }
     guest_close(&g);
 }
+
+/* Fills the receive ring, with frames held back behind it. */
+static void fill_up(Guest *g, uint8_t mark)
+{
+    int i;
+
+    for (i = 0; i < SLOTS + 5; i++) {
+        host_sends(g, mark);
+    }
+    await_index(g, RWL_RING_RECEIVE, offsetof(RwlRingState, producer), SLOTS);
+}
+
+/* Frames pass again, and the first is one sent after the start. */
+static void frames_pass(Guest *g, uint8_t mark)
+{
+    uint8_t frame[SLOT_SIZE];
+
+    describe(g);
+    g_assert_cmpint(start(g), ==, RWL_STATUS_RUNNING);
+    memset(frame, mark, FRAME);
+    put(g, RWL_RING_TRANSMIT, frame, FRAME);
+    host_gets(g, mark);
+    host_sends(g, mark);
+    take(g, RWL_RING_RECEIVE, frame, sizeof(frame));
+    g_assert_cmpint(frame[0], ==, mark);
+}
+
+static void test_frames_harm(void)
+{
+    uint8_t before[64], after[64];
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    /* The guest's index of the ring it receives on, ahead of the device's. */
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    qtest_writel(g.qts, RING_AT(RWL_RING_RECEIVE) +
+                 offsetof(RwlRingState, consumer), 1);
+    host_sends(&g, 1);
+    await_status(&g, RWL_STATUS_REFUSED);
+    /* A buffer to fill that is no memory. */
+    describe(&g);
+    qtest_writeq(g.qts, slot_address(RWL_RING_RECEIVE, 0), 0xffffffff00000000);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    host_sends(&g, 2);
+    await_status(&g, RWL_STATUS_REFUSED);
+
+    /* A stop with frames held back: they are dropped, and nothing written. */
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    fill_up(&g, 3);
+    set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
+    qtest_memset(g.qts, BUFFER_AT(RWL_RING_RECEIVE, 0), 0xee, sizeof(before));
+    memset(before, 0xee, sizeof(before));
+    set_reg(&g, RWL_REG_DOORBELL, 0xf);
+    g_usleep(100 * 1000);
+    qtest_memread(g.qts, BUFFER_AT(RWL_RING_RECEIVE, 0), after, sizeof(after));
+    g_assert_cmpmem(before, sizeof(before), after, sizeof(after));
+    frames_pass(&g, 4);
+    guest_close(&g);
+
+    /* The machine's reset with frames held back. */
+    g_assert_true(guest_open(&g));
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    fill_up(&g, 5);
+    qtest_system_reset(g.qts);
+    g_assert_false(running(&g));
+    guest_close(&g);
+}
+
+/*
+ * The guest turns the power of the device's slot off with frames held back
+ * and a scan under way: the device goes, and QEMU goes on.
+ */
+static void test_slot_power_off(void)
+{
+    g_autofree char *args = NULL;
+    uint32_t on = cpu_to_le32(1);
+    uint8_t scan[sizeof(RwlScan) - sizeof(RwlHeader)] = { };
+    QPCIDevice *port;
+    uint8_t cap;
+    Guest g = { };
+    int sv[2];
+
+    if (!qtest_has_device("reims-wlan")) {
+        g_test_skip("the device is not built");
+        return;
+    }
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    args = g_strdup_printf("-M q35 -nodefaults "
+                           "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-"
+                           "support=off -device pcie-root-port,id=port,"
+                           "addr=1c.0,slot=1,chassis=1 "
+                           "-netdev socket,fd=%d,id=n0 -device '{\"driver\":"
+                           "\"reims-wlan\",\"id\":\"wlan\",\"bus\":\"port\","
+                           "\"netdev\":\"n0\",\"x-station\":"
+                           "\"net name=cafe channel=6\"}'", sv[1]);
+    g.qts = qtest_init(args);
+    close(sv[1]);
+    g.host = sv[0];
+    g.bus = qpci_new_pc(g.qts, NULL);
+    port = qpci_device_find(g.bus, QPCI_DEVFN(0x1c, 0));
+    g_assert(port);
+    /* Bus 1 behind the port, and a window for the device's registers. */
+    qpci_device_enable(port);
+    qpci_config_writeb(port, PCI_SECONDARY_BUS, 1);
+    qpci_config_writeb(port, PCI_SUBORDINATE_BUS, 1);
+    qpci_config_writew(port, PCI_MEMORY_BASE, 0xe000);
+    qpci_config_writew(port, PCI_MEMORY_LIMIT, 0xe010);
+    g.dev = qpci_device_find(g.bus, QPCI_DEVFN(1 << 5, 0));
+    g_assert(g.dev);
+    qpci_device_enable(g.dev);
+    g.bar = qpci_iomap(g.dev, 0, NULL);
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    request(&g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
+    request(&g, RWL_REQUEST_SCAN, 1, scan, sizeof(scan));
+    fill_up(&g, 6);
+
+    cap = qpci_find_capability(port, PCI_CAP_ID_EXP, 0);
+    g_assert_cmpint(cap, !=, 0);
+    qpci_config_writew(port, cap + PCI_EXP_SLTCTL,
+                       PCI_EXP_SLTCTL_PCC | PCI_EXP_SLTCTL_PWR_IND_OFF);
+    /* The scan's answer comes now, to a device that is gone. */
+    g_usleep(600 * 1000);
+    g_assert_cmphex(qpci_config_readw(g.dev, PCI_VENDOR_ID), ==, 0xffff);
+    g_free(port);
+    guest_close(&g);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -414,8 +654,12 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-wlan/registers", test_registers);
     qtest_add_func("/reims-wlan/refusals", test_refusals);
     qtest_add_func("/reims-wlan/requests", test_requests);
+    qtest_add_func("/reims-wlan/indices", test_indices);
+    qtest_add_func("/reims-wlan/addresses", test_addresses);
 #ifndef _WIN32
     qtest_add_func("/reims-wlan/frames", test_frames);
+    qtest_add_func("/reims-wlan/frames-harm", test_frames_harm);
+    qtest_add_func("/reims-wlan/slot-power-off", test_slot_power_off);
 #endif
     return g_test_run();
 }
