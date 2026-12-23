@@ -17,6 +17,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(AudioPa, AUDIO_PA)
 
 static AudioBackendClass *audio_pa_parent_class;
 
+/*
+ * How long a voice that goes waits for its stream to be made: 2 s, as
+ * pwaudio.c waits for its server (PW_SYNC_WAIT_NS).
+ */
+#define QPA_CREATE_WAIT_US (2 * PA_USEC_PER_SEC)
 
 typedef struct PAConnection {
     char *server;
@@ -882,6 +887,23 @@ static int qpa_init_in(HWVoiceIn *hw, struct audsettings *as)
     return 0;
 }
 
+/* Wakes the wait for a stream being made (qpa_simple_disconnect) at its end */
+static void qpa_create_wait_over(pa_mainloop_api *api, pa_time_event *e,
+                                 const struct timeval *tv, void *userdata)
+{
+    PAConnection *c = userdata;
+
+    pa_threaded_mainloop_signal(c->mainloop, 0);
+}
+
+/* A stream whose voice went while it was being made ends once it is made */
+static void qpa_late_stream_cb(pa_stream *stream, void *userdata)
+{
+    if (pa_stream_get_state(stream) == PA_STREAM_READY) {
+        pa_stream_disconnect(stream);
+    }
+}
+
 static void qpa_simple_disconnect(PAConnection *c, pa_stream *stream)
 {
     int err;
@@ -890,8 +912,31 @@ static void qpa_simple_disconnect(PAConnection *c, pa_stream *stream)
      * wait until actually connects. workaround pa bug #247
      * https://gitlab.freedesktop.org/pulseaudio/pulseaudio/issues/247
      */
-    while (pa_stream_get_state(stream) == PA_STREAM_CREATING) {
-        pa_threaded_mainloop_wait(c->mainloop);
+    if (pa_stream_get_state(stream) == PA_STREAM_CREATING) {
+        pa_usec_t end = pa_rtclock_now() + QPA_CREATE_WAIT_US;
+        pa_time_event *e = pa_context_rttime_new(c->context, end,
+                                                 qpa_create_wait_over, c);
+
+        while (pa_stream_get_state(stream) == PA_STREAM_CREATING &&
+               e && pa_rtclock_now() < end) {
+            pa_threaded_mainloop_wait(c->mainloop);
+        }
+        if (e) {
+            pa_threaded_mainloop_get_api(c->mainloop)->time_free(e);
+        }
+    }
+
+    if (pa_stream_get_state(stream) == PA_STREAM_CREATING) {
+        /*
+         * The server does not answer, and QEMU waits here with its big lock
+         * held: go on without it. The context holds the stream until then.
+         */
+        warn_report("pulseaudio: the server made no stream in %d ms, going on",
+                    (int)(QPA_CREATE_WAIT_US / PA_USEC_PER_MSEC));
+        pa_stream_set_underflow_callback(stream, NULL, NULL);
+        pa_stream_set_state_callback(stream, qpa_late_stream_cb, NULL);
+        pa_stream_unref(stream);
+        return;
     }
 
     /*
