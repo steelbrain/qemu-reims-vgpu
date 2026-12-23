@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# group: rw
+#
+# A read of a qcow2 image does not wait for the whole of a large discard, or
+# of a large write of zeroes that may unmap, which runs beside it.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import time
+
+import iotests
+from iotests import FilePath, QemuStorageDaemon, qemu_img_create, qemu_io, \
+    qemu_io_popen
+
+CLUSTER = 64 * 1024
+CLUSTERS = 512
+SIZE = 2 * CLUSTERS * CLUSTER
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_platforms=['linux'],
+                          unsupported_imgopts=['compat', 'cluster_size',
+                                               'data_file'])
+
+for name, command in (('discard', 'discard'), ('zeroes', 'write -z -u')):
+    with FilePath('disk.img') as disk, \
+         FilePath('nbd.sock', base_dir=iotests.sock_dir) as sock:
+        qemu_img_create('-f', iotests.imgfmt, disk, str(SIZE))
+        # The clusters of the first half lie apart in the file, one of the
+        # second half between any two, so that each is freed by itself.
+        writes = []
+        for i in range(CLUSTERS):
+            for half in range(2):
+                at = (half * CLUSTERS + i) * CLUSTER
+                writes += ['-c', f'write -q -P {half + 1} {at} {CLUSTER}']
+        qemu_io('-f', iotests.imgfmt, *writes, disk)
+
+        # A host's drive that frees 100 pieces a second: about 5 s for all.
+        qsd = QemuStorageDaemon(
+            '--object', 'throttle-group,id=slow,x-iops-write=100',
+            '--blockdev', f'file,node-name=file,filename={disk},discard=unmap',
+            '--blockdev', 'throttle,node-name=slow-file,file=file,'
+                          'throttle-group=slow,discard=unmap',
+            '--blockdev', f'{iotests.imgfmt},node-name=disk,file=slow-file,'
+                          'discard=unmap,discard-no-unref=on',
+            '--nbd-server', f'addr.type=unix,addr.path={sock},'
+                            'max-connections=2',
+            '--export', 'nbd,id=exp,node-name=disk,name=disk,writable=on')
+        try:
+            uri = f'nbd+unix:///disk?socket={sock}'
+            opts = ['-f', 'raw', '-d', 'unmap']
+            free = qemu_io_popen(*opts, '-c',
+                                 f'{command} 0 {CLUSTERS * CLUSTER}', uri)
+            time.sleep(0.5)
+            started = free.poll() is None
+            qemu_io('-f', 'raw', '-c',
+                    f'read -P 2 {CLUSTERS * CLUSTER} 4096', uri)
+            under_way = free.poll() is None
+            free.communicate()
+            print(f'{name}: under way before the read: {started}, '
+                  f'after it: {under_way}, ended with {free.returncode}')
+            qemu_io('-f', 'raw', '-c',
+                    f'read -P 0 0 {CLUSTERS * CLUSTER}', uri)
+        finally:
+            qsd.stop()
+            if os.path.exists(sock):
+                os.remove(sock)

@@ -2078,6 +2078,9 @@ static void qcow2_refresh_limits(BlockDriverState *bs, Error **errp)
     }
     bs->bl.pwrite_zeroes_alignment = s->subcluster_size;
     bs->bl.pdiscard_alignment = s->cluster_size;
+    /* A limit below the alignment would leave no request to make. */
+    bs->bl.max_pwrite_zeroes = MAX(QCOW2_MAX_FREED_AT_ONCE, s->cluster_size);
+    bs->bl.max_pdiscard = MAX(QCOW2_MAX_FREED_AT_ONCE, s->cluster_size);
 }
 
 static int GRAPH_UNLOCKED

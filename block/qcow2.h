@@ -58,6 +58,15 @@
  * (128 GB for 512 byte clusters, 2 EB for 2 MB clusters) */
 #define QCOW_MAX_L1_SIZE (32 * MiB)
 
+/*
+ * The most guest bytes that one hold of s->lock discards or zeroes. The lock
+ * is held while the image file's host frees each piece of the range, and every
+ * other request of the image waits for it: the block layer cuts a larger
+ * request, and the waiting ones run between its parts. A guest may trim 2 GiB
+ * at once, which can take the host seconds.
+ */
+#define QCOW2_MAX_FREED_AT_ONCE (8 * MiB)
+
 /* Allow for an average of 1k per snapshot table entry, should be plenty of
  * space for snapshot names and IDs */
 #define QCOW_MAX_SNAPSHOTS_SIZE (1024 * QCOW_MAX_SNAPSHOTS)
