@@ -24,6 +24,8 @@ typedef struct PAConnection {
 
     pa_threaded_mainloop *mainloop;
     pa_context *context;
+    /* When QEMU last connected again to a server that ended, in virtual time */
+    int64_t tried;
 } PAConnection;
 
 struct AudioPa {
@@ -35,10 +37,24 @@ struct AudioPa {
 static QTAILQ_HEAD(PAConnectionHead, PAConnection) pa_conns =
     QTAILQ_HEAD_INITIALIZER(pa_conns);
 
+/*
+ * A voice whose server ended, or whose stream did, plays or records nothing,
+ * at its rate, so that the guest's sound goes on, until it has a new stream.
+ */
+typedef struct {
+    bool lost;
+    /* When a stream was last opened for it, in virtual time */
+    int64_t tried;
+    RateCtl rate;
+} PALost;
+
 typedef struct {
     HWVoiceOut hw;
     pa_stream *stream;
+    PALost lost;
     AudioPa *g;
+    pa_sample_spec ss;
+    pa_buffer_attr ba;
     /*
      * The server plays nothing of the voice: before its first samples, and
      * once it ran out. Under the mainloop's lock.
@@ -58,8 +74,11 @@ typedef struct {
 typedef struct {
     HWVoiceIn hw;
     pa_stream *stream;
+    PALost lost;
     const void *read_data;
     size_t read_length;
+    /* What a voice without a server gives the guest */
+    void *silence;
     AudioPa *g;
     pa_sample_spec ss;
     pa_buffer_attr ba;
@@ -68,6 +87,9 @@ typedef struct {
 } PAVoiceIn;
 
 static void qpa_conn_fini(PAConnection *c);
+static void qpa_open_out(PAVoiceOut *p);
+static void qpa_open_in(PAVoiceIn *p);
+static void context_state_cb(pa_context *c, void *userdata);
 
 static void G_GNUC_PRINTF(2, 3) qpa_logerr(int err, const char *fmt, ...)
 {
@@ -89,19 +111,98 @@ static void G_GNUC_PRINTF(2, 3) qpa_logerr(int err, const char *fmt, ...)
         }                                                       \
     } while (0)
 
-#define CHECK_DEAD_GOTO(c, stream, label, msg)                          \
-    do {                                                                \
-        if (!(c)->context || !PA_CONTEXT_IS_GOOD (pa_context_get_state((c)->context)) || \
-            !(stream) || !PA_STREAM_IS_GOOD (pa_stream_get_state ((stream)))) { \
-            if (((c)->context && pa_context_get_state ((c)->context) == PA_CONTEXT_FAILED) || \
-                ((stream) && pa_stream_get_state ((stream)) == PA_STREAM_FAILED)) { \
-                qpa_logerr(pa_context_errno((c)->context), msg);        \
-            } else {                                                    \
-                qpa_logerr(PA_ERR_BADSTATE, msg);                       \
-            }                                                           \
-            goto label;                                                 \
-        }                                                               \
-    } while (0)
+/* Whether a second has passed since *TRIED, which it then is anew */
+static bool qpa_due(int64_t *tried)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (*tried && now - *tried < NANOSECONDS_PER_SECOND) {
+        return false;
+    }
+    *tried = now;
+    return true;
+}
+
+/*
+ * Whether the server answers, with the mainloop locked. One that ended, as
+ * its user or an update restarted it, is connected to again, each second
+ * until it is back. QEMU starts none: whoever ended it may want none.
+ */
+static bool qpa_conn_ready(PAConnection *c)
+{
+    pa_context_state_t state = pa_context_get_state(c->context);
+    pa_context *context;
+
+    if (PA_CONTEXT_IS_GOOD(state)) {
+        return state == PA_CONTEXT_READY;
+    }
+    if (!qpa_due(&c->tried)) {
+        return false;
+    }
+    context = pa_context_new(pa_threaded_mainloop_get_api(c->mainloop),
+                             audio_application_name());
+    if (!context) {
+        return false;
+    }
+    pa_context_set_state_callback(c->context, NULL, NULL);
+    pa_context_unref(c->context);
+    c->context = context;
+    pa_context_set_state_callback(context, context_state_cb, c);
+    pa_context_connect(context, c->server, PA_CONTEXT_NOAUTOSPAWN, NULL);
+    return false;
+}
+
+/*
+ * Whether a voice has no server to play or record with (PALost), and in *OPEN
+ * whether it is to open a new stream, with the mainloop locked.
+ */
+static bool qpa_lost(PAConnection *c, pa_stream *stream, PALost *l,
+                     const char *what, bool *open)
+{
+    pa_stream_state_t state = stream ? pa_stream_get_state(stream)
+                                     : PA_STREAM_FAILED;
+
+    *open = false;
+    if (PA_CONTEXT_IS_GOOD(pa_context_get_state(c->context)) &&
+        PA_STREAM_IS_GOOD(state)) {
+        if (l->lost && state == PA_STREAM_READY) {
+            info_report("pulseaudio: %s goes on", what);
+            l->lost = false;
+        }
+        return l->lost;
+    }
+    if (!l->lost) {
+        warn_report("pulseaudio: %s stopped until the sound server is back: %s",
+                    what, pa_strerror(pa_context_errno(c->context)));
+        l->lost = true;
+        l->tried = 0;
+        audio_rate_start(&l->rate);
+    }
+    *open = qpa_conn_ready(c) && qpa_due(&l->tried);
+    return true;
+}
+
+static bool qpa_out_lost(PAVoiceOut *p)
+{
+    bool open, lost = qpa_lost(p->g->conn, p->stream, &p->lost, "playback",
+                               &open);
+
+    if (open) {
+        qpa_open_out(p);
+    }
+    return lost;
+}
+
+static bool qpa_in_lost(PAVoiceIn *p)
+{
+    bool open, lost = qpa_lost(p->g->conn, p->stream, &p->lost, "capture",
+                               &open);
+
+    if (open) {
+        qpa_open_in(p);
+    }
+    return lost;
+}
 
 static void *qpa_get_buffer_in(HWVoiceIn *hw, size_t *size)
 {
@@ -111,11 +212,14 @@ static void *qpa_get_buffer_in(HWVoiceIn *hw, size_t *size)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    if (!p->stream) {
-        goto unlock_empty;
+    if (qpa_in_lost(p)) {
+        pa_threaded_mainloop_unlock(c->mainloop);
+        *size = MIN(*size, audio_rate_peek_bytes(&p->lost.rate, &hw->info));
+        p->silence = g_realloc(p->silence, *size);
+        audio_pcm_info_clear_buf(&hw->info, p->silence,
+                                 *size / hw->info.bytes_per_frame);
+        return p->silence;
     }
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
     if (pa_stream_get_state(p->stream) != PA_STREAM_READY) {
         /* wait for stream to become ready */
         goto unlock_empty;
@@ -145,13 +249,16 @@ static void qpa_put_buffer_in(HWVoiceIn *hw, void *buf, size_t size)
     PAConnection *c = p->g->conn;
     int r;
 
+    if (p->silence && buf == p->silence) {
+        audio_rate_add_bytes(&p->lost.rate, size);
+        return;
+    }
+
     pa_threaded_mainloop_lock(c->mainloop);
 
-    if (!p->stream) {
+    if (qpa_in_lost(p)) {
         goto unlock;
     }
-    CHECK_DEAD_GOTO(c, p->stream, unlock,
-                    "pa_threaded_mainloop_lock failed");
 
     assert(buf == p->read_data && size <= p->read_length);
 
@@ -175,11 +282,12 @@ static size_t qpa_read(HWVoiceIn *hw, void *data, size_t length)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    if (!p->stream) {
+    if (qpa_in_lost(p)) {
+        total = audio_rate_get_bytes(&p->lost.rate, &hw->info, length);
+        audio_pcm_info_clear_buf(&hw->info, data,
+                                 total / hw->info.bytes_per_frame);
         goto unlock;
     }
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
     if (pa_stream_get_state(p->stream) != PA_STREAM_READY) {
         /* wait for stream to become ready */
         goto unlock;
@@ -231,8 +339,10 @@ static size_t qpa_buffer_get_free(HWVoiceOut *hw)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
+    if (qpa_out_lost(p)) {
+        l = audio_rate_peek_bytes(&p->lost.rate, &hw->info);
+        goto unlock;
+    }
     if (pa_stream_get_state(p->stream) != PA_STREAM_READY) {
         /* wait for stream to become ready */
         l = 0;
@@ -302,8 +412,11 @@ static void *qpa_get_buffer_out(HWVoiceOut *hw, size_t *size)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
+    if (qpa_out_lost(p)) {
+        pa_threaded_mainloop_unlock(c->mainloop);
+        *size = audio_rate_peek_bytes(&p->lost.rate, &hw->info);
+        return NULL;
+    }
 
     CHECK_SUCCESS_GOTO(c, qpa_write_reserve(p), unlock_and_fail,
                        "pa_stream_write failed");
@@ -330,12 +443,16 @@ static size_t qpa_put_buffer_out(HWVoiceOut *hw, void *data, size_t length)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
+    /* Without a buffer, the voice was lost as it asked for one. */
+    if (qpa_out_lost(p) || !data) {
+        audio_rate_add_bytes(&p->lost.rate, length);
+        goto unlock;
+    }
 
     r = pa_stream_write(p->stream, data, length, NULL, 0LL, PA_SEEK_RELATIVE);
     CHECK_SUCCESS_GOTO(c, r >= 0, unlock_and_fail, "pa_stream_write failed");
 
+unlock:
     pa_threaded_mainloop_unlock(c->mainloop);
     return length;
 
@@ -353,8 +470,10 @@ static size_t qpa_write(HWVoiceOut *hw, void *data, size_t length)
 
     pa_threaded_mainloop_lock(c->mainloop);
 
-    CHECK_DEAD_GOTO(c, p->stream, unlock_and_fail,
-                    "pa_threaded_mainloop_lock failed");
+    if (qpa_out_lost(p)) {
+        l = audio_rate_get_bytes(&p->lost.rate, &hw->info, length);
+        goto unlock;
+    }
     if (pa_stream_get_state(p->stream) != PA_STREAM_READY) {
         /* wait for stream to become ready */
         l = 0;
@@ -638,52 +757,73 @@ static void playback_state_cb(pa_stream *s, void *userdata)
     stream_state_cb(s, pa->g->conn);
 }
 
+/* Ends a stream whose server did, or whose device is gone */
+static void qpa_stream_forget(pa_stream **stream)
+{
+    if (*stream) {
+        pa_stream_set_state_callback(*stream, NULL, NULL);
+        pa_stream_set_underflow_callback(*stream, NULL, NULL);
+        pa_stream_unref(*stream);
+        *stream = NULL;
+    }
+}
+
+/* Opens the voice's stream, in place of one that ended */
+static void qpa_open_out(PAVoiceOut *p)
+{
+    PAConnection *c = p->g->conn;
+    Audiodev *dev = p->hw.s->dev;
+    AudiodevPaPerDirectionOptions *ppdo = dev->u.pa.out;
+    int error;
+
+    pa_threaded_mainloop_lock(c->mainloop);
+    qpa_stream_forget(&p->stream);
+    p->stream = qpa_simple_new(
+        c,
+        ppdo->stream_name ?: dev->id,
+        PA_STREAM_PLAYBACK,
+        ppdo->name,
+        &p->ss,
+        &p->ba,                 /* buffering attributes */
+        playback_state_cb,
+        p,
+        &error
+        );
+    if (p->stream) {
+        p->dry = true;
+        pa_stream_set_underflow_callback(p->stream, qpa_underflow_cb, p);
+    } else {
+        qpa_logerr(error, "pa_simple_new for playback failed");
+    }
+    pa_threaded_mainloop_unlock(c->mainloop);
+}
+
 static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
 {
     AudioMixengBackend *amb = hw->s;
     AudioPa *apa = AUDIO_PA(amb);
-    int error;
-    pa_sample_spec ss;
-    pa_buffer_attr ba;
     struct audsettings obt_as = *as;
     PAVoiceOut *pa = (PAVoiceOut *) hw;
     AudiodevPaOptions *popts = &amb->dev->u.pa;
     AudiodevPaPerDirectionOptions *ppdo = popts->out;
-    PAConnection *c = apa->conn;
 
     pa->g = apa;
-    ss.format = audfmt_to_pa (as->fmt, as->big_endian);
-    ss.channels = as->nchannels;
-    ss.rate = as->freq;
+    pa->ss.format = audfmt_to_pa(as->fmt, as->big_endian);
+    pa->ss.channels = as->nchannels;
+    pa->ss.rate = as->freq;
 
-    ba.tlength = pa_usec_to_bytes(ppdo->latency, &ss);
-    ba.minreq = pa_usec_to_bytes(MIN(ppdo->latency >> 2,
-                                     (amb->dev->timer_period >> 2) * 3), &ss);
-    ba.maxlength = -1;
-    ba.prebuf = -1;
+    pa->ba.tlength = pa_usec_to_bytes(ppdo->latency, &pa->ss);
+    pa->ba.minreq = pa_usec_to_bytes(
+        MIN(ppdo->latency >> 2, (amb->dev->timer_period >> 2) * 3), &pa->ss);
+    pa->ba.maxlength = -1;
+    pa->ba.prebuf = -1;
 
-    obt_as.fmt = pa_to_audfmt (ss.format, &obt_as.big_endian);
+    obt_as.fmt = pa_to_audfmt(pa->ss.format, &obt_as.big_endian);
 
-    pa->stream = qpa_simple_new (
-        c,
-        ppdo->stream_name ?: amb->dev->id,
-        PA_STREAM_PLAYBACK,
-        ppdo->name,
-        &ss,
-        &ba,                    /* buffering attributes */
-        playback_state_cb,
-        pa,
-        &error
-        );
+    qpa_open_out(pa);
     if (!pa->stream) {
-        qpa_logerr(error, "pa_simple_new for playback failed");
-        goto fail1;
+        return -1;
     }
-
-    pa_threaded_mainloop_lock(c->mainloop);
-    pa->dry = true;
-    pa_stream_set_underflow_callback(pa->stream, qpa_underflow_cb, pa);
-    pa_threaded_mainloop_unlock(c->mainloop);
 
     audio_pcm_init_info (&hw->info, &obt_as);
     /* hw->samples counts in frames */
@@ -691,9 +831,6 @@ static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
         qapi_AudiodevPaPerDirectionOptions_base(ppdo), &obt_as, 46440);
 
     return 0;
-
- fail1:
-    return -1;
 }
 
 static int qpa_init_in(HWVoiceIn *hw, struct audsettings *as)
@@ -707,7 +844,7 @@ static int qpa_init_in(HWVoiceIn *hw, struct audsettings *as)
     pa_channel_map map;
 
     pa->g = apa;
-    pa->ss.format = audfmt_to_pa (as->fmt, as->big_endian);
+    pa->ss.format = audfmt_to_pa(as->fmt, as->big_endian);
     pa->ss.channels = as->nchannels;
     pa->ss.rate = as->freq;
 
@@ -723,7 +860,7 @@ static int qpa_init_in(HWVoiceIn *hw, struct audsettings *as)
         return -1;
     }
 
-    obt_as.fmt = pa_to_audfmt (pa->ss.format, &obt_as.big_endian);
+    obt_as.fmt = pa_to_audfmt(pa->ss.format, &obt_as.big_endian);
 
     audio_pcm_init_info (&hw->info, &obt_as);
     /* hw->samples counts in frames */
@@ -752,9 +889,11 @@ static void qpa_simple_disconnect(PAConnection *c, pa_stream *stream)
     pa_stream_set_state_callback(stream, NULL, NULL);
     pa_stream_set_underflow_callback(stream, NULL, NULL);
 
-    err = pa_stream_disconnect(stream);
-    if (err != 0) {
-        error_report("pulseaudio: Failed to disconnect! err=%d", err);
+    if (PA_STREAM_IS_GOOD(pa_stream_get_state(stream))) {
+        err = pa_stream_disconnect(stream);
+        if (err != 0) {
+            error_report("pulseaudio: Failed to disconnect! err=%d", err);
+        }
     }
     pa_stream_unref(stream);
 }
@@ -779,14 +918,16 @@ static void qpa_close_in(PAVoiceIn *pa)
         PAConnection *c = pa->g->conn;
 
         pa_threaded_mainloop_lock(c->mainloop);
-        if (pa->read_length) {
+        if (pa->read_length &&
+            PA_STREAM_IS_GOOD(pa_stream_get_state(pa->stream))) {
             int r = pa_stream_drop(pa->stream);
             if (r) {
                 qpa_logerr(pa_context_errno(c->context),
                            "pa_stream_drop failed");
             }
-            pa->read_length = 0;
         }
+        pa->read_data = NULL;
+        pa->read_length = 0;
         qpa_simple_disconnect(c, pa->stream);
         pa->stream = NULL;
         pa_threaded_mainloop_unlock(c->mainloop);
@@ -795,7 +936,11 @@ static void qpa_close_in(PAVoiceIn *pa)
 
 static void qpa_fini_in (HWVoiceIn *hw)
 {
-    qpa_close_in((PAVoiceIn *) hw);
+    PAVoiceIn *pa = (PAVoiceIn *) hw;
+
+    qpa_close_in(pa);
+    g_free(pa->silence);
+    pa->silence = NULL;
 }
 
 static void qpa_volume_out(HWVoiceOut *hw, Volume *vol)
@@ -807,7 +952,7 @@ static void qpa_volume_out(HWVoiceOut *hw, Volume *vol)
 
     pa->volume = *vol;
     pa->has_volume = true;
-    if (pa_stream_get_state(pa->stream) == PA_STREAM_READY) {
+    if (pa->stream && pa_stream_get_state(pa->stream) == PA_STREAM_READY) {
         qpa_set_sink_input_volume(c, pa->stream, vol);
     }
 
@@ -877,37 +1022,54 @@ static void record_state_cb(pa_stream *s, void *userdata)
     stream_state_cb(s, pa->g->conn);
 }
 
+/* Opens the voice's stream, in place of one that ended */
+static void qpa_open_in(PAVoiceIn *p)
+{
+    PAConnection *c = p->g->conn;
+    Audiodev *dev = p->hw.s->dev;
+    AudiodevPaPerDirectionOptions *ppdo = dev->u.pa.in;
+    int error;
+
+    pa_threaded_mainloop_lock(c->mainloop);
+    qpa_stream_forget(&p->stream);
+    p->read_data = NULL;
+    p->read_length = 0;
+    p->stream = qpa_simple_new(
+        c,
+        ppdo->stream_name ?: dev->id,
+        PA_STREAM_RECORD,
+        ppdo->name,
+        &p->ss,
+        &p->ba,                 /* buffering attributes */
+        record_state_cb,
+        p,
+        &error
+        );
+    if (!p->stream) {
+        qpa_logerr(error, "pa_simple_new for capture failed");
+    }
+    pa_threaded_mainloop_unlock(c->mainloop);
+}
+
 /*
  * The record stream opens as the guest's capture starts, and closes as it
- * stops.
+ * stops. Without a server, qpa_in_lost opens it once there is one.
  */
 static void qpa_enable_in(HWVoiceIn *hw, bool enable)
 {
     PAVoiceIn *pa = (PAVoiceIn *) hw;
-    AudioMixengBackend *amb = hw->s;
-    AudiodevPaPerDirectionOptions *ppdo = amb->dev->u.pa.in;
-    int error;
+    PAConnection *c = pa->g->conn;
+    bool ready;
 
     if (!enable) {
         qpa_close_in(pa);
         return;
     }
-    if (pa->stream) {
-        return;
-    }
-    pa->stream = qpa_simple_new (
-        pa->g->conn,
-        ppdo->stream_name ?: amb->dev->id,
-        PA_STREAM_RECORD,
-        ppdo->name,
-        &pa->ss,
-        &pa->ba,                /* buffering attributes */
-        record_state_cb,
-        pa,
-        &error
-        );
-    if (!pa->stream) {
-        qpa_logerr(error, "pa_simple_new for capture failed");
+    pa_threaded_mainloop_lock(c->mainloop);
+    ready = pa_context_get_state(c->context) == PA_CONTEXT_READY;
+    pa_threaded_mainloop_unlock(c->mainloop);
+    if (!pa->stream && ready) {
+        qpa_open_in(pa);
     }
 }
 
