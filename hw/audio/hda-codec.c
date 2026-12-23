@@ -132,6 +132,8 @@ static void hda_codec_parse_fmt(uint32_t format, struct audsettings *as)
 #include  "hda-codec-common.h"
 
 #define HDA_TIMER_TICKS (SCALE_MS)
+/* How many times its rate an output with ahead-ms takes the guest's sound at */
+#define HDA_AHEAD_SPEED 16
 #define B_SIZE sizeof(st->buf)
 #define B_MASK (sizeof(st->buf) - 1)
 
@@ -172,6 +174,9 @@ struct HDAAudioStream {
     int64_t wpos;
     QEMUTimer *buft;
     int64_t buft_start;
+    /* What an output with ahead-ms took and has still to play; not migrated */
+    uint8_t *ahead;
+    uint32_t ahead_size;
 };
 
 struct HDAAudioState {
@@ -187,6 +192,7 @@ struct HDAAudioState {
     /* properties */
     uint32_t debug;
     bool     mixer;
+    uint32_t ahead_ms;
 };
 
 static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
@@ -287,9 +293,95 @@ static void hda_audio_input_cb(void *opaque, int avail)
     hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
 }
 
+/*
+ * With ahead-ms, an output takes the guest's sound faster than it plays it, up
+ * to that much ahead, and plays what it holds to its end after the guest has
+ * stopped the stream. A guest that waits for the end of a short sound, as
+ * OpenCore does for its boot chime before it starts macOS, waits no longer
+ * than the sound takes to read. The rate has a limit so that a guest that
+ * fills the stream's buffer as it goes keeps up, and a late timer takes no
+ * more for being late.
+ */
+static bool hda_audio_ahead(HDAAudioStream *st)
+{
+    return st->output && st->state->ahead_ms;
+}
+
+static void hda_audio_ahead_drop(HDAAudioStream *st)
+{
+    g_clear_pointer(&st->ahead, g_free);
+    st->rpos = 0;
+    st->wpos = 0;
+}
+
+static void hda_audio_ahead_timer(HDAAudioStream *st)
+{
+    int64_t room = st->ahead_size - (st->wpos - st->rpos);
+    int64_t to_transfer = MIN(room, (int64_t)hda_bytes_per_second(st) *
+                                    HDA_AHEAD_SPEED / 1000);
+
+    to_transfer &= -4; /* IMPORTANT! clip to frames */
+    while (to_transfer) {
+        uint32_t start = st->wpos % st->ahead_size;
+        uint32_t chunk = MIN(st->ahead_size - start, to_transfer);
+
+        if (!hda_codec_xfer(&st->state->hda, st->stream, true,
+                            st->ahead + start, chunk)) {
+            break;
+        }
+        st->wpos += chunk;
+        to_transfer -= chunk;
+    }
+    timer_mod_anticipate_ns(st->buft, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                      HDA_TIMER_TICKS);
+}
+
+static void hda_audio_ahead_cb(HDAAudioStream *st, int avail)
+{
+    int64_t to_transfer = MIN(st->wpos - st->rpos, avail);
+
+    while (to_transfer) {
+        uint32_t start = st->rpos % st->ahead_size;
+        uint32_t chunk = MIN(st->ahead_size - start, to_transfer);
+        uint32_t written = audio_be_write(st->state->audio_be, st->voice.out,
+                                          st->ahead + start, chunk);
+
+        st->rpos += written;
+        to_transfer -= written;
+        if (chunk != written) {
+            break;
+        }
+    }
+    if (!st->running && st->rpos == st->wpos) {
+        hda_audio_ahead_drop(st);
+        audio_be_set_active_out(st->state->audio_be, st->voice.out, false);
+    }
+}
+
+static void hda_audio_ahead_set_running(HDAAudioStream *st)
+{
+    if (!st->running) {
+        /* hda_audio_ahead_cb() stops the voice at the end of what is left */
+        timer_del(st->buft);
+        return;
+    }
+    hda_audio_ahead_drop(st);
+    st->ahead_size = MAX((uint64_t)hda_bytes_per_second(st) *
+                         st->state->ahead_ms / 1000, B_SIZE) & -4;
+    st->ahead = g_malloc(st->ahead_size);
+    timer_mod_anticipate_ns(st->buft, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                      HDA_TIMER_TICKS);
+    audio_be_set_active_out(st->state->audio_be, st->voice.out, true);
+}
+
 static void hda_audio_output_timer(void *opaque)
 {
     HDAAudioStream *st = opaque;
+
+    if (hda_audio_ahead(st)) {
+        hda_audio_ahead_timer(st);
+        return;
+    }
 
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -337,6 +429,11 @@ static void hda_audio_output_cb(void *opaque, int avail)
 {
     HDAAudioStream *st = opaque;
 
+    if (hda_audio_ahead(st)) {
+        hda_audio_ahead_cb(st, avail);
+        return;
+    }
+
     int64_t wpos = st->wpos;
     int64_t rpos = st->rpos;
 
@@ -377,6 +474,10 @@ static void hda_audio_set_running(HDAAudioStream *st, bool running)
     }
     st->running = running;
     trace_hda_audio_running(st->node->name, st->stream, st->running);
+    if (hda_audio_ahead(st)) {
+        hda_audio_ahead_set_running(st);
+        return;
+    }
     if (running) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         st->rpos = 0;
@@ -435,6 +536,10 @@ static void hda_audio_setup(HDAAudioStream *st)
     if (st->output) {
         cb = hda_audio_output_cb;
         timer_del(st->buft);
+        if (hda_audio_ahead(st)) {
+            /* what is left to play is in the last format */
+            hda_audio_ahead_drop(st);
+        }
         st->voice.out = audio_be_open_out(st->state->audio_be, st->voice.out,
                                      st->node->name, st, cb, &st->as);
     } else {
@@ -695,6 +800,7 @@ static void hda_audio_exit(HDACodecDevice *hda)
         timer_free(st->buft);
         if (st->output) {
             audio_be_close_out(a->audio_be, st->voice.out);
+            g_free(st->ahead);
         } else {
             audio_be_close_in(a->audio_be, st->voice.in);
         }
@@ -800,6 +906,7 @@ static const Property hda_audio_properties[] = {
     DEFINE_AUDIO_PROPERTIES(HDAAudioState, audio_be),
     DEFINE_PROP_UINT32("debug", HDAAudioState, debug,   0),
     DEFINE_PROP_BOOL("mixer", HDAAudioState, mixer,  true),
+    DEFINE_PROP_UINT32("ahead-ms", HDAAudioState, ahead_ms, 0),
 };
 
 static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
