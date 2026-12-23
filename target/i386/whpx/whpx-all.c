@@ -33,7 +33,6 @@
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "migration/blocker.h"
-#include "migration/misc.h"
 #include "host-cpu.h"
 #include "accel/accel-cpu-target.h"
 #include <winerror.h>
@@ -3194,29 +3193,6 @@ int whpx_vcpu_run(CPUState *cpu)
  */
 
 static Error *whpx_migration_blocker;
-static NotifierWithReturn whpx_migration_notifier;
-static bool whpx_migration_notifier_added;
-
-static int whpx_migration_setup_notifier(NotifierWithReturn *notify,
-                                         MigrationEvent *e, Error **errp)
-{
-    if (e->type != MIG_EVENT_SETUP) {
-        return 0;
-    }
-    if (runstate_is_running()) {
-        error_setg(errp,
-                   "WHPX: live migration is not supported while the VM is running; "
-                   "stop the VM first");
-        return -1;
-    }
-    if (migrate_mode() != MIG_MODE_NORMAL ||
-        migrate_postcopy_ram() || migrate_background_snapshot()) {
-        error_setg(errp,
-                   "WHPX: only stopped-VM normal file suspend is supported");
-        return -1;
-    }
-    return 0;
-}
 
 static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 {
@@ -3244,7 +3220,7 @@ int whpx_init_vcpu(CPUState *cpu)
     /*
      * WHPX lacks dirty-page tracking, so live migration and non-normal modes
      * remain blocked. Only stopped-VM normal file suspend (stop -> migrate ->
-     * quit) is permitted and enforced both at migration entry and on setup.
+     * quit) is permitted: qmp_migrate() refuses every other.
      */
     if (!whpx_migration_blocker) {
         unsigned non_normal_modes = (BIT(MIG_MODE__MAX) - 1) &
@@ -3259,11 +3235,6 @@ int whpx_init_vcpu(CPUState *cpu)
             ret = -EINVAL;
             goto error;
         }
-    }
-    if (!whpx_migration_notifier_added) {
-        migration_add_notifier(&whpx_migration_notifier,
-                               whpx_migration_setup_notifier);
-        whpx_migration_notifier_added = true;
     }
 
     vcpu = g_new0(AccelCPUState, 1);
