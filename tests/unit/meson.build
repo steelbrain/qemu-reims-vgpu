@@ -35,6 +35,8 @@ tests = {
   'test-audio-trim': [],
   # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
+  # all code tested by test-reims-keys is inside hw/display/reims-keys.h
+  'test-reims-keys': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
   'test-div128': [],

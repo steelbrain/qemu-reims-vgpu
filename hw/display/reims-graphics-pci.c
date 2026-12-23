@@ -161,6 +161,7 @@
 #include "reims-graphics-pci-kvm.h"
 #endif
 #include "reims-graphics-pci-prefault.h"
+#include "reims-keys.h"
 #include "reims-pointer.h"
 #include "ui/console.h"
 #include "ui/input.h"
@@ -334,6 +335,12 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
+    ReimsKeys input_keys;   /* the windows' keys, and those it was sent */
+    /*
+     * The pointer event last dropped as the VM did not run, NULL where none
+     * was since it last ran: its first run sends it.
+     */
+    ReimsGraphicsEvent *input_owed;
     int irqfd_virq;         /* the vector's MSI route while MSI-X is enabled */
     bool irqfd_unmasked;    /* the irqfd is the route's */
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
@@ -671,23 +678,40 @@ static void reims_graphics_event_free(ReimsGraphicsEvent *event)
 }
 
 /*
+ * Whether QEMU's input layer takes input for the guest (ui/input.c): it drops
+ * what comes while the VM does not run, so a key or a button let go then would
+ * stay down in the guest. What the windows say meanwhile is kept, and the
+ * guest gets what is left of it as the VM runs (reims_graphics_input_resume).
+ */
+static bool reims_graphics_input_heard(void)
+{
+    return runstate_is_running() || runstate_check(RUN_STATE_SUSPENDED);
+}
+
+static uint32_t reims_graphics_button_map[INPUT_BUTTON__MAX] = {
+    [INPUT_BUTTON_LEFT] = RVG_WINDOW_BUTTON_LEFT,
+    [INPUT_BUTTON_RIGHT] = RVG_WINDOW_BUTTON_RIGHT,
+    [INPUT_BUTTON_MIDDLE] = RVG_WINDOW_BUTTON_MIDDLE,
+    [INPUT_BUTTON_SIDE] = RVG_WINDOW_BUTTON_SIDE,
+    [INPUT_BUTTON_EXTRA] = RVG_WINDOW_BUTTON_EXTRA,
+};
+
+/*
  * The pointer of @con's window, in its display's pixels. The guest has one
  * pointing device, whose buttons every window's pointer shares.
  */
 static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
                                          QemuConsole *con,
-                                         ReimsGraphicsEvent *event)
+                                         const ReimsGraphicsEvent *event)
 {
-    static uint32_t button_map[INPUT_BUTTON__MAX] = {
-        [INPUT_BUTTON_LEFT] = RVG_WINDOW_BUTTON_LEFT,
-        [INPUT_BUTTON_RIGHT] = RVG_WINDOW_BUTTON_RIGHT,
-        [INPUT_BUTTON_MIDDLE] = RVG_WINDOW_BUTTON_MIDDLE,
-        [INPUT_BUTTON_SIDE] = RVG_WINDOW_BUTTON_SIDE,
-        [INPUT_BUTTON_EXTRA] = RVG_WINDOW_BUTTON_EXTRA,
-    };
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
 
+    if (!reims_graphics_input_heard()) {
+        g_free(s->input_owed);
+        s->input_owed = g_memdup2(event, sizeof(*event));
+        return;
+    }
     /*
      * QEMU's input layer does not clamp absolute axes, and the last pixel
      * goes as the tablet's maximum (reims-pointer.h).
@@ -698,8 +722,8 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     qemu_input_queue_abs(con, INPUT_AXIS_Y,
                          reims_pointer_axis(event->pointer.y, height),
                          0, height);
-    qemu_input_update_buttons(con, button_map, s->input_buttons,
-                              event->pointer.buttons);
+    qemu_input_update_buttons(con, reims_graphics_button_map,
+                              s->input_buttons, event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
     qemu_input_event_sync();
 }
@@ -770,8 +794,8 @@ static void reims_graphics_input_scroll(QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static void reims_graphics_input_key(QemuConsole *con, uint16_t usage,
-                                     bool down)
+static void reims_graphics_input_send_key(QemuConsole *con, uint16_t usage,
+                                          bool down)
 {
     unsigned int lnx = 0;
 
@@ -780,6 +804,47 @@ static void reims_graphics_input_key(QemuConsole *con, uint16_t usage,
     }
     if (lnx != 0) {
         qemu_input_event_send_key_linux(con, lnx, down);
+    }
+}
+
+static void reims_graphics_input_key(ReimsGraphicsPCIState *s, QemuConsole *con,
+                                     uint16_t usage, bool down)
+{
+    if (reims_keys_event(&s->input_keys, usage, down,
+                         reims_graphics_input_heard())) {
+        reims_graphics_input_send_key(con, usage, down);
+    }
+}
+
+/*
+ * The VM runs, for the first time since its load where @loaded: the keys and
+ * the pointer the windows changed since it stopped go to the guest. A button
+ * down as the VM was saved comes up in the loaded one, let go where it was
+ * saved (usb-kbd lifts its keys itself, hw/input/hid.c).
+ */
+static void reims_graphics_input_resume(ReimsGraphicsPCIState *s, bool loaded)
+{
+    ReimsGraphicsEvent *event = s->input_owed;
+    QemuConsole *con = s->heads[0].con;
+    uint16_t usage;
+    bool down;
+
+    while (reims_keys_owed(&s->input_keys, &usage, &down)) {
+        reims_graphics_input_send_key(con, usage, down);
+    }
+    if (loaded) {
+        qemu_input_update_buttons(con, reims_graphics_button_map, UINT32_MAX,
+                                  0);
+        s->input_buttons = 0;
+        qemu_input_event_sync();
+    }
+    if (event) {
+        s->input_owed = NULL;
+        con = s->heads[event->head].con;
+        if (con) {
+            reims_graphics_input_pointer(s, con, event);
+        }
+        g_free(event);
     }
 }
 
@@ -872,7 +937,7 @@ static void reims_graphics_event_bh(void *opaque)
             reims_graphics_input_scroll(head->con, &event->scroll);
             break;
         case REIMS_GRAPHICS_EVENT_KEY:
-            reims_graphics_input_key(head->con, event->key.usage,
+            reims_graphics_input_key(s, head->con, event->key.usage,
                                      event->key.down);
             break;
         case REIMS_GRAPHICS_EVENT_CLOSE:
@@ -2805,6 +2870,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
             reims_graphics_event_free(event);
         }
     }
+    g_clear_pointer(&s->input_owed, g_free);
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         cursor_unref(s->heads[i].cursor);
         s->heads[i].cursor = NULL;
@@ -2956,7 +3022,8 @@ static void reims_graphics_pci_check_low_ram(void)
  * saved APICs, which then drop it, and the library raises no other until the
  * guest has read the ring it told of. The handlers run after every state is
  * put and before the vCPUs start; a guest with nothing to read finds its rings
- * empty.
+ * empty. Each run gives the guest the input its windows had while the VM did
+ * not run (reims_graphics_input_resume).
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -2964,6 +3031,7 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
     ReimsGraphicsPCIState *s = opaque;
 
     if (running) {
+        reims_graphics_input_resume(s, s->loaded);
         if (s->loaded) {
             s->loaded = false;
             reims_graphics_pci_raise_interrupt_cb(s, 0);
