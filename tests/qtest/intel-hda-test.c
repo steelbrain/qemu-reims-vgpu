@@ -269,7 +269,8 @@ static void hda_write_ramp(QTestState *s)
 
 /*
  * The file at wav holds the ramp whole and in order: from the byte first of
- * the sound up to the byte end, begun anew as often as again says.
+ * the sound up to the byte end, begun anew as often as again says, and then
+ * silence.
  */
 static void hda_check_ramp(const char *wav, uint32_t first, uint32_t end,
                            int again)
@@ -280,7 +281,11 @@ static void hda_check_ramp(const char *wav, uint32_t first, uint32_t end,
     size_t i;
 
     g_assert_true(g_file_get_contents(wav, &file, &len, NULL));
-    for (i = 44; i + sizeof(got) <= len; i += sizeof(got)) {
+    while (len > 44 && !file[len - 1]) {
+        len--;
+    }
+    len = ROUND_UP(len, sizeof(got));
+    for (i = 44; i < len; i += sizeof(got)) {
         memcpy(&got, file + i, sizeof(got));
         got = le16_to_cpu(got);
         if (first && got) {
