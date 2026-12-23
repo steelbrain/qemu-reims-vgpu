@@ -1196,9 +1196,13 @@ linux_io_uring_test = '''
 # through a finished disk read: a nested aio_poll() in a vCPU thread leaves the
 # main loop's own wakeup unsubmitted in the ring. The option stays "auto" by
 # default, since a build directory keeps the value it was made with, and "auto"
-# means off here in an old one too.
+# means off here in an old one too. auto_features=enabled asks for it as well,
+# and meson does not say which of the two did, so the warning is for both.
 linux_io_uring = not_found
 if get_option('linux_io_uring').enabled()
+  warning('io_uring is built in, as --enable-linux-io-uring or ' +
+          'auto_features=enabled asks: the main loop can sleep through a ' +
+          'finished disk read')
   linux_io_uring = dependency('liburing', version: '>=0.3',
                               method: 'pkg-config')
   if not cc.links(linux_io_uring_test)
