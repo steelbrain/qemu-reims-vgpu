@@ -613,10 +613,10 @@ static void test_slot_power_off(void)
     g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
     args = g_strdup_printf("-M q35 -nodefaults "
                            "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-"
-                           "support=off -device pcie-root-port,id=port,"
+                           "support=off -device pcie-root-port,id=rp1,"
                            "addr=1c.0,slot=1,chassis=1 "
                            "-netdev socket,fd=%d,id=n0 -device '{\"driver\":"
-                           "\"reims-wlan\",\"id\":\"wlan\",\"bus\":\"port\","
+                           "\"reims-wlan\",\"id\":\"wlan\",\"bus\":\"rp1\","
                            "\"netdev\":\"n0\",\"x-station\":"
                            "\"net name=cafe channel=6\"}'", sv[1]);
     g.qts = qtest_init(args);
