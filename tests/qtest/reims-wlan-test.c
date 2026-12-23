@@ -878,10 +878,10 @@ static void test_wired(void)
     /* Nor does a link that macOS does not say it has, however long. */
     station(&g, "connect name=cafe");
     await_link(&g, true);
-    qtest_clock_step(g.qts, 60000 * SCALE_MS);
+    qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, true);
     set_reg(&g, RWL_REG_LINK, 0);
-    qtest_clock_step(g.qts, 60000 * SCALE_MS);
+    qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, true);
     /* The guest may ask for an address before it says so: as the wired card. */
     dhcp(frame, 67, everyone, own_mac, own_mac);
@@ -892,18 +892,18 @@ static void test_wired(void)
     await_wired(card, bar, false);
     /* A link that is back within 5 s does not show on the wired card... */
     set_reg(&g, RWL_REG_LINK, 0);
-    qtest_clock_step(g.qts, 4900 * SCALE_MS);
+    qtest_clock_step(g.qts, 4900LL * SCALE_MS);
     stays_wired(card, bar, false);
     set_reg(&g, RWL_REG_LINK, 1);
-    qtest_clock_step(g.qts, 60000 * SCALE_MS);
+    qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, false);
     /* ...and the end of one that is not does, once macOS says so. */
     station(&g, "disconnect");
     await_link(&g, false);
-    qtest_clock_step(g.qts, 60000 * SCALE_MS);
+    qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, false);
     set_reg(&g, RWL_REG_LINK, 0);
-    qtest_clock_step(g.qts, 5100 * SCALE_MS);
+    qtest_clock_step(g.qts, 5100LL * SCALE_MS);
     await_wired(card, bar, true);
     /* A join by the guest's user, with no link of the host's before it. */
     memcpy(join, "cafe", 4);
