@@ -4,6 +4,7 @@
 #include "qemu/module.h"
 #include "qemu/audio.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "audio_int.h"
