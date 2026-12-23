@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# A read of a qcow2 image does not wait for the flush of what was written
+# before, when a write beside it has to make a new refcount block.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import time
+
+import iotests
+from iotests import FilePath, QemuStorageDaemon, qemu_img, qemu_img_create, \
+    qemu_io, qemu_io_popen
+
+CLUSTER = 4096
+# The clusters that a refcount block of 16 bit entries describes
+BLOCK = CLUSTER // 2
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_platforms=['linux'],
+                          unsupported_imgopts=['compat', 'cluster_size',
+                                               'refcount_bits', 'extended_l2',
+                                               'data_file'])
+
+
+def write(first: int, number: int = 1) -> tuple:
+    return ('-c', f'write -q -P 1 {first * CLUSTER} {number * CLUSTER}')
+
+
+with FilePath('disk.img') as disk, \
+     FilePath('nbd.sock', base_dir=iotests.sock_dir) as sock:
+    qemu_img_create('-f', iotests.imgfmt, '-o', f'cluster_size={CLUSTER}',
+                    disk, '64M')
+    # All but one of the clusters that the first refcount block describes are
+    # in use from here on, and so is the L2 table of the writes below.
+    qemu_io('-f', iotests.imgfmt, *write(0, BLOCK - 48), disk)
+    left = BLOCK - 1 - os.path.getsize(disk) // CLUSTER
+    qemu_io('-f', iotests.imgfmt, *write(BLOCK - 48, left), disk)
+    end = BLOCK - 48 + left
+    print(f'clusters in use: {os.path.getsize(disk) // CLUSTER} of {BLOCK}, '
+          f'the writes in the same L2 table: '
+          f'{(end + 1) // (CLUSTER // 8) == (BLOCK - 48) // (CLUSTER // 8)}')
+
+    # The first flush of the file takes three seconds.
+    qsd = QemuStorageDaemon(
+        '--blockdev', f'file,node-name=file,filename={disk}',
+        '--blockdev', 'blkdebug,node-name=slow,image=file,'
+                      'inject-error.0.event=none,'
+                      'inject-error.0.iotype=flush,'
+                      'inject-error.0.errno=0,'
+                      'inject-error.0.once=on,'
+                      'inject-error.0.delay-ns=3000000000',
+        '--blockdev', f'{iotests.imgfmt},node-name=disk,file=slow',
+        '--nbd-server', f'addr.type=unix,addr.path={sock},'
+                        'max-connections=2',
+        '--export', 'nbd,id=exp,node-name=disk,name=disk,writable=on')
+    try:
+        uri = f'nbd+unix:///disk?socket={sock}'
+        # The first takes the block's last cluster, the second needs a new one.
+        writes = qemu_io_popen('-f', 'raw', *write(end), *write(end + 1), uri)
+        time.sleep(0.5)
+        started = writes.poll() is None
+        # Read-only, as a process that may write flushes when it ends.
+        begun = time.monotonic()
+        qemu_io('-r', '-f', 'raw', '-c', 'read -P 1 0 4096', uri)
+        waited = time.monotonic() - begun > 1.5
+        writes.communicate()
+        print(f'the write under way before the read: {started}, the read '
+              f'waited for it: {waited}, ended with {writes.returncode}')
+        qemu_io('-f', 'raw', '-c',
+                f'read -P 1 0 {(end + 2) * CLUSTER}', uri)
+    finally:
+        qsd.stop()
+        if os.path.exists(sock):
+            os.remove(sock)
+    qemu_img('check', '-f', iotests.imgfmt, disk)

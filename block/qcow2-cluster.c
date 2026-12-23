@@ -1817,6 +1817,7 @@ int coroutine_fn qcow2_alloc_host_offset(BlockDriverState *bs, uint64_t offset,
     uint64_t start, remaining;
     uint64_t cluster_offset;
     uint64_t cur_bytes;
+    bool flushed = false;
     int ret;
 
     trace_qcow2_alloc_clusters_offset(qemu_coroutine_self(), offset, *bytes);
@@ -1900,7 +1901,32 @@ again:
         /*
          * 3. If the request still hasn't completed, allocate new clusters,
          *    considering any cluster_offset of steps 1c or 2.
+         *
+         *    Where they need a new refcount block, alloc_refcount_block()
+         *    flushes the image's file: all that the guest wrote and did not
+         *    flush reaches the disk while every other request waits for
+         *    s->lock. Flush the file once before that with s->lock dropped,
+         *    so that little is left for the flushes under the lock, and start
+         *    over. With an l2meta gathered already, let the caller handle the
+         *    rest in its next loop iteration, as for dependencies.
          */
+        if (!flushed && !has_data_file(bs) &&
+            !qcow2_has_refcount_block(bs, MIN(s->l2_slice_size,
+                size_to_clusters(s, offset_into_cluster(s, start) +
+                                    cur_bytes)))) {
+            if (*m) {
+                break;
+            }
+            qemu_co_mutex_unlock(&s->lock);
+            ret = bdrv_co_flush(bs->file->bs);
+            qemu_co_mutex_lock(&s->lock);
+            if (ret < 0) {
+                return ret;
+            }
+            flushed = true;
+            goto again;
+        }
+
         ret = handle_alloc(bs, start, &cluster_offset, &cur_bytes, m);
         if (ret < 0) {
             return ret;

@@ -1019,6 +1019,21 @@ retry:
     return (s->free_cluster_index - nb_clusters) << s->cluster_bits;
 }
 
+/*
+ * Whether the refcount block exists that the next @nb_clusters clusters to be
+ * allocated end in. The search for free clusters may pass over some in use and
+ * so end in a later block; the answer is a hint for a flush, no more.
+ */
+bool qcow2_has_refcount_block(BlockDriverState *bs, uint64_t nb_clusters)
+{
+    BDRVQcow2State *s = bs->opaque;
+    uint64_t i = (s->free_cluster_index + nb_clusters - 1) >>
+                 s->refcount_block_bits;
+
+    return i < s->refcount_table_size &&
+           (s->refcount_table[i] & REFT_OFFSET_MASK);
+}
+
 int64_t qcow2_alloc_clusters(BlockDriverState *bs, uint64_t size)
 {
     int64_t offset;

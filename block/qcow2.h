@@ -896,6 +896,7 @@ qcow2_refcount_area(BlockDriverState *bs, uint64_t offset,
                     int new_refblock_index,
                     uint64_t new_refblock_offset);
 
+bool qcow2_has_refcount_block(BlockDriverState *bs, uint64_t nb_clusters);
 int64_t GRAPH_RDLOCK
 qcow2_alloc_clusters(BlockDriverState *bs, uint64_t size);
 
