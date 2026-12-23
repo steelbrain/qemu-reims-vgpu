@@ -265,6 +265,8 @@ int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,
 
 void pci_del_capability(PCIDevice *pci_dev, uint8_t cap_id, uint8_t cap_size);
 
+void pci_link_capabilities_ascending(PCIDevice *pdev);
+
 uint8_t pci_find_capability(PCIDevice *pci_dev, uint8_t cap_id);
 
 

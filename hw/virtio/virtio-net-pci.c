@@ -66,25 +66,7 @@ static void virtio_net_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
     qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
 
     if (dev->ascending_capabilities && qdev_is_realized(vdev)) {
-        uint8_t *config = vpci_dev->pci_dev.config;
-        bool capabilities[PCI_CONFIG_SPACE_SIZE] = { false };
-        unsigned offset, previous = PCI_CAPABILITY_LIST;
-
-        /* Local Golden Gate workaround: its cached and fallback capability
-         * lookups revisit PCI_CFG and NOTIFY forever on descending lists.
-         * Keep capability contents and offsets; only reorder the links. */
-        for (offset = config[PCI_CAPABILITY_LIST]; offset;
-             offset = config[offset + PCI_CAP_LIST_NEXT]) {
-            capabilities[offset] = true;
-        }
-        for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
-             offset++) {
-            if (capabilities[offset]) {
-                config[previous] = offset;
-                previous = offset + PCI_CAP_LIST_NEXT;
-            }
-        }
-        config[previous] = 0;
+        pci_link_capabilities_ascending(&vpci_dev->pci_dev);
     }
 }
 
