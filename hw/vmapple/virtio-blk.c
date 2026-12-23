@@ -129,9 +129,6 @@ static void vmapple_virtio_blk_pci_realize(VirtIOPCIProxy *vpci_dev, Error **err
     DeviceState *vdev = DEVICE(&dev->vdev);
     VirtIOBlkConf *conf = &dev->vdev.parent_obj.conf;
     int offset;
-    uint8_t capabilities[PCI_CONFIG_SPACE_SIZE] = { 0 };
-    uint8_t *config = vpci_dev->pci_dev.config;
-    int previous = PCI_CAPABILITY_LIST;
 
     if (dev->variant == VM_APPLE_VIRTIO_BLK_VARIANT_UNSPECIFIED) {
         error_setg(errp, "vmapple virtio block device variant unspecified");
@@ -185,22 +182,7 @@ static void vmapple_virtio_blk_pci_realize(VirtIOPCIProxy *vpci_dev, Error **err
     pci_set_byte(vpci_dev->pci_dev.config + offset + 6,
                  VMAPPLE_PCI_VNDR_DISABLE_ENCRYPTION);
 
-    /* Golden Gate's cached capability lookup and its fallback disagree on
-     * descending lists: the storage probe alternates between the final
-     * vendor capability and VIRTIO_PCI_CAP_PCI_CFG forever. Keep the same
-     * capabilities and offsets, but enumerate them in address order. */
-    for (offset = config[PCI_CAPABILITY_LIST]; offset;
-         offset = config[offset + PCI_CAP_LIST_NEXT]) {
-        capabilities[offset] = 1;
-    }
-    for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
-         offset++) {
-        if (capabilities[offset]) {
-            config[previous] = offset;
-            previous = offset + PCI_CAP_LIST_NEXT;
-        }
-    }
-    config[previous] = 0;
+    pci_link_capabilities_ascending(&vpci_dev->pci_dev);
 }
 
 static void vmapple_virtio_blk_pci_class_init(ObjectClass *klass,

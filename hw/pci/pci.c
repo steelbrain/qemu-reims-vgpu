@@ -2752,6 +2752,32 @@ void pci_del_capability(PCIDevice *pdev, uint8_t cap_id, uint8_t size)
         pdev->config[PCI_STATUS] &= ~PCI_STATUS_CAP_LIST;
 }
 
+/*
+ * Link the device's capabilities in address order, each with its contents and
+ * at its offset. The virtio PCI transport of macOS 27 goes round PCI_CFG and
+ * NOTIFY for ever on a list whose links go down in address, as
+ * pci_add_capability() leaves it.
+ */
+void pci_link_capabilities_ascending(PCIDevice *pdev)
+{
+    uint8_t *config = pdev->config;
+    bool capabilities[PCI_CONFIG_SPACE_SIZE] = { false };
+    unsigned offset, previous = PCI_CAPABILITY_LIST;
+
+    for (offset = config[PCI_CAPABILITY_LIST]; offset;
+         offset = config[offset + PCI_CAP_LIST_NEXT]) {
+        capabilities[offset] = true;
+    }
+    for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
+         offset++) {
+        if (capabilities[offset]) {
+            config[previous] = offset;
+            previous = offset + PCI_CAP_LIST_NEXT;
+        }
+    }
+    config[previous] = 0;
+}
+
 uint8_t pci_find_capability(PCIDevice *pdev, uint8_t cap_id)
 {
     return pci_find_capability_list(pdev, cap_id, NULL);
