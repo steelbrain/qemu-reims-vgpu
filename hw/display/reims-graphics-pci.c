@@ -63,9 +63,10 @@
  *    the request takes is held for nothing that waits. The BH runs in the
  *    main loop, so a long turn of the main loop holds the interrupt back,
  *    and the guest takes no completion meanwhile. route_doorbell applies
- *    its change under the BQL before it returns, and the BQL's holders wait
- *    for none of the library's threads: the release at QEMU's quit runs
- *    with it let go.
+ *    its change under the BQL before it returns. The BQL's holders wait for
+ *    a library thread inside it in the device's quiesce and its save alone,
+ *    for 5 s at most, which are then refused (docs/api.md section 5); the
+ *    release at QEMU's quit runs with the BQL let go.
  *
  * The device has the displays property's count of displays, 1 to
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
@@ -1431,7 +1432,8 @@ static bool reims_graphics_route_add(ReimsGraphicsPCIState *s, uint64_t route,
  * change before it returns, under the BQL, which it takes where its thread
  * does not hold it: once a route is dropped no write reaches its file, so a
  * queue made again over the same ring gets every write of its own. The BQL's
- * holders wait for none of the library's threads: the teardown at QEMU's quit
+ * holders wait for a thread inside this in the device's quiesce and its save
+ * alone, for 5 s at most, which are then refused.  The teardown at QEMU's quit
  * releases the device with the BQL let go, so a call waiting for it then takes
  * it, finds the routes closed (reims_graphics_routes_close) and returns, and
  * the vCPU holds no lock of ours around the register or page write, both
