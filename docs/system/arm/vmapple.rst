@@ -175,9 +175,7 @@ Input
 -----
 
 The machine gives the guest a USB keyboard and a USB pointing device,
-``usb-vmapple-tablet`` unless the machine's ``tablet`` property names another
-USB device: ``-M vmapple,tablet=usb-tablet`` gives it QEMU's usual USB
-tablet instead.
+``usb-vmapple-tablet``.
 
 ``usb-vmapple-tablet`` is the pointing device Virtualization.framework gives
 its macOS guests: an absolute pointer with three buttons, a wheel and a
@@ -190,6 +188,3 @@ none`` or the ``scroll`` events of ``input-send-event``, scroll the guest
 point by point, both ways, with the momentum the host gave the gesture. A
 wheel's notch scrolls a fixed 20 pixels there. Other guests see a HID mouse
 with an absolute pointer and two wheels.
-
-With ``usb-tablet``, macOS scrolls by whole wheel notches, which it
-accelerates, vertically only.
