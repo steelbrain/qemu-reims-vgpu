@@ -17,15 +17,16 @@
  *    a buffer with no memory behind it, a ring or a buffer in the device's own
  *    registers, a length past its slot, and a stop, a reset and the slot's
  *    power off in the middle of a transfer;
- *  - the wired card's link, down while the guest has this device started, and
- *    its address in place of the guest's own as a DHCP server sees it, with
- *    each frame that is to stay as it is;
+ *  - the wired card's link, down while the guest's own link is up and for 5 s
+ *    after it, and its address in place of the guest's own as a DHCP server
+ *    sees it, with each frame that is to stay as it is;
  *  - a host with no NetworkManager, whose guest finds no network.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/sockets.h"
+#include "qemu/timer.h"
 #include "libqtest.h"
 #include "libqos/pci.h"
 #include "libqos/pci-pc.h"
@@ -784,12 +785,53 @@ static void await_wired(QPCIDevice *card, QPCIBar bar, bool up)
     }
 }
 
+/* Whether that link stays as it is, over a time the device has to act in. */
+static void stays_wired(QPCIDevice *card, QPCIBar bar, bool up)
+{
+    int i;
+
+    for (i = 0; i < 50; i++) {
+        g_assert_cmpint(qpci_io_readw(card, bar, 20 + 6) & 1, ==, up);
+        g_usleep(1000);
+    }
+}
+
+static void station(Guest *g, const char *commands)
+{
+    qtest_qmp_assert_success(g->qts,
+        "{'execute': 'qom-set', 'arguments': {"
+        " 'path': '/machine/peripheral/wlan', 'property': 'x-station',"
+        " 'value': %s}}", commands);
+}
+
+/* Takes events until one of the link, which is up or not. */
+static void await_link(Guest *g, bool up)
+{
+    uint8_t record[RWL_EVENT_MAX];
+
+    do {
+        take(g, RWL_RING_EVENT, record, sizeof(record));
+    } while (ldl_le_p(record) != RWL_EVENT_LINK);
+    g_assert_cmpint(ldl_le_p(record + offsetof(RwlLink, up)), ==, up);
+}
+
+/* The guest's driver starts the device, and its Wi-Fi has the host's link. */
+static void online(Guest *g)
+{
+    uint32_t on = cpu_to_le32(1);
+
+    describe(g);
+    g_assert_cmpint(start(g), ==, RWL_STATUS_RUNNING);
+    request(g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
+    await_link(g, true);
+}
+
 static void test_wired(void)
 {
     static const uint8_t everyone[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     g_autofree char *args = NULL;
     uint8_t frame[DHCP_FRAME], want[DHCP_FRAME], got[SLOT_SIZE];
-    uint32_t len;
+    uint32_t on = cpu_to_le32(1), len;
     QPCIDevice *card;
     QPCIBar bar;
     int sv[2], i;
@@ -817,8 +859,30 @@ static void test_wired(void)
     qpci_device_enable(card);
     bar = qpci_iomap(card, 0, NULL);
     await_wired(card, bar, true);
+    /* A device started, and its Wi-Fi on, take nothing from the wired card. */
     describe(&g);
     g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    request(&g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
+    stays_wired(card, bar, true);
+    station(&g, "connect name=cafe");
+    await_link(&g, true);
+    await_wired(card, bar, false);
+    /* A link that is back within 5 s does not show on the wired card... */
+    station(&g, "disconnect");
+    await_link(&g, false);
+    qtest_clock_step(g.qts, 4900 * SCALE_MS);
+    stays_wired(card, bar, false);
+    station(&g, "connect name=cafe");
+    await_link(&g, true);
+    qtest_clock_step(g.qts, 60000 * SCALE_MS);
+    stays_wired(card, bar, false);
+    /* ...and the end of one that is not does. */
+    station(&g, "disconnect");
+    await_link(&g, false);
+    qtest_clock_step(g.qts, 5100 * SCALE_MS);
+    await_wired(card, bar, true);
+    station(&g, "connect name=cafe");
+    await_link(&g, true);
     await_wired(card, bar, false);
 
     /* A request names the wired card, and is the same in all else. */
@@ -886,19 +950,25 @@ static void test_wired(void)
         g_assert_cmpmem(got, len, frame, len);
     }
 
-    /* The wired card has its link again once the guest's Wi-Fi ends. */
+    /* A driver that stops, or starts anew with no link, frees it at once. */
     set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
     await_wired(card, bar, true);
+    online(&g);
+    await_wired(card, bar, false);
+    set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
     describe(&g);
     g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    await_wired(card, bar, true);
+    request(&g, RWL_REQUEST_POWER, 0, &on, sizeof(on));
+    await_link(&g, true);
     await_wired(card, bar, false);
     qtest_writel(g.qts, RING_AT(RWL_RING_REQUEST) +
-                 offsetof(RwlRingState, producer), SLOTS + 1);
+                 offsetof(RwlRingState, producer),
+                 g.next[RWL_RING_REQUEST] + SLOTS + 1);
     set_reg(&g, RWL_REG_DOORBELL, 1u << RWL_RING_REQUEST);
     await_status(&g, RWL_STATUS_REFUSED);
     await_wired(card, bar, true);
-    describe(&g);
-    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    online(&g);
     await_wired(card, bar, false);
     qtest_system_reset(g.qts);
     /* The reset unmapped its registers: it is found and mapped anew. */

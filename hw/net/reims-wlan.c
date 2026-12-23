@@ -30,16 +30,20 @@
  * them over. What one run of it does is bounded.
  *
  * The property `running` (qom-get) says whether the guest's driver has the
- * device started, which is when macOS has its Wi-Fi: until then the guest
- * needs another network card. `wired` names that card's netdev, whose link is
- * down while the guest's driver has this device started and up otherwise, so
- * that the guest uses one of the two at a time. The two are meant to be on one
- * hub, over one backend. So that the backend's forwards and the guest's
- * address stay as they are, the guest then has the wired card's address in the
- * backend's eyes where a DHCP server looks: its DHCP requests name the wired
- * card's hardware address as the client, and what comes back for that address
- * goes to the guest's own, which may be one macOS made up for the network.
- * Nothing else in a frame is changed, and without `wired` nothing is.
+ * device started, which is when macOS has its Wi-Fi: until then, and while it
+ * is on no network, the guest needs another network card. `wired` names that
+ * card's netdev, whose link is down while the guest's Wi-Fi link is up, so
+ * that the guest uses one of the two at a time and is never without one. It
+ * goes down as the guest is told of its link, and comes back 5 s after the
+ * guest is told that the link ended, so that one which soon comes back, or a
+ * change of network, does not show on the wired card; and at once where the
+ * guest's driver stops the device. The two are meant to be on one hub, over
+ * one backend. So that the backend's forwards and the guest's address stay as
+ * they are, the guest then has the wired card's address in the backend's eyes
+ * where a DHCP server looks: its DHCP requests name the wired card's hardware
+ * address as the client, and what comes back for that address goes to the
+ * guest's own, which may be one macOS made up for the network. Nothing else in
+ * a frame is changed, and without `wired` nothing is.
  *
  * `radio` says whose Wi-Fi the guest gets: network-manager is the host's, as
  * its NetworkManager has it. Where the library cannot have it as the VM
@@ -59,6 +63,7 @@
 #include "qemu/host-utils.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-net.h"
 #include "qom/object.h"
@@ -93,6 +98,9 @@ QEMU_BUILD_BUG_ON(RWL_WIRE_SIZES_VERSION != RWL_VERSION);
 
 /* The most slots of one ring that one run of the bottom half takes. */
 #define REIMS_WLAN_BUDGET 256
+
+/* How long the wired card's link stays down after the guest's own ended. */
+#define REIMS_WLAN_WIRED_BACK_MS 5000
 
 /* DHCP's ports, and where the client's address is from the UDP header on. */
 #define DHCP_SERVER_PORT 67
@@ -131,6 +139,8 @@ struct ReimsWlanState {
     /* The netdev of the wired card, whether this device has its link down... */
     char *wired;
     bool wired_down;
+    /* (which this ends, some time after the guest's own link did) */
+    QEMUTimer *wired_back;
     /* ...and then its address, where it has a card, and the guest's own. */
     bool as_wired;
     MACAddr wired_mac;
@@ -193,8 +203,10 @@ static void reims_wlan_drop_rings(ReimsWlanState *s, uint32_t status)
         return;
     }
     rvg_station_reset(s->station);
-    /* The wired card's link comes back from there. */
-    qemu_bh_schedule(s->work);
+    if (s->wired_down) {
+        /* At once, but never inside the guest's access. */
+        timer_mod(s->wired_back, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+    }
     s->sending = false;
     qemu_purge_queued_packets(qemu_get_queue(s->nic));
     if (s->holding) {
@@ -354,7 +366,7 @@ static void reims_wlan_sent(NetClientState *nc, ssize_t len)
     qemu_bh_schedule(s->work);
 }
 
-/* Has the wired card's link follow: down while the guest has its Wi-Fi. */
+/* Takes the wired card's link down, or up. */
 static void reims_wlan_set_wired(ReimsWlanState *s, bool down)
 {
     NetClientState *nc;
@@ -374,6 +386,28 @@ static void reims_wlan_set_wired(ReimsWlanState *s, bool down)
         s->guest_mac = s->conf.macaddr;
     }
     qmp_set_link(s->wired, !down, NULL);
+}
+
+static void reims_wlan_wired_back(void *opaque)
+{
+    reims_wlan_set_wired(opaque, false);
+}
+
+/* Has the wired card's link follow an event the guest is to be given next. */
+static void reims_wlan_follow_link(ReimsWlanState *s, const uint8_t *event,
+                                   size_t len)
+{
+    if (len < sizeof(RwlLink) ||
+        ldl_le_p(event + offsetof(RwlHeader, kind)) != RWL_EVENT_LINK) {
+        return;
+    }
+    if (ldl_le_p(event + offsetof(RwlLink, up))) {
+        timer_del(s->wired_back);
+        reims_wlan_set_wired(s, true);
+    } else if (s->wired_down) {
+        timer_mod(s->wired_back, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                                 REIMS_WLAN_WIRED_BACK_MS);
+    }
 }
 
 /*
@@ -539,6 +573,7 @@ static bool reims_wlan_give_events(ReimsWlanState *s, bool *more)
         if (!len) {
             break;
         }
+        reims_wlan_follow_link(s, event, len);
         if (!reims_wlan_fill(s, RWL_RING_EVENT, event, len)) {
             return false;
         }
@@ -577,7 +612,6 @@ static void reims_wlan_work(void *opaque)
     if (!runstate_is_running()) {
         return;
     }
-    reims_wlan_set_wired(s, reims_wlan_running(s));
     if (!reims_wlan_running(s)) {
         return;
     }
@@ -841,6 +875,7 @@ static void reims_wlan_exit(PCIDevice *dev)
     if (s->nic) {
         reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
         reims_wlan_set_wired(s, false);
+        g_clear_pointer(&s->wired_back, timer_free);
         qemu_del_nic(s->nic);
         s->nic = NULL;
     }
@@ -944,6 +979,7 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
                    TYPE_REIMS_WLAN);
         goto fail;
     }
+    s->wired_back = timer_new_ms(QEMU_CLOCK_VIRTUAL, reims_wlan_wired_back, s);
     s->nic = qemu_new_nic(&reims_wlan_net_info, &s->conf,
                           object_get_typename(OBJECT(s)), qdev->id,
                           &qdev->mem_reentrancy_guard, s);
