@@ -1346,8 +1346,8 @@ static void bt_control(XHCITest *x, BtControl *c, const uint8_t setup[8],
 
 /*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
- * HCI command goes in as a class request to the device, and its Command
- * Complete event ends the read that waits on the interrupt endpoint, each
+ * HCI command goes in as a class request to the device or the interface, by
+ * request 0 or macOS 11's and 12's 0xe0, and its Command Complete event ends the read that waits on the interrupt endpoint, each
  * event in a transfer of its own. The controller answers with the device's
  * address and refuses a vendor's command. With no synchronous data, a frame
  * of the isochronous endpoint ends empty and in its time.
@@ -1358,20 +1358,26 @@ static void test_xhci_reims_bt(void)
     /* interface 1's alternate setting 2: 17 bytes a frame */
     static const uint8_t set_interface[8] = { 0x01, 0x0b, 2, 0, 1 };
     static const struct {
+        uint8_t request[2]; /* bmRequestType, bRequest */
         uint8_t command[8];
         uint8_t command_len;
         uint8_t event[12];
         uint8_t event_len;
     } cases[] = {
         /* Reset */
-        { { 0x03, 0x0c, 0 }, 3,
+        { { 0x20, 0x00 }, { 0x03, 0x0c, 0 }, 3,
+          { 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 }, 6 },
+        /* Reset, as macOS 11 and as macOS 12 send it */
+        { { 0x20, 0xe0 }, { 0x03, 0x0c, 0 }, 3,
+          { 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 }, 6 },
+        { { 0x21, 0xe0 }, { 0x03, 0x0c, 0 }, 3,
           { 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 }, 6 },
         /* Read BD_ADDR */
-        { { 0x09, 0x10, 0 }, 3,
+        { { 0x21, 0x00 }, { 0x09, 0x10, 0 }, 3,
           { 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00,
             0x66, 0x55, 0x44, 0x33, 0x22, 0x00 }, 12 },
         /* a vendor's command: Unknown HCI Command */
-        { { 0x18, 0xfc, 2, 0xaa, 0xbb }, 5,
+        { { 0x20, 0x00 }, { 0x18, 0xfc, 2, 0xaa, 0xbb }, 5,
           { 0x0e, 0x04, 0x01, 0x18, 0xfc, 0x01 }, 6 },
     };
     const unsigned int size = 64, frame = 8;
@@ -1400,7 +1406,8 @@ static void test_xhci_reims_bt(void)
     g_assert_false(xhci_next_event(&x, NULL, NULL));
 
     for (i = 0; i < ARRAY_SIZE(cases); i++) {
-        const uint8_t setup[8] = { 0x20, [6] = cases[i].command_len };
+        const uint8_t setup[8] = { cases[i].request[0], cases[i].request[1],
+                                   [6] = cases[i].command_len };
         uint8_t got[12];
 
         bt_control(&x, &control, setup, cases[i].command,

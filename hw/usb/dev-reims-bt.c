@@ -63,9 +63,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBReimsBtState, USB_REIMS_BT)
 #define EP_ACL   2
 #define EP_SCO   3
 
-/* The request an HCI command comes as (volume 4, part B, 2.2.2). */
+/*
+ * The request an HCI command comes as (volume 4, part B, 2.2.2): a class
+ * request to the device or the interface. Its bRequest is 0 there, and 0xe0 as
+ * the USB transports of macOS 11 and 12 send it (measured).
+ */
 #define ClassDeviceOutRequest \
         ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE) << 8)
+#define REQ_COMMAND_OLD 0xe0
 
 /* The most of the controller's bytes this file holds for the guest. */
 #define WAITING_MAX (128 * KiB)
@@ -356,6 +361,8 @@ static void reims_bt_handle_control(USBDevice *dev, USBPacket *p, int request,
     switch (request) {
     case ClassDeviceOutRequest:
     case ClassInterfaceOutRequest:
+    case ClassDeviceOutRequest | REQ_COMMAND_OLD:
+    case ClassInterfaceOutRequest | REQ_COMMAND_OLD:
         /* An HCI command: its opcode, its length, then its parameters. */
         if (length < 3 || length != 3 + data[2]) {
             p->status = USB_RET_STALL;
