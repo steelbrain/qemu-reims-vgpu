@@ -2383,7 +2383,11 @@ static int handle_aiocb_discard(void *opaque)
         fpunchhole.fp_offset = aiocb->aio_offset;
         fpunchhole.fp_length = aiocb->aio_nbytes;
         if (fcntl(s->fd, F_PUNCHHOLE, &fpunchhole) == -1) {
-            ret = errno == ENODEV ? -ENOTSUP : -errno;
+            /*
+             * Each of these is a file system that has no holes, and no error
+             * of the guest's discard.
+             */
+            ret = errno == ENODEV || errno == ENOTTY ? -ENOTSUP : -errno;
         } else {
             ret = 0;
         }

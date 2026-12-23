@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# group: rw quick
+#
+# A discard that the host's file system refuses, because the range is not
+# aligned to its blocks or because it has no holes, is no error of the guest's.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+seq=$(basename "$0")
+echo "QA output created by $seq"
+
+status=1	# failure is the default!
+
+_cleanup()
+{
+    _cleanup_test_img
+}
+trap "_cleanup; exit \$status" 0 1 2 3 15
+
+# get standard environment, filters and checks
+. ../common.rc
+. ../common.filter
+
+_supported_fmt raw
+_supported_proto file
+_supported_os Linux Darwin
+_require_drivers blkdebug
+
+if [ "$IMGOPTSSYNTAX" = "true" ]; then
+    # The second part gives an image of its own by --image-opts.
+    _unsupported_fmt $IMGFMT
+fi
+
+_make_test_img 1M
+
+echo
+echo "== Ranges that are no whole blocks of the file system =="
+# macOS refuses to punch such a range out of a file (EINVAL). What the range
+# holds after it depends on the host; what lies beside it stays.
+$QEMU_IO -d unmap -c 'write -P 0x11 0 1M' \
+    -c 'discard 512 512' -c 'discard 4608 8k' \
+    -c 'read -P 0x11 0 512' -c 'read -P 0x11 1024 3584' \
+    -c 'read -P 0x11 12800 1035776' "$TEST_IMG" | _filter_qemu_io
+
+# refuse ERRNO: a discard that the file's own node answers with that error
+refuse()
+{
+    local n
+    n=$($PYTHON -c "import errno; print(errno.$1)")
+    "$QEMU_IO_PROG" -d unmap --image-opts -c 'discard 0 64k' \
+"driver=raw,file.driver=blkdebug,file.inject-error.0.event=none,\
+file.inject-error.0.iotype=discard,file.inject-error.0.errno=$n,\
+file.image.driver=file,file.image.filename=$TEST_IMG" 2>&1 | _filter_qemu_io
+}
+
+echo
+echo "== A file system without holes =="
+refuse ENOTSUP
+
+echo
+echo "== Any other error reaches the guest =="
+refuse EIO
+
+# success, all done
+echo "*** done"
+rm -f $seq.full
+status=0
