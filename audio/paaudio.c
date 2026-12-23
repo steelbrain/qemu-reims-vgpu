@@ -798,6 +798,16 @@ static void qpa_open_out(PAVoiceOut *p)
     pa_threaded_mainloop_unlock(c->mainloop);
 }
 
+static bool qpa_server(PAConnection *c)
+{
+    bool good;
+
+    pa_threaded_mainloop_lock(c->mainloop);
+    good = pa_context_get_state(c->context) == PA_CONTEXT_READY;
+    pa_threaded_mainloop_unlock(c->mainloop);
+    return good;
+}
+
 static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
 {
     AudioMixengBackend *amb = hw->s;
@@ -820,8 +830,9 @@ static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
 
     obt_as.fmt = pa_to_audfmt(pa->ss.format, &obt_as.big_endian);
 
+    /* A voice opened while the server is away gets its stream later. */
     qpa_open_out(pa);
-    if (!pa->stream) {
+    if (!pa->stream && qpa_server(apa->conn)) {
         return -1;
     }
 
@@ -1058,17 +1069,10 @@ static void qpa_open_in(PAVoiceIn *p)
 static void qpa_enable_in(HWVoiceIn *hw, bool enable)
 {
     PAVoiceIn *pa = (PAVoiceIn *) hw;
-    PAConnection *c = pa->g->conn;
-    bool ready;
 
     if (!enable) {
         qpa_close_in(pa);
-        return;
-    }
-    pa_threaded_mainloop_lock(c->mainloop);
-    ready = pa_context_get_state(c->context) == PA_CONTEXT_READY;
-    pa_threaded_mainloop_unlock(c->mainloop);
-    if (!pa->stream && ready) {
+    } else if (!pa->stream && qpa_server(pa->g->conn)) {
         qpa_open_in(pa);
     }
 }

@@ -877,7 +877,10 @@ qpw_stream_new(AudioPw *c, PWVoice *v, const char *stream_name,
     return 0;
 }
 
-/* The voice's stream, by the options of its direction. */
+/*
+ * The voice's stream, by the options of its direction. A voice opened while
+ * the daemon is away gets its stream once QEMU has connected again.
+ */
 static int
 qpw_voice_open(AudioPw *c, PWVoice *v)
 {
@@ -885,6 +888,12 @@ qpw_voice_open(AudioPw *c, PWVoice *v)
     AudiodevPipewirePerDirectionOptions *ppdo =
         v->playback ? dev->u.pipewire.out : dev->u.pipewire.in;
 
+    if (c->lost) {
+        qpw_reconnect(c);
+    }
+    if (c->lost) {
+        return 0;
+    }
     return qpw_stream_new(c, v, ppdo->stream_name ?: dev->id, ppdo->name,
                           v->playback ? SPA_DIRECTION_OUTPUT
                                       : SPA_DIRECTION_INPUT);
