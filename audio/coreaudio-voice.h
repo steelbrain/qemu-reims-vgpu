@@ -1,5 +1,5 @@
 /*
- * QEMU CoreAudio driver: a playback voice between QEMU and the Mac's device
+ * QEMU CoreAudio driver: a voice between QEMU and the Mac's device
  *
  * Apart from coreaudio.m, which builds only on macOS, so that
  * tests/unit/test-coreaudio-voice.c holds it on any host.
@@ -30,6 +30,14 @@
 /* The most frames a device takes at once that the ring makes room for. */
 #define COREAUDIO_CYCLE_MOST 8192
 
+/*
+ * How long a voice that records gets nothing before it gives silence for the
+ * time since its last sample. No device needs that long for its next samples;
+ * a device that starts does, and so does a person whom macOS asks whether
+ * QEMU may use the microphone.
+ */
+#define COREAUDIO_QUIET_NS (100 * SCALE_MS)
+
 typedef struct CoreaudioVoice CoreaudioVoice;
 
 /*
@@ -48,6 +56,8 @@ struct CoreaudioVoice {
     const CoreaudioDevice *dev;
     int freq;
     int channels;
+    /* It records. */
+    bool input;
     /* Bytes a frame; the frames held as latency; the ring's frames. */
     size_t frame_size, samples, size;
 
@@ -61,10 +71,13 @@ struct CoreaudioVoice {
     bool enabled, closed;
     /* There is no device, or it did not start. */
     bool absent;
-    /* The voice drops its audio, as many frames since @since_ns. */
+    /*
+     * The voice drops its audio, as many frames since @since_ns; one that
+     * records gave as many of silence.
+     */
     bool dropping;
     uint64_t dropped;
-    /* The device last took audio, or the voice was last enabled. */
+    /* The device last took or gave audio, or the voice was last enabled. */
     int64_t since_ns;
     /* The ring, and what it holds, in frames. */
     uint8_t *ring;
@@ -74,7 +87,7 @@ struct CoreaudioVoice {
     size_t cycle;
     AudioStartReserve reserve;
     int gap_us;
-    /* The guest's frames played, and when the first was, since a start. */
+    /* The frames played or recorded, and when the first was, since a start. */
     uint64_t played;
     int64_t first_ns;
 };
@@ -125,7 +138,8 @@ static inline void coreaudio_voice_settle(CoreaudioVoice *v, bool changed)
         v->dev->stop(v);
         v->running = false;
     }
-    if (v->open && (changed || closed)) {
+    /* A recording that ends lets go of the microphone. */
+    if (v->open && (changed || closed || (v->input && !enabled))) {
         v->dev->close(v);
         v->open = false;
     }
@@ -262,6 +276,76 @@ static inline void coreaudio_voice_play(CoreaudioVoice *v, void *out,
         to += n * v->frame_size;
         frames -= n;
     }
+}
+
+/*
+ * The device gives @frames of @data at @now, on a thread of its own. A ring
+ * that QEMU has not read keeps the newest.
+ */
+static inline void coreaudio_voice_record(CoreaudioVoice *v, const void *data,
+                                          size_t frames, int64_t now)
+{
+    const uint8_t *from = data;
+    size_t lost;
+
+    QEMU_LOCK_GUARD(&v->lock);
+    if (!v->enabled) {
+        return;
+    }
+    if (!v->played) {
+        v->first_ns = now;
+    }
+    v->played += frames;
+    v->since_ns = now;
+    v->dropped = 0;
+    if (frames > v->size) {
+        from += (frames - v->size) * v->frame_size;
+        frames = v->size;
+    }
+    lost = v->held + frames > v->size ? v->held + frames - v->size : 0;
+    v->pos = (v->pos + lost) % v->size;
+    v->held -= lost;
+    while (frames) {
+        size_t at = (v->pos + v->held) % v->size;
+        size_t n = MIN(frames, v->size - at);
+
+        memcpy(v->ring + at * v->frame_size, from, n * v->frame_size);
+        from += n * v->frame_size;
+        v->held += n;
+        frames -= n;
+    }
+}
+
+/*
+ * Read up to @frames at @now into @out: what the device gave, or silence at
+ * the voice's rate where it gives nothing. Returns how many there were.
+ */
+static inline size_t coreaudio_voice_read(CoreaudioVoice *v, void *out,
+                                          size_t frames, int64_t now)
+{
+    uint8_t *to = out;
+    size_t done = 0;
+
+    QEMU_LOCK_GUARD(&v->lock);
+    while (done < frames && v->held) {
+        size_t n = MIN(MIN(frames - done, v->held), v->size - v->pos);
+
+        memcpy(to, v->ring + v->pos * v->frame_size, n * v->frame_size);
+        v->pos = (v->pos + n) % v->size;
+        v->held -= n;
+        to += n * v->frame_size;
+        done += n;
+    }
+    if (done < frames && now - v->since_ns >= COREAUDIO_QUIET_NS) {
+        uint64_t due = muldiv64(now - v->since_ns, v->freq,
+                                NANOSECONDS_PER_SECOND);
+        size_t n = MIN(frames - done, due - MIN(due, v->dropped));
+
+        memset(to, 0, n * v->frame_size);
+        v->dropped += n;
+        done += n;
+    }
+    return done;
 }
 
 #endif /* AUDIO_COREAUDIO_VOICE_H */

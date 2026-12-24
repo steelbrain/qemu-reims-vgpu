@@ -14,6 +14,8 @@
     <string>A virtual machine's disk, or another file it uses, is there.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>A virtual machine uses this Mac's network, so it can also reach your local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>An app in a virtual machine records sound.</string>
     <key>NSNetworkVolumesUsageDescription</key>
     <string>A virtual machine's disk, or another file it uses, is there.</string>
     <key>NSRemovableVolumesUsageDescription</key>

@@ -1796,7 +1796,8 @@ endif
 
 coreaudio = not_found
 if not get_option('coreaudio').auto() or (host_os == 'darwin' and have_system)
-  coreaudio = dependency('appleframeworks', modules: ['CoreAudio', 'AudioToolbox'],
+  coreaudio = dependency('appleframeworks', modules: ['CoreAudio', 'AudioToolbox',
+                                                     'AVFoundation'],
                          required: get_option('coreaudio'))
 endif
 
@@ -4543,8 +4544,7 @@ foreach target : target_dirs
       # QEMU to compile all its shaders again.  It gives no name, so the
       # Dock's name for QEMU stays the executable's.  Its usage texts are what
       # macOS shows where it asks the user for the local network or for a
-      # folder a VM's disk is in.  There is none for the microphone, which
-      # macOS wants before a program opens it: coreaudio has no input voice.
+      # folder a VM's disk is in, or for the microphone.
       info_plist = files('pc-bios/qemu-Info.plist')
       exe_link_args += ['-Wl,-sectcreate,__TEXT,__info_plist,' +
                         meson.current_source_dir() / 'pc-bios/qemu-Info.plist']

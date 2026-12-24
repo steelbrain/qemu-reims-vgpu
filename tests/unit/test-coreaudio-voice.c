@@ -1,5 +1,5 @@
 /*
- * The CoreAudio driver's playback voice (audio/coreaudio-voice.h), which
+ * The CoreAudio driver's voices (audio/coreaudio-voice.h), which
  * audio/coreaudio.m builds with on macOS alone, held on any host: the queue
  * is the test's own calls of coreaudio_voice_settle(), and the Mac's audio
  * service the functions below.
@@ -345,6 +345,171 @@ static void test_next_sound(void)
     end(v);
 }
 
+static CoreaudioVoice *microphone(bool there)
+{
+    CoreaudioVoice *v = voice(there);
+
+    v->input = true;
+    return v;
+}
+
+/* The device records @frames, numbered on from @next. */
+static void speak(CoreaudioVoice *v, size_t frames, float *next)
+{
+    g_autofree float *in = g_new(float, 2 * frames);
+    size_t i;
+
+    for (i = 0; i < frames; i++) {
+        in[2 * i] = in[2 * i + 1] = ++*next;
+    }
+    coreaudio_voice_record(v, in, frames, mac.now);
+}
+
+/*
+ * QEMU's timer, which reads all there is, each time as much as its buffer
+ * takes. Returns the frames; those that are no silence go on from @heard.
+ */
+static size_t hear(CoreaudioVoice *v, float *heard, size_t *silent)
+{
+    float out[2 * SAMPLES];
+    size_t i, n, all = 0;
+
+    while ((n = coreaudio_voice_read(v, out, SAMPLES, mac.now))) {
+        for (i = 0; i < n; i++) {
+            g_assert_cmpfloat(out[2 * i], ==, out[2 * i + 1]);
+            if (out[2 * i] == 0) {
+                ++*silent;
+            } else {
+                g_assert_cmpfloat(out[2 * i], ==, ++*heard);
+            }
+        }
+        all += n;
+    }
+    return all;
+}
+
+/*
+ * The microphone is asked for once the guest records, and let go as it stops:
+ * a voice that is only there asks for nothing, so a VM's start raises no
+ * question of macOS's. Each frame is heard once and in order.
+ */
+static void test_records(void)
+{
+    CoreaudioVoice *v = microphone(true);
+    float said = 0, heard = 0;
+    size_t i, silent = 0;
+
+    coreaudio_voice_settle(v, false);
+    coreaudio_voice_settle(v, true);
+    mac.now += 60000 * MS;
+    assert_calls("");
+    enable(v, true);
+    assert_calls("open start ");
+    for (i = 0; i < 5000; i++) {
+        mac.now += 10 * MS;
+        speak(v, 480, &said);
+        if (i % 3) {
+            hear(v, &heard, &silent);
+        }
+    }
+    hear(v, &heard, &silent);
+    g_assert_cmpfloat(heard, ==, said);
+    g_assert_cmpuint(silent, ==, 0);
+    enable(v, false);
+    assert_calls("stop close ");
+    /* What comes late is not the next recording's. */
+    speak(v, 480, &said);
+    heard = said;
+    enable(v, true);
+    assert_calls("open start ");
+    speak(v, 480, &said);
+    hear(v, &heard, &silent);
+    g_assert_cmpfloat(heard, ==, said);
+    end(v);
+    assert_calls("stop close ");
+}
+
+/* While nobody answers macOS's question, the guest records silence. */
+static void wait_for_answer(CoreaudioVoice *v)
+{
+    float heard = 0;
+    size_t i, all = 0, silent = 0;
+
+    for (i = 0; i < 1000; i++) {
+        mac.now += 10 * MS;
+        all += hear(v, &heard, &silent);
+    }
+    g_assert_cmpuint(all, ==, 10 * FREQ);
+    g_assert_cmpuint(silent, ==, all);
+}
+
+static void test_question(void)
+{
+    CoreaudioVoice *v = microphone(true);
+    float said = 0, heard = 0;
+    size_t silent = 0;
+
+    mac.held = "open ";
+    mac.meanwhile = wait_for_answer;
+    enable(v, true);
+    assert_calls("open start ");
+    mac.now += 10 * MS;
+    speak(v, 480, &said);
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, 480);
+    g_assert_cmpfloat(heard, ==, 480);
+    end(v);
+}
+
+/*
+ * With no microphone, or one that goes, the guest records silence at the
+ * voice's rate, and what the next one gives from when it comes.
+ */
+static void test_no_microphone(void)
+{
+    CoreaudioVoice *v = microphone(false);
+    float said = 0, heard = 0;
+    size_t silent = 0;
+
+    enable(v, true);
+    assert_calls("open ");
+    mac.now += 1000 * MS;
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, FREQ);
+    mac.there = true;
+    coreaudio_voice_settle(v, true);
+    assert_calls("open start ");
+    speak(v, 480, &said);
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, 480);
+    /* A pause that a device's own blocks explain is not filled. */
+    mac.now += 90 * MS;
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, 0);
+    mac.there = false;
+    coreaudio_voice_settle(v, true);
+    assert_calls("stop close open ");
+    mac.now += 910 * MS;
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, FREQ);
+    g_assert_cmpfloat(heard, ==, 480);
+    end(v);
+    assert_calls("");
+}
+
+/* QEMU away for a second: the newest is kept, and in order. */
+static void test_unread(void)
+{
+    CoreaudioVoice *v = microphone(true);
+    float said = 0, heard;
+    size_t i, silent = 0;
+
+    enable(v, true);
+    for (i = 0; i < 100; i++) {
+        mac.now += 10 * MS;
+        speak(v, 480, &said);
+    }
+    heard = said - v->size;
+    g_assert_cmpuint(hear(v, &heard, &silent), ==, v->size);
+    g_assert_cmpfloat(heard, ==, said);
+    end(v);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -359,5 +524,9 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/coreaudio-voice/stuck-close", test_stuck_close);
     g_test_add_func("/audio/coreaudio-voice/change", test_change);
     g_test_add_func("/audio/coreaudio-voice/next-sound", test_next_sound);
+    g_test_add_func("/audio/coreaudio-voice/records", test_records);
+    g_test_add_func("/audio/coreaudio-voice/question", test_question);
+    g_test_add_func("/audio/coreaudio-voice/no-microphone", test_no_microphone);
+    g_test_add_func("/audio/coreaudio-voice/unread", test_unread);
     return g_test_run();
 }
