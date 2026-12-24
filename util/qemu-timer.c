@@ -36,7 +36,7 @@
 #include <pthread.h>
 #endif
 
-#ifdef CONFIG_PPOLL
+#if defined(CONFIG_PPOLL) || defined(CONFIG_DARWIN)
 #include <poll.h>
 #endif
 
@@ -342,6 +342,24 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         ts.tv_nsec = timeout % 1000000000LL;
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
     }
+#elif defined(CONFIG_DARWIN)
+    /*
+     * GLib's g_poll() is select() on macOS, which may end a wait late, to
+     * join it with other timers: a wait of 10 ms took up to 90 ms for a
+     * program that launchd started, and takes over 100 ms in a background
+     * one. poll() ends it on time. It knows some devices, such as /dev/null,
+     * as no descriptor at all, and those are select()'s.
+     */
+    int ms = qemu_timeout_ns_to_ms(timeout);
+    int ret = poll((struct pollfd *)fds, nfds, ms);
+    guint i;
+
+    for (i = 0; ret > 0 && i < nfds; i++) {
+        if (fds[i].revents & G_IO_NVAL) {
+            return g_poll(fds, nfds, ms);
+        }
+    }
+    return ret;
 #else
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif

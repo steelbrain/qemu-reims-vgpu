@@ -84,6 +84,11 @@ if host_os == 'darwin'
   tests += {'test-thread-stack': []}
 endif
 
+# util/qemu-timer.c waits with poll() rather than GLib's g_poll() on macOS
+if host_os == 'darwin'
+  tests += {'test-poll-darwin': []}
+endif
+
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],
