@@ -360,7 +360,11 @@ static size_t qpa_buffer_get_free(HWVoiceOut *hw)
     CHECK_SUCCESS_GOTO(c, l != (size_t) -1, unlock_and_fail,
                        "pa_stream_writable_size failed");
     ba = pa_stream_get_buffer_attr(p->stream);
-    most = ba ? ba->tlength : 0;
+    /*
+     * A server whose buffer ran out may not have asked for all of it yet:
+     * what is missing from its asking is no sound it holds.
+     */
+    most = ba && !p->dry ? ba->tlength : 0;
 
 unlock:
     pa_threaded_mainloop_unlock(c->mainloop);
