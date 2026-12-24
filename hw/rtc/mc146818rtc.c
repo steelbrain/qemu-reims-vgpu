@@ -183,8 +183,13 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
         next_periodic_clock = muldiv64(s->next_periodic_time,
                                 RTC_CLOCK_RATE, NANOSECONDS_PER_SECOND);
         last_periodic_clock = next_periodic_clock - old_period;
-        lost_clock = cur_clock - last_periodic_clock;
-        assert(lost_clock >= 0);
+        /*
+         * The last interrupt is not always behind: a period written while PF
+         * is set and PIE is clear leaves next_periodic_time at the old
+         * period's tick, and the host's clock can be set back. The new period
+         * then begins now.
+         */
+        lost_clock = MAX(cur_clock - last_periodic_clock, 0);
     }
 
     /*

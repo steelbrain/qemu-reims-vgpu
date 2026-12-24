@@ -725,6 +725,44 @@ static void periodic_interrupt(void)
 }
 
 /*
+ * With PF set, the period a guest writes while the periodic interrupt is off
+ * holds from when it turns the interrupt on, whatever the period before.
+ */
+static void periodic_shorter_while_off(void)
+{
+    static const uint8_t between[] = { RTC_PERIOD_CODE2, 0 };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(between); i++) {
+        uint8_t b = cmos_read(RTC_REG_B) & ~(REG_B_PIE | REG_B_AIE | REG_B_UIE);
+        int64_t start, tick;
+
+        cmos_write(RTC_REG_B, b);
+        cmos_write(RTC_REG_A, RTC_PERIOD_CODE2);
+        cmos_read(RTC_REG_C);
+        /* A period and more: PF is set again, and nothing reads it. */
+        clock_step(NANOSECONDS_PER_SECOND);
+
+        /* The tick that is due comes, and the next is half a second ahead. */
+        cmos_write(RTC_REG_B, b | REG_B_PIE);
+        clock_step(NANOSECONDS_PER_SECOND / 1000);
+        cmos_write(RTC_REG_A, between[i]);
+        cmos_write(RTC_REG_B, b);
+        cmos_write(RTC_REG_A, 3);
+        cmos_write(RTC_REG_B, b | REG_B_PIE);
+
+        cmos_read(RTC_REG_C);
+        start = clock_step(0);
+        do {
+            tick = clock_step_next();
+        } while (!(cmos_read(RTC_REG_C) & REG_C_PF));
+        g_assert_cmpint(tick - start, <=,
+                        periodic_clock_to_ns(periodic_period_to_clock(3)) + 1);
+    }
+    cmos_write(RTC_REG_B, cmos_read(RTC_REG_B) & ~REG_B_PIE);
+}
+
+/*
  * On the host's clock, the guest's seconds begin with the host's: whenever a
  * guest reads the seconds, they are those the host's clock shows.
  */
@@ -818,6 +856,8 @@ int main(int argc, char **argv)
     qtest_add_func("/rtc/misc/fuzz-registers", fuzz_registers);
     qtest_add_func("/rtc/periodic/timer", periodic_timer);
     qtest_add_func("/rtc/periodic/interrupt", periodic_interrupt);
+    qtest_add_func("/rtc/periodic/shorter-while-off",
+                   periodic_shorter_while_off);
     qtest_add_func("/rtc/check-time/host-second", host_second);
     qtest_add_func("/rtc/update/write-running", write_running);
 
