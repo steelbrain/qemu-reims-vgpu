@@ -530,6 +530,53 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'data, and the closed image leaked nothing',
             log_entries=len(entries))
 
+    def test_compressed_clusters_freed(self):
+        # QEMU holds 256 replaced compressed clusters at most. One more flushes
+        # the L2 tables, and then the next write takes the host cluster that
+        # they shared.
+        lo, count = 16, 256
+        old = [(lo * CLUSTER, count * CLUSTER), ((lo + count) * CLUSTER,
+                                                 CLUSTER)]
+        for at, length in old:
+            qemu_io('-f', 'qcow2', '-c', f'write -c -P {OLD} {at} {length}',
+                    img)
+
+        def host(cluster):
+            return (l2_entry(img, cluster) & ((1 << 54) - 1)) // CLUSTER
+
+        shared = {host(lo + i) for i in range(count)}
+        self.assertEqual(len(shared), 1, shared)
+        self.assertNotIn(host(lo + count), shared)
+        shutil.copyfile(img, base)
+        self.run_io(f'discard {old[0][0]} {old[0][1]}',
+                    f'write -P {NEW} {old[1][0]} {CLUSTER}',
+                    f'write -P {NEW2} {8 * CLUSTER} {CLUSTER}', 'flush',
+                    qcow2_opts='discard=unmap,discard-no-unref=on')
+        self.assertIn(host(8), shared)
+        entries = read_log(log)
+        with open(base, 'rb') as f:
+            base_bytes = f.read()
+        allowed = [(*old[0], (OLD, 0)), (*old[1], (OLD, NEW)),
+                   (8 * CLUSTER, CLUSTER, (0, NEW2))]
+        for i in range(len(entries)):
+            try:
+                data = guest_bytes(build(base_bytes, entries, range(i + 1)))
+            except subprocess.CalledProcessError as e:
+                self.fail(f'killed after log entry {i}: {e.output}')
+            for at, length, values in allowed:
+                got = set(data[at:at + length])
+                self.assertTrue(got <= set(values),
+                                f'killed after log entry {i}: guest bytes '
+                                f'{sorted(got)[:4]} at {at}, '
+                                f'allowed {sorted(values)}')
+        res = qemu_img_check('-f', 'qcow2', img)
+        self.assertEqual(res.get('corruptions', 0), 0, res)
+        self.assertEqual(res.get('leaks', 0), 0, res)
+        say('compressed_clusters_freed',
+            'the 257th replaced compressed cluster freed the 256 before it, '
+            'and the next write took their host cluster; each kill read old '
+            'or new data', log_entries=len(entries))
+
     def inject(self, event, iotype, cmds, expect, target, rounds, writes):
         """Fails, once, the request blkdebug's rule names, checks that it
         failed, and returns the evidence: qemu-io's exit status after its
