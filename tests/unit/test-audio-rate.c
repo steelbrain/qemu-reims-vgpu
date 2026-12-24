@@ -13,8 +13,24 @@
 #include "qemu/bswap.h"
 #include "audio/audio_int.h"
 
+/*
+ * The engine's samples and volumes: a sample at full scale, a volume of 1, and
+ * a quarter of full scale as it leaves a voice of 16 bits. They are floats in
+ * a build with CoreAudio, whose 16 bits are of 32767.5 and cut short, and
+ * integers in any other (audio/mixeng.h).
+ */
+#ifdef FLOAT_MIXENG
+#define FULL_SCALE 1.0
+#define FULL_VOLUME 1.0
+#define QUARTER_S16 8191
+#else
+#define FULL_SCALE 2147483648.0
+#define FULL_VOLUME 4294967296.0
+#define QUARTER_S16 8192
+#endif
+
 #define TONE_HZ 997.0
-#define AMPLITUDE 1073741824.0  /* half of a 32-bit sample's range */
+#define AMPLITUDE (FULL_SCALE / 2)
 /* The input frames the converter's filter spans, and those it delays by. */
 #define TAPS 64
 #define DELAY 31
@@ -355,7 +371,7 @@ static void test_over_full_scale(void)
     mixeng_clip[1][1][0][1](cut, mix, frames);
     g_assert_cmpint(cut[4], ==, INT16_MAX);
     g_assert_cmpint(cut[5], ==, INT16_MIN);
-    g_assert_cmpint(cut[1], ==, 8192);
+    g_assert_cmpint(cut[1], ==, QUARTER_S16);
     st_rate_stop(rate);
 
     /* A tone 3.5 dB over full scale, converted. */
@@ -368,7 +384,7 @@ static void test_over_full_scale(void)
     rate = st_rate_start(48000, 44100);
     st_rate_flow(rate, high, made, &isamp, &osamp);
     for (i = 0; i < osamp; i++) {
-        top = MAX(top, made[i].l / 2147483648.0);
+        top = MAX(top, made[i].l / FULL_SCALE);
     }
     g_assert_cmpfloat(top, >, 1.499);
     g_assert_cmpfloat(top, <, 1.501);
@@ -461,8 +477,8 @@ static void test_loud_steps(void)
             for (r = 0; r < ARRAY_SIZE(outrate); r++) {
                 for (i = 0; i < ARRAY_SIZE(loud); i++) {
                     struct mixeng_volume vol = {
-                        .l = volume[v] * 4294967296.0,
-                        .r = volume[v] * 4294967296.0,
+                        .l = volume[v] * FULL_VOLUME,
+                        .r = volume[v] * FULL_VOLUME,
                     };
                     struct st_sample mix[256] = { };
                     double want = loud[i] * volume[v] * voices[n];
@@ -510,9 +526,8 @@ static void test_any_float(void)
         1e3f, -1e3f, 1e9f, -1e9f, 1e30f, -1e30f, FLT_MAX, -FLT_MAX,
         INFINITY, -INFINITY,
     };
-    struct mixeng_volume vol = { .l = 1ULL << 32, .r = 1ULL << 32 };
+    struct mixeng_volume vol = { .l = FULL_VOLUME, .r = FULL_VOLUME };
     struct st_sample s;
-    float none = NAN;
     int16_t cut[2];
     size_t i;
 
@@ -525,8 +540,11 @@ static void test_any_float(void)
         g_assert_cmpint(cut[0], ==, in[i] > 0 ? INT16_MAX : INT16_MIN);
         g_assert_cmpint(cut[1], ==, in[i] > 0 ? INT16_MAX : INT16_MIN);
     }
-    mixeng_conv_float[0][0](&s, &none, 1);
+#ifndef FLOAT_MIXENG
+    /* What is no number is silence; the float engine hands it on as it is. */
+    mixeng_conv_float[0][0](&s, &(float){ NAN }, 1);
     g_assert_cmpint(s.l, ==, 0);
+#endif
 }
 
 /*
@@ -549,7 +567,7 @@ static double dsound_path(double db, double volume, bool f32, double *cut_db)
     g_autofree struct st_sample *mix = g_new(struct st_sample, 2 * period);
     g_autofree float *out = g_new(float, 4 * period);
     struct mixeng_volume vol = {
-        .l = volume * 4294967296.0, .r = volume * 4294967296.0,
+        .l = volume * FULL_VOLUME, .r = volume * FULL_VOLUME,
     };
     double peak = 0, pos = 0, inc = 1, sig = 0, err = 0, cuts = 0, v;
     void *rate;
