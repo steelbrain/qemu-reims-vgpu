@@ -3476,13 +3476,20 @@ bdrv_register_buf_rollback(BlockDriverState *bs, void *host, size_t size,
     }
 }
 
+/*
+ * Both this and bdrv_unregister_buf() may run in a coroutine of the main loop,
+ * where GRAPH_RDLOCK_GUARD_MAINLOOP() asserts: a device that maps RAM as its
+ * state is loaded gets here from the incoming migration's coroutine, through
+ * the RAM block notifiers. Neither function yields, and only the main thread
+ * changes the graph, so it stays as it is from their start to their end.
+ */
 bool bdrv_register_buf(BlockDriverState *bs, void *host, size_t size,
                        Error **errp)
 {
     BdrvChild *child;
 
     GLOBAL_STATE_CODE();
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    assume_graph_lock();
 
     if (bs->drv && bs->drv->bdrv_register_buf) {
         if (!bs->drv->bdrv_register_buf(bs, host, size, errp)) {
@@ -3503,7 +3510,7 @@ void bdrv_unregister_buf(BlockDriverState *bs, void *host, size_t size)
     BdrvChild *child;
 
     GLOBAL_STATE_CODE();
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    assume_graph_lock();
 
     if (bs->drv && bs->drv->bdrv_unregister_buf) {
         bs->drv->bdrv_unregister_buf(bs, host, size);
