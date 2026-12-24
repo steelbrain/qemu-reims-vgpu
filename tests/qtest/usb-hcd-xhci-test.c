@@ -62,6 +62,7 @@
 #define TRB_TR_SIA              (1U << 31)
 #define TRB_TR_DIR_IN           (1 << 16)
 #define TRB_TR_TRT_OUT          (2 << 16)
+#define TRB_TR_TRT_IN           (3 << 16)
 #define TRB_TR_FRAMEID(f)       ((f) << 20)
 #define TRB_TYPE(t)             ((t) << 10)
 #define TRB_GET_TYPE(control)   (((control) >> 10) & 0x3f)
@@ -1395,6 +1396,113 @@ static unsigned int bt_command(XHCITest *x, BtControl *c,
     return got;
 }
 
+/* A control request that reads: the bytes the device gave */
+static unsigned int xhci_control_in(XHCITest *x, BtControl *c,
+                                    const uint8_t setup[8], uint8_t *data,
+                                    unsigned int len)
+{
+    uint64_t buf = xhci_alloc_page(x);
+    uint32_t status;
+
+    xhci_write_trb(x, c->ring + 16 * c->trb++, ldq_le_p(setup), 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_TRT_IN | TRB_TR_IDT | TRB_C);
+    xhci_write_trb(x, c->ring + 16 * c->trb++, buf, len,
+                   TRB_TYPE(TR_DATA) | TRB_TR_DIR_IN | TRB_TR_IOC | TRB_C);
+    xhci_write_trb(x, c->ring + 16 * c->trb++, 0, 0,
+                   TRB_TYPE(TR_STATUS) | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
+    len -= TRB_GET_PARAM(status);
+    qtest_memread(x->qts, buf, data, len);
+    return len;
+}
+
+/* A HID report descriptor's Logical item, signed (HID 1.11, 6.2.2.7) */
+static int32_t hid_item_signed(const uint8_t *data, unsigned int size)
+{
+    switch (size) {
+    case 0:
+        return 0;
+    case 1:
+        return (int8_t)data[0];
+    case 2:
+        return (int16_t)lduw_le_p(data);
+    default:
+        return ldl_le_p(data);
+    }
+}
+
+/*
+ * The keyboard's report descriptor lets a key be any usage it names: read as
+ * HID says, the key array's Logical Maximum is its Usage Maximum. macOS drops
+ * the usages from 0x80 on, volume, Yen and Kana among them, where it is -1.
+ */
+static void test_xhci_kbd_report_descriptor(void)
+{
+    /* GET_DESCRIPTOR: the configuration's, then the interface's HID report's */
+    static const uint8_t get_config[8] = { 0x80, 0x06, 0, 0x02, 0, 0, 0, 1 };
+    static const uint8_t get_report[8] = { 0x81, 0x06, 0, 0x22, 0, 0, 0, 1 };
+    uint8_t config[256], report[256];
+    unsigned int config_len, report_len, hid_len = 0, i, size;
+    int32_t logical_min = 0, logical_max = 0;
+    uint32_t usage_page = 0, usage_max = 0;
+    BtControl control = { 0 };
+    bool keys = false;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-kbd");
+    control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    config_len = xhci_control_in(&x, &control, get_config, config,
+                                 sizeof(config));
+    report_len = xhci_control_in(&x, &control, get_report, report,
+                                 sizeof(report));
+
+    /* a guest reads as much as the HID descriptor says there is */
+    for (i = 0; i + 9 <= config_len && config[i]; i += config[i]) {
+        if (config[i + 1] == 0x21) {
+            hid_len = lduw_le_p(&config[i + 7]);
+        }
+    }
+    g_assert_cmpuint(hid_len, ==, report_len);
+
+    for (i = 0; i < report_len; i += 1 + size) {
+        const uint8_t *item = &report[i];
+
+        size = (item[0] & 3) == 3 ? 4 : item[0] & 3;
+        g_assert_cmpuint(i + size, <, report_len);
+        switch (item[0] & ~3) {
+        case 0x04: /* Usage Page */
+            usage_page = item[1];
+            break;
+        case 0x14: /* Logical Minimum */
+            logical_min = hid_item_signed(item + 1, size);
+            break;
+        case 0x24: /* Logical Maximum */
+            logical_max = hid_item_signed(item + 1, size);
+            break;
+        case 0x28: /* Usage Maximum */
+            usage_max = item[1];
+            break;
+        case 0x80: /* Input */
+            if (usage_page == 0x07 && !(item[1] & 3)) { /* a data array */
+                keys = true;
+                g_assert_cmpint(logical_min, ==, 0);
+                g_assert_cmpuint(usage_max, ==, 0xff);
+                g_assert_cmpint(logical_max, ==, usage_max);
+            }
+            break;
+        }
+    }
+    g_assert_true(keys);
+
+    xhci_test_end(&x);
+}
+
 /*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
@@ -1924,6 +2032,8 @@ int main(int argc, char **argv)
                    test_xhci_command_completion_fields);
     qtest_add_func("/xhci/pci/tablet/events-between-reads",
                    test_xhci_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/kbd/report-descriptor",
+                   test_xhci_kbd_report_descriptor);
     qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
     qtest_add_func("/xhci/pci/reims-bt/host-address",
                    test_xhci_reims_bt_host_address);
