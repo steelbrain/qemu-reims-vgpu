@@ -71,6 +71,10 @@
  * listens at the UNIX socket it names, or a harness's made-up air there.
  * Without it the device offers none (RWL_REG_FEATURES).
  *
+ * The guest's driver says once a boot how it stands with its macOS
+ * (RWL_REG_DRIVER), started or not. That goes to the log, by the library, and
+ * nothing here goes by it.
+ *
  * The device is not migratable.
  */
 
@@ -206,6 +210,8 @@ struct ReimsWlanState {
     char *awdl_socket;
     /* What its registers of HT and VHT abilities read, from the first on. */
     uint8_t awdl_abilities[RWL_REG_AWDL_VHT + 12 - RWL_REG_AWDL_HT];
+    /* The word of the guest's driver, 0 until its first one after a reset. */
+    uint32_t driver;
     /* A frame of the guest's waits in the netdev, which takes no other. */
     bool sending;
     /* The netdev holds frames back until the guest has room for them. */
@@ -1050,6 +1056,8 @@ static uint64_t reims_wlan_read(void *opaque, hwaddr addr, unsigned size)
         return s->awdl_air ? rvg_awdl_channels(s->awdl_air) : 0;
     case RWL_REG_AWDL_HT ... RWL_REG_AWDL_VHT + 8:
         return ldl_le_p(s->awdl_abilities + (addr - RWL_REG_AWDL_HT));
+    case RWL_REG_DRIVER:
+        return s->driver;
     default:
         return 0;
     }
@@ -1088,6 +1096,13 @@ static void reims_wlan_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case RWL_REG_LINK:
         reims_wlan_link(s, value == 1);
+        break;
+    case RWL_REG_DRIVER:
+        /* One word a boot, so that a guest cannot fill the log. */
+        if (!s->driver && value) {
+            s->driver = value;
+            rvg_station_driver(s->station, s->driver);
+        }
         break;
     default:
         break;
@@ -1337,6 +1352,7 @@ static void reims_wlan_reset(Object *obj, ResetType type)
     reims_wlan_drop_awdl(s, RWL_STATUS_STOPPED);
     s->wifi.config_lo = s->wifi.config_hi = 0;
     s->awdl.config_lo = s->awdl.config_hi = 0;
+    s->driver = 0;
 }
 
 static const VMStateDescription vmstate_reims_wlan = {

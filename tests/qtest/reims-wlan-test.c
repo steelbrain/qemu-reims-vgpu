@@ -267,6 +267,41 @@ static void test_registers(void)
     guest_close(&g);
 }
 
+/*
+ * The driver's word, once a boot: it is told with the device stopped, the
+ * first one stays, whatever it is, and a reset of the machine clears it.
+ */
+static void test_driver(void)
+{
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
+    set_reg(&g, RWL_REG_DRIVER, 0);
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
+    set_reg(&g, RWL_REG_DRIVER, RWL_DRIVER_SAME_TYPES);
+    set_reg(&g, RWL_REG_DRIVER, RWL_DRIVER_STARTS);
+    set_reg(&g, RWL_REG_DRIVER, 0);
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, RWL_DRIVER_SAME_TYPES);
+    /* It has nothing to do with whether the device runs. */
+    g_assert_cmpint(reg(&g, RWL_REG_STATUS), ==, RWL_STATUS_STOPPED);
+    g_assert_false(running(&g));
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, RWL_DRIVER_SAME_TYPES);
+
+    qtest_system_reset(g.qts);
+    qpci_device_enable(g.dev);
+    g.bar = qpci_iomap(g.dev, 0, NULL);
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
+    set_reg(&g, RWL_REG_DRIVER, 0xffffffff);
+    g_assert_cmphex(reg(&g, RWL_REG_DRIVER), ==, 0xffffffff);
+    guest_close(&g);
+}
+
 static void test_refusals(void)
 {
     static const struct {
@@ -1310,6 +1345,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/reims-wlan/registers", test_registers);
+    qtest_add_func("/reims-wlan/driver", test_driver);
     qtest_add_func("/reims-wlan/refusals", test_refusals);
     qtest_add_func("/reims-wlan/requests", test_requests);
     qtest_add_func("/reims-wlan/indices", test_indices);
