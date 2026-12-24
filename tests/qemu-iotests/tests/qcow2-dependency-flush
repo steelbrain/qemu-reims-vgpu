@@ -476,6 +476,15 @@ class TestDependencyFlush(iotests.QMPTestCase):
             covered=covered)
 
     def test_compressed_clusters_replaced(self):
+        self.replace_compressed('compressed_clusters_replaced')
+
+    def test_compressed_clusters_replaced_lazily(self):
+        # With lazy refcounts the L2 table waits for no refcount, and the next
+        # start of a killed image counts its clusters again.
+        self.replace_compressed('compressed_clusters_replaced_lazily',
+                                'lazy-refcounts=on')
+
+    def replace_compressed(self, case, lazy=''):
         # Four compressed clusters share a host cluster. Once each is written,
         # discarded or zeroed, that one is free, but the L2 table on the disk
         # still refers to it: the next write may not land in it. A kill leaves
@@ -494,37 +503,52 @@ class TestDependencyFlush(iotests.QMPTestCase):
                     f'write -P {NEW} {old[3]} {CLUSTER}',
                     f'write -P {NEW2} {8 * CLUSTER} {CLUSTER}', 'flush',
                     f'write -P {NEW2} {9 * CLUSTER} {CLUSTER}', 'flush',
-                    qcow2_opts='discard=unmap,discard-no-unref=on')
+                    qcow2_opts=','.join(o for o in (
+                        'discard=unmap,discard-no-unref=on', lazy) if o))
         entries = read_log(log)
         with open(base, 'rb') as f:
             base_bytes = f.read()
         allowed = [(old[0], (OLD, NEW)), (old[1], (OLD, 0)),
                    (old[2], (OLD, 0)), (old[3], (OLD, NEW)),
                    (8 * CLUSTER, (0, NEW2)), (9 * CLUSTER, (0, NEW2))]
+        dirty = 0
         for i in range(len(entries)):
+            killed = build(base_bytes, entries, range(i + 1))
             try:
-                data = guest_bytes(build(base_bytes, entries, range(i + 1)))
+                reads = [guest_bytes(killed)]
+                # Bit 0 of the incompatible features: not closed
+                if killed[79] & 1:
+                    dirty += 1
+                    qemu_io('-f', 'qcow2', '-c', 'flush', recon)
+                    res = qemu_img_check('-f', 'qcow2', recon)
+                    self.assertEqual(res.get('corruptions', 0), 0, res)
+                    self.assertEqual(res.get('leaks', 0), 0, res)
+                    with open(recon, 'rb') as f:
+                        reads.append(guest_bytes(f.read()))
             except subprocess.CalledProcessError as e:
                 self.fail(f'killed after log entry {i}: {e.output}')
-            for at, values in allowed:
-                got = set(data[at:at + CLUSTER])
-                self.assertTrue(got <= set(values),
-                                f'killed after log entry {i}: guest bytes '
-                                f'{sorted(got)[:4]} at {at}, '
-                                f'allowed {sorted(values)}')
+            for data in reads:
+                for at, values in allowed:
+                    got = set(data[at:at + CLUSTER])
+                    self.assertTrue(got <= set(values),
+                                    f'killed after log entry {i}: guest bytes '
+                                    f'{sorted(got)[:4]} at {at}, '
+                                    f'allowed {sorted(values)}')
+        self.assertEqual(dirty > 0, bool(lazy))
         # Closed, and closed after a reopen read only, which can write no
         # refcount later.
         again = os.path.join(iotests.test_dir, 'dep-again.qcow2')
         shutil.copyfile(base, again)
-        qemu_io('-f', 'qcow2', '-c',
-                f'write -P {NEW} {old[0]} {4 * CLUSTER}', '-c', 'reopen -r',
-                again)
+        qemu_io('-c', f'write -P {NEW} {old[0]} {4 * CLUSTER}',
+                '-c', 'reopen -r', '--image-opts',
+                ','.join(o for o in ('driver=qcow2', lazy,
+                                     f'file.filename={again}') if o))
         for path in (img, again):
             res = qemu_img_check('-f', 'qcow2', path)
             self.assertEqual(res.get('corruptions', 0), 0, res)
             self.assertEqual(res.get('leaks', 0), 0, res)
         os.remove(again)
-        say('compressed_clusters_replaced',
+        say(case,
             'no write landed in the host cluster of replaced compressed ones '
             'before the L2 table was on the disk; each kill read old or new '
             'data, and the closed image leaked nothing',
