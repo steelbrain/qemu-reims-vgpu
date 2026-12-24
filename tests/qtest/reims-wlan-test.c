@@ -1077,7 +1077,7 @@ static void test_wired(void)
     qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, false);
     /* ...and the end of one that is not does, once macOS says so. */
-    station(&g, "disconnect");
+    station(&g, "lose");
     await_link(&g, false);
     qtest_clock_step(g.qts, 60000LL * SCALE_MS);
     stays_wired(card, bar, false);
