@@ -69,6 +69,7 @@
 
 static void rtc_set_time(MC146818RtcState *s);
 static void rtc_update_time(MC146818RtcState *s);
+static void rtc_update_time_at(MC146818RtcState *s, uint64_t ns);
 static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
 static inline int rtc_from_bcd(MC146818RtcState *s, int a);
 static uint64_t get_next_alarm(MC146818RtcState *s);
@@ -462,11 +463,23 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         case RTC_DAY_OF_MONTH:
         case RTC_MONTH:
         case RTC_YEAR:
-            s->cmos_data[s->cmos_index] = data;
             /* if in set mode, do not update the time */
             if (rtc_running(s)) {
+                /*
+                 * The clock runs on. Its other registers may be as old as the
+                 * last read, and the write does not begin a new second.
+                 */
+                uint64_t ns = get_rtc_ns_since_last_update(s);
+
+                if (ns >= NANOSECONDS_PER_SECOND) {
+                    rtc_update_time_at(s, ns);
+                }
+                s->offset = ns % NANOSECONDS_PER_SECOND;
+                s->cmos_data[s->cmos_index] = data;
                 rtc_set_time(s);
                 check_update_timer(s);
+            } else {
+                s->cmos_data[s->cmos_index] = data;
             }
             break;
         case RTC_REG_A:
@@ -629,18 +642,24 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
     s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
 }
 
-static void rtc_update_time(MC146818RtcState *s)
+/* Sets the registers to the date @ns after the last one that was set. */
+static void rtc_update_time_at(MC146818RtcState *s, uint64_t ns)
 {
     struct tm ret;
     time_t guest_sec;
 
-    guest_sec = s->base_rtc + get_rtc_ns_since_last_update(s) / NANOSECONDS_PER_SECOND;
+    guest_sec = s->base_rtc + ns / NANOSECONDS_PER_SECOND;
     gmtime_r(&guest_sec, &ret);
 
     /* Is SET flag of Register B disabled? */
     if ((s->cmos_data[RTC_REG_B] & REG_B_SET) == 0) {
         rtc_set_cmos(s, &ret);
     }
+}
+
+static void rtc_update_time(MC146818RtcState *s)
+{
+    rtc_update_time_at(s, get_rtc_ns_since_last_update(s));
 }
 
 static int update_in_progress(MC146818RtcState *s)

@@ -753,6 +753,45 @@ static void host_second(void)
     global_qtest = vm_clock;
 }
 
+/*
+ * Firmware writes the century, and may write more, while the clock runs. That
+ * sets the date alone: the second goes on from where it is, and a second that
+ * passed since the last read is not lost.
+ */
+static void write_running(void)
+{
+    QTestState *vm_clock = global_qtest;
+    uint8_t century;
+
+    global_qtest = qtest_init("-rtc base=2026-12-24T02:00:00,clock=vm");
+    century = cmos_read(RTC_CENTURY);
+
+    clock_step(700 * 1000 * 1000);
+    cmos_write(RTC_CENTURY, century);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x01);
+
+    /* 3.7 s, with nothing read since 1.3 s. */
+    clock_step(2400 * 1000 * 1000LL);
+    cmos_write(RTC_CENTURY, century);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x03);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x04);
+
+    cmos_write(RTC_MINUTES, 0x30);
+    cmos_write(RTC_HOURS, 0x05);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x04);
+    clock_step(200 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x05);
+    g_assert_cmphex(cmos_read(RTC_MINUTES), ==, 0x30);
+    g_assert_cmphex(cmos_read(RTC_HOURS), ==, 0x05);
+    g_assert_cmphex(cmos_read(RTC_CENTURY), ==, century);
+
+    qtest_quit(global_qtest);
+    global_qtest = vm_clock;
+}
+
 int main(int argc, char **argv)
 {
     QTestState *s;
@@ -780,6 +819,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rtc/periodic/timer", periodic_timer);
     qtest_add_func("/rtc/periodic/interrupt", periodic_interrupt);
     qtest_add_func("/rtc/check-time/host-second", host_second);
+    qtest_add_func("/rtc/update/write-running", write_running);
 
     ret = g_test_run();
 
