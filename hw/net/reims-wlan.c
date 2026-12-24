@@ -67,8 +67,9 @@
  * for a harness; it may be written again while the VM runs (qom-set). Its text
  * names networks and may hold keys, so it is not in any message.
  *
- * `awdl` gives the guest AWDL, over the made-up air that listens at the UNIX
- * socket it names. Without it the device offers none (RWL_REG_FEATURES).
+ * `awdl` gives the guest AWDL, over the service for the host's radio that
+ * listens at the UNIX socket it names, or a harness's made-up air there.
+ * Without it the device offers none (RWL_REG_FEATURES).
  *
  * The device is not migratable.
  */
@@ -1297,7 +1298,7 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
         };
         RvgAwdlConfig awdl = {
             .struct_size = sizeof(awdl),
-            .radio = RVG_AWDL_RADIO_MADE_UP,
+            .radio = RVG_AWDL_RADIO_SERVICE,
             .socket = s->awdl_socket,
             .callbacks = &awdl_callbacks,
         };
