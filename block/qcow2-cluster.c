@@ -1114,6 +1114,7 @@ int coroutine_fn qcow2_alloc_cluster_link_l2(BlockDriverState *bs,
         for (i = 0; i < j; i++) {
             qcow2_free_replaced_cluster(bs, old_cluster[i]);
         }
+        qcow2_limit_replaced_clusters(bs);
     }
 
     ret = 0;
@@ -2041,6 +2042,7 @@ discard_in_l2_slice(BlockDriverState *bs, uint64_t offset, uint64_t nb_clusters,
     }
 
     qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
+    qcow2_limit_replaced_clusters(bs);
 
     return nb_clusters;
 }
@@ -2164,6 +2166,7 @@ zero_in_l2_slice(BlockDriverState *bs, uint64_t offset,
     }
 
     qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
+    qcow2_limit_replaced_clusters(bs);
 
     return nb_clusters;
 }

@@ -1184,46 +1184,6 @@ void qcow2_free_clusters(BlockDriverState *bs,
 }
 
 /*
- * Drops the uses that replaced clusters had of their host clusters
- * (hold_cluster()), once the L2 tables on the disk no longer refer to them.
- */
-int qcow2_free_held_clusters(BlockDriverState *bs)
-{
-    BDRVQcow2State *s = bs->opaque;
-    int i, ret;
-
-    if (!s->nb_held_clusters) {
-        return 0;
-    }
-
-    /* After a failure they stay leaked. */
-    ret = qcow2_cache_flush(bs, s->l2_table_cache);
-    for (i = 0; ret >= 0 && i < s->nb_held_clusters; i++) {
-        qcow2_free_clusters(bs, s->held_clusters[i], s->cluster_size,
-                            QCOW2_DISCARD_NEVER);
-    }
-    s->nb_held_clusters = 0;
-    return ret;
-}
-
-/*
- * The next write may take a host cluster as soon as its refcount is 0, and its
- * data lands there at once. A crash before the L2 table is on the disk then
- * leaves the old entry on those bytes, and what the guest had flushed is lost.
- * So holds the use of the host cluster at @offset that an L2 entry just gave
- * up, until qcow2_free_held_clusters().
- */
-static void GRAPH_RDLOCK hold_cluster(BlockDriverState *bs, uint64_t offset)
-{
-    BDRVQcow2State *s = bs->opaque;
-
-    if (s->nb_held_clusters == ARRAY_SIZE(s->held_clusters)) {
-        qcow2_free_held_clusters(bs);
-    }
-    s->held_clusters[s->nb_held_clusters++] = offset;
-}
-
-/*
  * Whether @l2_entry, of a normal cluster, has the cluster's one use without
  * the flag that says so. A snapshot's delete that was cut short leaves such
  * entries: it writes the refcounts first, and the flags after them.
@@ -1243,20 +1203,27 @@ static bool GRAPH_RDLOCK is_unflagged_owner(BlockDriverState *bs,
 /*
  * Free a cluster using its L2 entry (handles clusters of all types, e.g.
  * normal cluster, compressed cluster, etc.)
+ *
+ * The next write may take a host cluster as soon as its refcount is 0, and its
+ * data lands there at once. A crash before the L2 table is on the disk then
+ * leaves the old entry on those bytes, and what the guest had flushed is lost.
+ * So the uses of a compressed cluster, and of one that no entry flags as its
+ * own, drop later, with those of replaced clusters. The caller calls
+ * qcow2_limit_replaced_clusters() once it holds no L2 slice.
  */
 void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
                             enum qcow2_discard_type type)
 {
     BDRVQcow2State *s = bs->opaque;
     QCow2ClusterType ctype = qcow2_get_cluster_type(bs, l2_entry);
+    uint64_t offset = l2_entry & L2E_OFFSET_MASK;
 
     if (has_data_file(bs)) {
         if (s->discard_passthrough[type] &&
             (ctype == QCOW2_CLUSTER_NORMAL ||
              ctype == QCOW2_CLUSTER_ZERO_ALLOC))
         {
-            bdrv_pdiscard(s->data_file, l2_entry & L2E_OFFSET_MASK,
-                          s->cluster_size);
+            bdrv_pdiscard(s->data_file, offset, s->cluster_size);
         }
         return;
     }
@@ -1271,21 +1238,20 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
             end = coffset + csize;
             for (coffset = start_of_cluster(s, coffset); coffset < end;
                  coffset += s->cluster_size) {
-                hold_cluster(bs, coffset);
+                g_array_append_val(s->replaced, coffset);
             }
         }
         break;
     case QCOW2_CLUSTER_NORMAL:
     case QCOW2_CLUSTER_ZERO_ALLOC:
-        if (offset_into_cluster(s, l2_entry & L2E_OFFSET_MASK)) {
+        if (offset_into_cluster(s, offset)) {
             qcow2_signal_corruption(bs, false, -1, -1,
                                     "Cannot free unaligned cluster %#llx",
                                     l2_entry & L2E_OFFSET_MASK);
         } else if (is_unflagged_owner(bs, l2_entry)) {
-            hold_cluster(bs, l2_entry & L2E_OFFSET_MASK);
+            g_array_append_val(s->replaced, offset);
         } else {
-            qcow2_free_clusters(bs, l2_entry & L2E_OFFSET_MASK,
-                                s->cluster_size, type);
+            qcow2_free_clusters(bs, offset, s->cluster_size, type);
         }
         break;
     case QCOW2_CLUSTER_ZERO_PLAIN:
@@ -1322,6 +1288,13 @@ void qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry)
     }
 
     g_array_append_val(s->replaced, offset);
+}
+
+/* Lets no more than QCOW2_MAX_REPLACED replaced clusters wait. */
+void qcow2_limit_replaced_clusters(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+
     if (s->replaced->len >= QCOW2_MAX_REPLACED) {
         /* A failure leaves them for the next time. */
         qcow2_drop_all_replaced_clusters(bs);

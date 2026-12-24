@@ -2116,7 +2116,7 @@ qcow2_reopen_prepare(BDRVReopenState *state,BlockReopenQueue *queue,
             goto fail;
         }
 
-        ret = qcow2_free_held_clusters(state->bs);
+        ret = qcow2_drop_all_replaced_clusters(state->bs);
         if (ret < 0) {
             goto fail;
         }
@@ -2814,7 +2814,7 @@ qcow2_co_flush_before_new_l2(BlockDriverState *bs, uint64_t offset)
  * Flushes the image with s->lock dropped once half of the replaced clusters
  * wait that may, and drops their refcounts. Only a write that finds the other
  * half waiting too, as the guest writes faster than that flush, does so with
- * s->lock held (qcow2_free_replaced_cluster()). One write at a time waits
+ * s->lock held (qcow2_limit_replaced_clusters()). One write at a time waits
  * here; the others go on.
  */
 static int coroutine_fn GRAPH_RDLOCK
@@ -2946,10 +2946,7 @@ static int GRAPH_RDLOCK qcow2_inactivate(BlockDriverState *bs)
                           bdrv_get_device_or_node_name(bs));
     }
 
-    ret = qcow2_free_held_clusters(bs);
-    if (!ret) {
-        ret = qcow2_drop_all_replaced_clusters(bs);
-    }
+    ret = qcow2_drop_all_replaced_clusters(bs);
     if (!ret) {
         ret = qcow2_cache_flush(bs, s->l2_table_cache);
     }
@@ -5148,9 +5145,6 @@ static int GRAPH_RDLOCK make_completely_empty(BlockDriverState *bs)
     if (ret < 0) {
         goto fail;
     }
-
-    /* Every refcount goes, those of the held clusters too */
-    s->nb_held_clusters = 0;
 
     /* Every refcount goes, those that wait to drop too */
     g_array_set_size(s->replaced, 0);

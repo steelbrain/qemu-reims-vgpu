@@ -415,15 +415,13 @@ typedef struct BDRVQcow2State {
     QTAILQ_HEAD (, Qcow2DiscardRegion) discards;
     bool cache_discards;
 
-    /* Host clusters whose replaced clusters still hold a use of them */
-    uint64_t held_clusters[256];
-    int nb_held_clusters;
-
     /*
-     * The old clusters of copied writes whose refcounts are still to drop
-     * (qcow2_drop_replaced_clusters()), by their offsets. The L2 tables that
-     * no longer refer to the first nb_replaced_written were written by the
-     * time bs->file->bs->write_gen was replaced_written_gen.
+     * The clusters whose refcounts are still to drop
+     * (qcow2_drop_replaced_clusters()), by their offsets: the old ones of
+     * copied writes, and those that qcow2_free_any_cluster() may not free at
+     * once. The L2 tables that no longer refer to the first
+     * nb_replaced_written were written by the time bs->file->bs->write_gen
+     * was replaced_written_gen.
      */
     GArray *replaced;
     guint nb_replaced_written;
@@ -911,7 +909,6 @@ void GRAPH_RDLOCK qcow2_free_clusters(BlockDriverState *bs,
 void GRAPH_RDLOCK
 qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
                        enum qcow2_discard_type type);
-int GRAPH_RDLOCK qcow2_free_held_clusters(BlockDriverState *bs);
 void GRAPH_RDLOCK
 qcow2_discard_cluster(BlockDriverState *bs, uint64_t offset,
                       uint64_t length, QCow2ClusterType ctype,
@@ -929,6 +926,7 @@ int GRAPH_RDLOCK qcow2_flush_caches(BlockDriverState *bs);
 
 void GRAPH_RDLOCK
 qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry);
+void GRAPH_RDLOCK qcow2_limit_replaced_clusters(BlockDriverState *bs);
 void GRAPH_RDLOCK qcow2_drop_replaced_clusters(BlockDriverState *bs);
 int GRAPH_RDLOCK qcow2_drop_all_replaced_clusters(BlockDriverState *bs);
 

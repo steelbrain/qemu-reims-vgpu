@@ -1,5 +1,5 @@
 abort_before_flush: killed by SIGABRT after its write reached the file, with no flush after it; read zeros, then zeros or new data
-.compressed_clusters_freed: the 257th replaced compressed cluster freed the 256 before it, and the next write took their host cluster; each kill read old or new data
+.compressed_clusters_freed: two flushes freed the replaced compressed clusters, and the next write took their host cluster; each kill read old or new data
 .compressed_clusters_replaced: no write landed in the host cluster of replaced compressed ones before the L2 table was on the disk; each kill read old or new data, and the closed image leaked nothing
 .eviction: a dirty L2 slice was evicted before the last write, after a flush covering its data; each crash point read zeros or new data
 .fail_l2_write: flushed unlocked, found the dependency covered, and its L2 write failed with EIO; no corruption, each crash point read zeros or new data

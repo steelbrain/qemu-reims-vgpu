@@ -531,9 +531,9 @@ class TestDependencyFlush(iotests.QMPTestCase):
             log_entries=len(entries))
 
     def test_compressed_clusters_freed(self):
-        # QEMU holds 256 replaced compressed clusters at most. One more flushes
-        # the L2 tables, and then the next write takes the host cluster that
-        # they shared.
+        # The guest's flush takes the L2 table to the disk, and its next one
+        # drops the uses of the compressed clusters that were replaced before
+        # it: the next write then takes the host cluster that they shared.
         lo, count = 16, 256
         old = [(lo * CLUSTER, count * CLUSTER), ((lo + count) * CLUSTER,
                                                  CLUSTER)]
@@ -549,7 +549,7 @@ class TestDependencyFlush(iotests.QMPTestCase):
         self.assertNotIn(host(lo + count), shared)
         shutil.copyfile(img, base)
         self.run_io(f'discard {old[0][0]} {old[0][1]}',
-                    f'write -P {NEW} {old[1][0]} {CLUSTER}',
+                    f'write -P {NEW} {old[1][0]} {CLUSTER}', 'flush', 'flush',
                     f'write -P {NEW2} {8 * CLUSTER} {CLUSTER}', 'flush',
                     qcow2_opts='discard=unmap,discard-no-unref=on')
         self.assertIn(host(8), shared)
@@ -573,9 +573,9 @@ class TestDependencyFlush(iotests.QMPTestCase):
         self.assertEqual(res.get('corruptions', 0), 0, res)
         self.assertEqual(res.get('leaks', 0), 0, res)
         say('compressed_clusters_freed',
-            'the 257th replaced compressed cluster freed the 256 before it, '
-            'and the next write took their host cluster; each kill read old '
-            'or new data', log_entries=len(entries))
+            'two flushes freed the replaced compressed clusters, and the next '
+            'write took their host cluster; each kill read old or new data',
+            log_entries=len(entries))
 
     def test_unflagged_cluster_replaced(self):
         # A snapshot's delete that was cut short leaves entries that have
