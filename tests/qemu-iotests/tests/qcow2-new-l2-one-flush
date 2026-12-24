@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# Writes to a qcow2 image that need a new L2 table together flush the image's
+# file as often as one such write does: they wait for one flush, also where
+# other writes end during it, after which a flush of their own would not be
+# skipped as one that has nothing to do.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import struct
+import time
+
+import iotests
+from iotests import FilePath, qemu_img, qemu_img_create, qemu_io
+
+CLUSTER = 64 * 1024
+TABLE = 512 * 1024 * 1024
+LOG_FLUSH = 1 << 0
+LOG_DISCARD = 1 << 2
+
+
+def flushes(path):
+    """The number of flushes in a log of blklogwrites."""
+    with open(path, 'rb') as f:
+        _magic, _version, entries, sector = struct.unpack('<QQQI', f.read(28))
+        at, count = sector, 0
+        for _ in range(entries):
+            f.seek(at)
+            _start, sectors, flags, _ = struct.unpack('<QQQQ', f.read(32))
+            count += bool(flags & LOG_FLUSH)
+            at += sector * (1 if flags & LOG_DISCARD else 1 + sectors)
+    return count
+
+
+def run(writes):
+    """The flushes of this many writes that need the second L2 table, with
+    eight others beside them."""
+    with FilePath('disk.img') as disk, FilePath('log') as log:
+        qemu_img_create('-f', iotests.imgfmt, disk, str(2 * TABLE))
+        # The first L2 table is there from here on.
+        qemu_io('-f', iotests.imgfmt, '-c', f'write -q -P 1 0 {CLUSTER}', disk)
+        with open(log, 'wb'):
+            pass
+
+        # The first flush, for the first of the writes to the second table,
+        # takes three seconds. So the others come during it, and before each
+        # of them a write ends that needs no new table. The first such write
+        # is there for the flush to have something to do.
+        cmds = []
+        for i in range(8):
+            cmds += ['-c', f'write -q -P 3 {(i + 1) * CLUSTER} {CLUSTER}']
+            if i < writes:
+                cmds += ['-c', f'aio_write -q -P 2 {TABLE + i * CLUSTER} '
+                               f'{CLUSTER}']
+        begun = time.monotonic()
+        qemu_io('-t', 'writeback', *cmds, '-c', 'aio_flush', '--image-opts',
+                f'driver={iotests.imgfmt},file.driver=blklogwrites,'
+                f'file.log.driver=file,file.log.filename={log},'
+                'file.file.driver=blkdebug,'
+                'file.file.inject-error.0.event=none,'
+                'file.file.inject-error.0.iotype=flush,'
+                'file.file.inject-error.0.errno=0,'
+                'file.file.inject-error.0.once=on,'
+                'file.file.inject-error.0.delay-ns=3000000000,'
+                'file.file.image.driver=file,'
+                f'file.file.image.filename={disk}')
+        assert time.monotonic() - begun >= 3
+
+        qemu_io('-f', iotests.imgfmt,
+                '-c', f'read -P 3 {CLUSTER} {8 * CLUSTER}',
+                '-c', f'read -P 2 {TABLE} {writes * CLUSTER}', disk)
+        qemu_img('check', '-f', iotests.imgfmt, disk)
+        return flushes(log)
+
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_platforms=['linux'],
+                          required_fmts=['blklogwrites', 'blkdebug'],
+                          supported_cache_modes=['writeback'],
+                          unsupported_imgopts=['compat', 'cluster_size',
+                                               'refcount_bits=1[^0-9]',
+                                               'extended_l2', 'data_file'])
+
+one = run(1)
+print(f'one write flushes: {one > 0}, eight flush more often: '
+      f'{run(8) - one} times')
