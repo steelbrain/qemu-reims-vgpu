@@ -415,7 +415,7 @@ typedef struct BDRVQcow2State {
     QTAILQ_HEAD (, Qcow2DiscardRegion) discards;
     bool cache_discards;
 
-    /* Host clusters that replaced compressed clusters still hold a use of */
+    /* Host clusters whose replaced clusters still hold a use of them */
     uint64_t held_clusters[256];
     int nb_held_clusters;
 

@@ -577,6 +577,52 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'and the next write took their host cluster; each kill read old '
             'or new data', log_entries=len(entries))
 
+    def test_unflagged_cluster_replaced(self):
+        # A snapshot's delete that was cut short leaves entries that have
+        # their cluster's one use without the flag that says so. Once one is
+        # written, discarded or zeroed, its cluster is free, but the L2 table
+        # on the disk still refers to it: the next write may not land in it.
+        at, other = 16 * CLUSTER, 8 * CLUSTER
+        flag = 1 << 63
+        empty = os.path.join(iotests.test_dir, 'dep-empty.qcow2')
+        shutil.copyfile(img, empty)
+        counts = {}
+        for name, cmd, new in (
+                ('write', f'write -P {NEW} {at} {CLUSTER}', NEW),
+                ('discard', f'discard {at} {CLUSTER}', 0),
+                ('zeroes', f'write -z -u {at} {CLUSTER}', 0)):
+            shutil.copyfile(empty, img)
+            qemu_io('-f', 'qcow2', '-c', f'write -P {OLD} {at} {CLUSTER}', img)
+            entry = l2_entry(img, at // CLUSTER)
+            self.assertTrue(entry & flag, hex(entry))
+            (lo, _), = l2_ranges(img)
+            with open(img, 'r+b') as f:
+                f.seek(lo + 8 * (at // CLUSTER))
+                f.write(struct.pack('>Q', entry & ~flag))
+            shutil.copyfile(img, base)
+            self.run_io(cmd, f'write -P {NEW2} {other} {CLUSTER}', 'flush',
+                        qcow2_opts='discard=unmap,discard-no-unref=on')
+            entries = read_log(log)
+            with open(base, 'rb') as f:
+                base_bytes = f.read()
+            for i in range(len(entries)):
+                data = guest_bytes(build(base_bytes, entries, range(i + 1)))
+                for where, values in (at, (OLD, new)), (other, (0, NEW2)):
+                    got = set(data[where:where + CLUSTER])
+                    self.assertTrue(got <= set(values),
+                                    f'{name}, killed after log entry {i}: '
+                                    f'guest bytes {sorted(got)[:4]} at '
+                                    f'{where}, allowed {sorted(values)}')
+            res = qemu_img_check('-f', 'qcow2', img)
+            self.assertEqual(res.get('corruptions', 0), 0, res)
+            self.assertEqual(res.get('leaks', 0), 0, res)
+            counts[name] = len(entries)
+        os.remove(empty)
+        say('unflagged_cluster_replaced',
+            'no write landed in a replaced cluster whose entry lacked its flag '
+            'before the L2 table was on the disk; each kill read old or new '
+            'data, and the closed image leaked nothing', **counts)
+
     def inject(self, event, iotype, cmds, expect, target, rounds, writes):
         """Fails, once, the request blkdebug's rule names, checks that it
         failed, and returns the evidence: qemu-io's exit status after its

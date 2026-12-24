@@ -1156,9 +1156,8 @@ void qcow2_free_clusters(BlockDriverState *bs,
 }
 
 /*
- * Drops the uses that replaced compressed clusters had of their host clusters
- * (qcow2_free_any_cluster()), once the L2 tables on the disk no longer refer
- * to them.
+ * Drops the uses that replaced clusters had of their host clusters
+ * (hold_cluster()), once the L2 tables on the disk no longer refer to them.
  */
 int qcow2_free_held_clusters(BlockDriverState *bs)
 {
@@ -1177,6 +1176,40 @@ int qcow2_free_held_clusters(BlockDriverState *bs)
     }
     s->nb_held_clusters = 0;
     return ret;
+}
+
+/*
+ * The next write may take a host cluster as soon as its refcount is 0, and its
+ * data lands there at once. A crash before the L2 table is on the disk then
+ * leaves the old entry on those bytes, and what the guest had flushed is lost.
+ * So holds the use of the host cluster at @offset that an L2 entry just gave
+ * up, until qcow2_free_held_clusters().
+ */
+static void GRAPH_RDLOCK hold_cluster(BlockDriverState *bs, uint64_t offset)
+{
+    BDRVQcow2State *s = bs->opaque;
+
+    if (s->nb_held_clusters == ARRAY_SIZE(s->held_clusters)) {
+        qcow2_free_held_clusters(bs);
+    }
+    s->held_clusters[s->nb_held_clusters++] = offset;
+}
+
+/*
+ * Whether @l2_entry, of a normal cluster, has the cluster's one use without
+ * the flag that says so. A snapshot's delete that was cut short leaves such
+ * entries: it writes the refcounts first, and the flags after them.
+ */
+static bool GRAPH_RDLOCK is_unflagged_owner(BlockDriverState *bs,
+                                            uint64_t l2_entry)
+{
+    BDRVQcow2State *s = bs->opaque;
+    uint64_t refcount;
+
+    return !(l2_entry & QCOW_OFLAG_COPIED) &&
+           qcow2_get_refcount(bs, (l2_entry & L2E_OFFSET_MASK) >>
+                                  s->cluster_bits, &refcount) >= 0 &&
+           refcount == 1;
 }
 
 /*
@@ -1206,20 +1239,11 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
             uint64_t coffset, end;
             int csize;
 
-            /*
-             * The next write may take a host cluster as soon as its refcount
-             * is 0, and its data lands there at once. A crash before the L2
-             * table is on the disk then leaves the old entry on those bytes,
-             * and what the guest had flushed is lost. So hold the clusters.
-             */
             qcow2_parse_compressed_l2_entry(bs, l2_entry, &coffset, &csize);
             end = coffset + csize;
             for (coffset = start_of_cluster(s, coffset); coffset < end;
                  coffset += s->cluster_size) {
-                if (s->nb_held_clusters == ARRAY_SIZE(s->held_clusters)) {
-                    qcow2_free_held_clusters(bs);
-                }
-                s->held_clusters[s->nb_held_clusters++] = coffset;
+                hold_cluster(bs, coffset);
             }
         }
         break;
@@ -1229,6 +1253,8 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
             qcow2_signal_corruption(bs, false, -1, -1,
                                     "Cannot free unaligned cluster %#llx",
                                     l2_entry & L2E_OFFSET_MASK);
+        } else if (is_unflagged_owner(bs, l2_entry)) {
+            hold_cluster(bs, l2_entry & L2E_OFFSET_MASK);
         } else {
             qcow2_free_clusters(bs, l2_entry & L2E_OFFSET_MASK,
                                 s->cluster_size, type);

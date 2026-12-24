@@ -8,9 +8,10 @@ abort_before_flush: killed by SIGABRT after its write reached the file, with no 
 .kept_cluster_full_overwrite: kept its host cluster; flushed unlocked, then wrote L2 covered; each crash point read zeros or new data
 .kept_cluster_partial_write: kept its host cluster; flushed unlocked, then wrote L2 covered; each crash point read zeros or new data
 .new_cluster: its refcount block, a flush, then its L2 entry; each crash point read zeros or new data
+.unflagged_cluster_replaced: no write landed in a replaced cluster whose entry lacked its flag before the L2 table was on the disk; each kill read old or new data, and the closed image leaked nothing
 .write_during_unlocked_flush: a write linked while the lock was dropped raised the dependency again, and flush-to-os flushed once more; each crash point read zeros or new data
 .
 ----------------------------------------------------------------------
-Ran 11 tests
+Ran 12 tests
 
 OK
