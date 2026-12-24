@@ -101,13 +101,19 @@ void reims_graphics_prefault_stop(ReimsGraphicsPrefault *pf, hwaddr gpa,
 void reims_graphics_prefault_pause(ReimsGraphicsPrefault *pf);
 void reims_graphics_prefault_resume(ReimsGraphicsPrefault *pf);
 
+/* Whether the accelerator's part takes the guest's RAM. */
+bool reims_graphics_prefault_takes_ram(ReimsGraphicsPrefault *pf);
+
 /*
- * Adds [@gpa, @gpa + @size) of the machine's RAM, once the guest's address
- * space has it, for when no piece is queued. It returns at once; nothing is
- * taken where the accelerator's part takes no RAM.
+ * The guest's address space has, or loses, [@gpa, @gpa + @size) of the
+ * machine's RAM: behind the accelerator's own map of it, and ahead of its
+ * unmap. What is mapped is taken when no piece is queued. Both return at
+ * once.
  */
-void reims_graphics_prefault_add_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+void reims_graphics_prefault_map_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
                                      uint64_t size);
+void reims_graphics_prefault_unmap_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                       uint64_t size);
 
 /*
  * At a quit: the rest of the guest's RAM is left alone. Any thread; it waits

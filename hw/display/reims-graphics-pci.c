@@ -3140,34 +3140,64 @@ static G_NORETURN void reims_graphics_pci_end(const char *where, int status)
 /* Whether a device registered the hooks: once per process, for every device. */
 static bool reims_graphics_pci_exit_hooked;
 
-/* Hands the pre-fault a range of the guest's address space that is its RAM. */
-static bool reims_graphics_pci_ram_range(Int128 start, Int128 len,
-                                         const MemoryRegion *mr,
-                                         hwaddr offset_in_region, void *opaque)
+/* The pre-fault that takes the guest's RAM, the VM's one. */
+static ReimsGraphicsPrefault *reims_graphics_pci_ram_prefault;
+
+/* Whether @section, of the guest's address space, is the machine's RAM. */
+static bool reims_graphics_pci_is_ram(const MemoryRegionSection *section)
 {
     const MemoryRegion *ram = MACHINE(qdev_get_machine())->ram;
 
-    if (ram && mr->ram_block && mr->ram_block == ram->ram_block) {
-        reims_graphics_prefault_add_ram(opaque, int128_get64(start),
-                                        int128_get64(len));
-    }
-    return false;
+    return ram && section->mr->ram_block &&
+           section->mr->ram_block == ram->ram_block;
 }
+
+static void reims_graphics_pci_ram_add(MemoryListener *listener,
+                                       MemoryRegionSection *section)
+{
+    if (reims_graphics_pci_is_ram(section)) {
+        reims_graphics_prefault_map_ram(reims_graphics_pci_ram_prefault,
+                                        section->offset_within_address_space,
+                                        int128_get64(section->size));
+    }
+}
+
+static void reims_graphics_pci_ram_del(MemoryListener *listener,
+                                       MemoryRegionSection *section)
+{
+    if (reims_graphics_pci_is_ram(section)) {
+        reims_graphics_prefault_unmap_ram(reims_graphics_pci_ram_prefault,
+                                          section->offset_within_address_space,
+                                          int128_get64(section->size));
+    }
+}
+
+/*
+ * One above the accelerator's own listener, so an add comes behind its map
+ * of the range and a del ahead of its unmap: what the pre-fault holds as
+ * mapped is mapped.
+ */
+static MemoryListener reims_graphics_pci_ram_listener = {
+    .name = "reims-graphics-ram",
+    .region_add = reims_graphics_pci_ram_add,
+    .region_del = reims_graphics_pci_ram_del,
+    .priority = MEMORY_LISTENER_PRIORITY_ACCEL + 1,
+};
 
 /*
  * Once the machine is made, with the guest's address space whole and before
  * a vCPU runs, under the BQL: the guest's RAM goes to the pre-fault's thread
- * (reims-ram-prefault.h), which takes it beside the vCPUs.
+ * (reims-ram-prefault.h), which takes it beside the vCPUs, and so does each
+ * range of it that is mapped again later.
  */
 static void reims_graphics_pci_ram_ready(Notifier *notifier, void *data)
 {
     ReimsGraphicsPrefault *prefault = reims_graphics_prefault_get();
 
-    if (prefault) {
-        RCU_READ_LOCK_GUARD();
-        flatview_for_each_range(
-            address_space_to_flatview(&address_space_memory),
-            reims_graphics_pci_ram_range, prefault);
+    if (prefault && reims_graphics_prefault_takes_ram(prefault)) {
+        reims_graphics_pci_ram_prefault = prefault;
+        memory_listener_register(&reims_graphics_pci_ram_listener,
+                                 &address_space_memory);
     }
 }
 
