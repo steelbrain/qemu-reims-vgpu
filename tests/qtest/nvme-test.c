@@ -1179,6 +1179,15 @@ static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
     flush_test_end(&t);
 }
 
+/* A read on each queue is answered. */
+static void io_both(FlushTest *t, uint16_t cid)
+{
+    for (int i = 0; i < IO_QUEUES; i++) {
+        io_send(t, &t->sq[i], NVME_CMD_READ, 1, cid + i);
+        io_done(&t->sq[i], cid + i, NVME_SUCCESS);
+    }
+}
+
 #ifdef CONFIG_TRACE_LOG
 /*
  * How the controller takes a guest's doorbells and gives its answers shows in
@@ -1223,15 +1232,6 @@ static void told_end(Told *told)
 
     unlink(told->path);
     g_free(told->path);
-}
-
-/* A read on each queue is answered. */
-static void io_both(FlushTest *t, uint16_t cid)
-{
-    for (int i = 0; i < IO_QUEUES; i++) {
-        io_send(t, &t->sq[i], NVME_CMD_READ, 1, cid + i);
-        io_done(&t->sq[i], cid + i, NVME_SUCCESS);
-    }
 }
 
 /*
@@ -1326,6 +1326,259 @@ static void nvmetest_answer_at_once(void *obj, void *data,
 }
 #endif
 
+/*
+ * An I/O submission queue's doorbell only leaves its tail for the main loop,
+ * and so do two vCPUs that ring at once. These tests make writes that come
+ * together: QEMU takes them in one turn of its main loop.
+ */
+typedef struct Together {
+    FlushTest *t;
+    uint64_t addrs[20];
+    uint32_t values[20];
+    int n;
+} Together;
+
+static void also_write(Together *w, uint64_t reg, uint32_t value)
+{
+    g_assert_cmpint(w->n, <, ARRAY_SIZE(w->addrs));
+    w->addrs[w->n] = w->t->ctrl.bar.addr + reg;
+    w->values[w->n++] = qtest_big_endian(w->t->qts) ? bswap32(value) : value;
+}
+
+static void write_together(Together *w)
+{
+    qtest_writels(w->t->qts, w->addrs, w->values, w->n);
+    w->n = 0;
+}
+
+/* As nvme_submit() for a read of one block, but for the doorbell */
+static void io_put(FlushTest *t, nvme_sq *sq, uint16_t cid)
+{
+    uint64_t sqe = nvme_get_next_sqe(sq, NVME_CMD_READ, cid, t->buf);
+
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, nsid), 1);
+    sq->tail = (sq->tail + 1) % sq->common.size;
+}
+
+static void admin_put(FlushTest *t, uint8_t opcode, uint16_t cid,
+                      uint64_t prp1, uint64_t prp2, uint32_t cdw10)
+{
+    nvme_sq *sq = &t->ctrl.admin_sq;
+    uint64_t sqe = nvme_get_next_sqe(sq, opcode, cid, prp1);
+
+    qtest_writeq(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, dptr.prp2), prp2);
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw10), cdw10);
+    sq->tail = (sq->tail + 1) % sq->common.size;
+}
+
+/* The event @info of a doorbell answers the request @cid. */
+static void doorbell_event(FlushTest *t, uint16_t cid, uint8_t info)
+{
+    gint64 start = g_get_monotonic_time();
+    NvmeCqe cqe;
+
+    while (!nvme_cqe_pending(&t->ctrl.admin_cq)) {
+        g_assert_cmpint(g_get_monotonic_time() - start, <, IO_TIMEOUT_US);
+        g_usleep(1000);
+    }
+    cqe = nvme_handle_cqe(&t->ctrl.admin_sq);
+    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, cid);
+    g_assert_cmphex(le32_to_cpu(cqe.result), ==, NVME_AER_TYPE_ERROR |
+                    info << 8 | NVME_LOG_ERROR_INFO << 16);
+}
+
+static void nvmetest_doorbells_together(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Together w = { .t = &t };
+    uint64_t rings[2], shadow;
+    nvme_sq *sq = t.sq;
+
+    flush_test_start(&t, obj, alloc);
+    rings[0] = sq[0].common.doorbell;
+    rings[1] = sq[1].common.doorbell;
+
+    /* Of the tails rung on a queue the last counts, highest or not. */
+    for (int cid = 1; cid <= 3; cid++) {
+        io_put(&t, &sq[0], cid);
+    }
+    io_put(&t, &sq[1], 4);
+    also_write(&w, rings[0], 1);
+    also_write(&w, rings[0], 3);
+    also_write(&w, rings[1], 1);
+    also_write(&w, rings[0], 2);
+    write_together(&w);
+    io_done(&sq[1], 4, NVME_SUCCESS);
+    io_done(&sq[0], 1, NVME_SUCCESS);
+    io_done(&sq[0], 2, NVME_SUCCESS);
+    io_none_done(&t);
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, rings[0], 3);
+    io_done(&sq[0], 3, NVME_SUCCESS);
+
+    /*
+     * A tail beyond the queue is answered with an event and changes nothing:
+     * the one before it counts.
+     */
+    nvme_submit(&t.ctrl.admin_sq, NVME_ADM_CMD_ASYNC_EV_REQ, 5, 0, 0, 0, 0, 0);
+    io_put(&t, &sq[0], 6);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, rings[0], IO_ENTRIES);
+    write_together(&w);
+    doorbell_event(&t, 5, NVME_AER_INFO_ERR_INVALID_DB_VALUE);
+    io_done(&sq[0], 6, NVME_SUCCESS);
+
+    /* A command and its queue's deletion: both orders are the guest's risk. */
+    io_put(&t, &sq[1], 7);
+    admin_put(&t, NVME_ADM_CMD_DELETE_SQ, 8, 0, 0, 2);
+    also_write(&w, rings[1], sq[1].tail);
+    also_write(&w, t.ctrl.admin_sq.common.doorbell, t.ctrl.admin_sq.tail);
+    write_together(&w);
+    io_done(&t.ctrl.admin_sq, 8, NVME_SUCCESS);
+
+    /* A reset beside doorbells, which it takes the queues from */
+    io_put(&t, &sq[0], 9);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, NVME_REG_CC, 0);
+    also_write(&w, rings[0], 0);
+    also_write(&w, rings[1], 1);
+    write_together(&w);
+    flush_test_enable(&t);
+    io_both(&t, 10);
+
+    /* The doorbell of a queue that is gone */
+    admin(&t, NVME_ADM_CMD_DELETE_SQ, 0, 2, 0);
+    nvme_submit(&t.ctrl.admin_sq, NVME_ADM_CMD_ASYNC_EV_REQ, 12, 0, 0, 0, 0, 0);
+    also_write(&w, rings[1], 0);
+    write_together(&w);
+    doorbell_event(&t, 12, NVME_AER_INFO_ERR_INVALID_DB_REGISTER);
+
+    /*
+     * Shadow doorbells begin beside a command that was rung on the real one,
+     * whose tail they are then told.
+     */
+    flush_test_enable(&t);
+    shadow = guest_alloc(alloc, 2 * 4096);
+    qtest_memset(t.qts, shadow, 0, 2 * 4096);
+    io_put(&t, &sq[0], 13);
+    admin_put(&t, NVME_ADM_CMD_DBBUF_CONFIG, 14, shadow, shadow + 4096, 0);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, t.ctrl.admin_sq.common.doorbell, t.ctrl.admin_sq.tail);
+    write_together(&w);
+    io_done(&t.ctrl.admin_sq, 14, NVME_SUCCESS);
+    io_done(&sq[0], 13, NVME_SUCCESS);
+
+    flush_test_enable(&t);
+    io_both(&t, 15);
+    flush_test_end(&t);
+}
+
+/*
+ * Doorbells of any value, on queues that are there and not, among resets,
+ * enables and deletions, in any order: what they make of the commands is the
+ * guest's risk, but after a reset the controller works.
+ */
+static void nvmetest_doorbells_any(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Together w = { .t = &t };
+    uint32_t cc = 0;
+
+    NVME_SET_CC_EN(cc, 1);
+    NVME_SET_CC_IOSQES(cc, 6);
+    NVME_SET_CC_IOCQES(cc, 4);
+
+    flush_test_start(&t, obj, alloc);
+    for (int round = 0; round < 60; round++) {
+        nvme_sq *admin_sq = &t.ctrl.admin_sq;
+        int writes = g_test_rand_int_range(2, ARRAY_SIZE(w.addrs) + 1);
+
+        for (int i = 0; i < IO_QUEUES; i++) {
+            for (int cid = 0; cid < g_test_rand_int_range(0, 8); cid++) {
+                io_put(&t, &t.sq[i], cid);
+            }
+        }
+        if (g_test_rand_bit()) {
+            admin_put(&t, NVME_ADM_CMD_DELETE_SQ, 1, 0, 0,
+                      g_test_rand_int_range(1, IO_QUEUES + 2));
+        }
+
+        while (writes--) {
+            nvme_sq *sq = &t.sq[g_test_rand_int_range(0, IO_QUEUES)];
+
+            switch (g_test_rand_int_range(0, 10)) {
+            case 0:
+                also_write(&w, NVME_REG_CC, 0);
+                break;
+            case 1:
+                also_write(&w, NVME_REG_CC, cc);
+                break;
+            case 2:
+                also_write(&w, admin_sq->common.doorbell, admin_sq->tail);
+                break;
+            case 3:
+                also_write(&w, sizeof(NvmeBar) +
+                               g_test_rand_int_range(2, 9) * t.ctrl.db_stride,
+                           g_test_rand_int_range(0, 2 * IO_ENTRIES));
+                break;
+            case 4:
+                also_write(&w, sq->common.doorbell, g_test_rand_int());
+                break;
+            default:
+                also_write(&w, sq->common.doorbell,
+                           g_test_rand_int_range(0, IO_ENTRIES));
+                break;
+            }
+        }
+        write_together(&w);
+
+        flush_test_enable(&t);
+        io_both(&t, 100);
+    }
+    flush_test_end(&t);
+}
+
+/*
+ * A command whose doorbell came just before the VM stopped is answered in the
+ * VM that takes over, if it was not before.
+ */
+static void nvmetest_doorbell_saved(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    g_autofree char *path = g_strdup_printf("%s/nvme-saved-%d", g_get_tmp_dir(),
+                                            getpid());
+    g_autofree char *uri = g_strdup_printf("unix:%s", path);
+    g_autoptr(GString) cmdline = g_string_new(qos_get_current_command_line());
+    FlushTest t = {};
+    QTestState *to;
+    QNvme *nvme;
+
+    flush_test_start(&t, obj, alloc);
+    g_string_append_printf(cmdline, " -incoming %s", uri);
+    to = qtest_init(cmdline->str);
+    nvme = qos_allocate_objects(to, &t.ctrl.alloc);
+    qpci_migrate_fixup(&nvme->dev, t.ctrl.pdev);
+
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 1, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_READ, 1, 2);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    qtest_qmp_eventwait(t.qts, "STOP");
+    migrate_allocator(alloc, t.ctrl.alloc);
+    qtest_qmp_eventwait(to, "RESUME");
+
+    t.ctrl.pdev = &nvme->dev;
+    t.qts = to;
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    io_both(&t, 3);
+
+    flush_test_end(&t);
+    qtest_quit(to);
+    unlink(path);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1416,6 +1669,21 @@ static void nvme_register_nodes(void)
     qos_add_test("flush-saved", "nvme", nvmetest_flush_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=flush-saved",
+    });
+
+    qos_add_test("doorbells-together", "nvme", nvmetest_doorbells_together,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-together",
+    });
+
+    qos_add_test("doorbells-any", "nvme", nvmetest_doorbells_any,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-any",
+    });
+
+    qos_add_test("doorbell-saved", "nvme", nvmetest_doorbell_saved,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbell-saved",
     });
 
 #ifdef CONFIG_TRACE_LOG

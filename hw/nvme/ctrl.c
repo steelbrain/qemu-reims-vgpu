@@ -201,6 +201,7 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/units.h"
 #include "qemu/range.h"
 #include "qapi/error.h"
@@ -327,6 +328,9 @@ static const uint32_t nvme_cse_iocs_zoned_default[256] = {
 
 static void nvme_process_sq(void *opaque);
 static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst);
+static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size);
+static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size);
 static inline uint64_t nvme_get_timestamp(const NvmeCtrl *n);
 
 static uint16_t nvme_sqid(NvmeRequest *req)
@@ -667,8 +671,9 @@ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
  * macOS writes at each interrupt all the same, are not to be used. So these
  * writes are coalesced where the accelerator can (KVM): the kernel notes the
  * write and the vCPU goes on without an exit. The noted writes come, in order,
- * ahead of the next access to these registers that exits, as the next
- * request's doorbell does, or when they are asked for: where a queue looks full
+ * ahead of the next access to these registers that exits, or when they are
+ * asked for: before the commands of an I/O submission queue's doorbell, which
+ * is a region of its own (nvme_sq_doorbell_bh()), where a queue looks full
  * (nvme_take_noted()), before a reset frees the queues, where MSI-X goes, and
  * before the device's state is saved. A pin's interrupt is a level, which falls
  * with the doorbell and the mask, so without MSI-X each write exits. With
@@ -5321,10 +5326,167 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
     }
 }
 
+/*
+ * An I/O submission queue's doorbell exits on each command, and the guest's
+ * vCPU has nothing to wait for there: the main loop reads the commands. So the
+ * vCPU does not take the BQL, which the main loop holds while it carries out
+ * the commands before. It leaves the tail in @rung, over one not taken yet, as
+ * the last write to a doorbell is the one that counts, and schedules the bottom
+ * half, which does the rest under the BQL, in this order:
+ *
+ * 1. It takes the tail (nvme_sq_doorbell_take()). The write of @rung releases
+ *    and the exchange acquires, so what the guest wrote before it rang, the
+ *    commands and the memory they name, is there to read.
+ * 2. It takes the writes that KVM noted (nvme_note_doorbells()). Those the
+ *    guest made before it rang were noted before @rung was written, so they
+ *    are among them, and a completion queue has the room the guest gave it.
+ *    The vCPU must not do this: the notes are read under the BQL only.
+ * 3. It processes the queue.
+ *
+ * All else takes the BQL and goes the registers' usual way: a tail beyond the
+ * queue, one for a queue that does not exist, whose answers include an
+ * asynchronous event, and a misaligned write. The region is there only while
+ * its queue is, and not with shadow doorbells, whose tail is in the guest's
+ * memory and whose real doorbell can be an ioeventfd.
+ *
+ * A vCPU may ring while another deletes the queue or resets the controller, and
+ * write @rung or schedule the bottom half after that. So neither belongs to the
+ * queue, and the bottom half looks the queue up: where it is gone, the doorbell
+ * came too late.
+ */
+static bool nvme_sq_doorbell_take(NvmeSQDoorbell *db)
+{
+    NvmeCtrl *n = db->ctrl;
+    uint32_t rung = qatomic_xchg(&db->rung, 0);
+    uint16_t tail = rung & 0xffff;
+    NvmeSQueue *sq = n->sq ? n->sq[db->sqid] : NULL;
+
+    if (!rung || !sq || tail >= sq->size) {
+        return false;
+    }
+
+    trace_pci_nvme_mmio_doorbell_sq(sq->sqid, tail);
+    sq->tail = tail;
+
+    return true;
+}
+
+static void nvme_sq_doorbell_bh(void *opaque)
+{
+    NvmeSQDoorbell *db = opaque;
+    NvmeCtrl *n = db->ctrl;
+    MemReentrancyGuard *guard = &DEVICE(n)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    if (!nvme_sq_doorbell_take(db)) {
+        return;
+    }
+
+    /* These are writes to the device's registers, so before the guard is up. */
+    qemu_flush_coalesced_mmio_buffer();
+
+    guard->engaged_in_io = true;
+    nvme_process_sq(n->sq[db->sqid]);
+    guard->engaged_in_io = engaged;
+}
+
+static uint64_t nvme_sq_doorbell_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NvmeSQDoorbell *db = opaque;
+
+    return nvme_mmio_read(db->ctrl, 0x1000 + (db->sqid << 3) + addr, size);
+}
+
+static void nvme_sq_doorbell_write(void *opaque, hwaddr addr, uint64_t data,
+                                   unsigned size)
+{
+    NvmeSQDoorbell *db = opaque;
+    NvmeCtrl *n = db->ctrl;
+    MemReentrancyGuard *guard = &DEVICE(n)->mem_reentrancy_guard;
+    uint16_t tail = data & 0xffff;
+
+    /* The guard is the BQL's: the device's own DMA to a doorbell comes here. */
+    if (bql_locked() && guard->engaged_in_io) {
+        return;
+    }
+
+    if (likely(!addr && tail < qatomic_read(&db->size))) {
+        qatomic_store_release(&db->rung, tail | NVME_SQ_RUNG);
+        qemu_bh_schedule(db->bh);
+        return;
+    }
+
+    BQL_LOCK_GUARD();
+    qemu_flush_coalesced_mmio_buffer();
+    guard->engaged_in_io = true;
+    nvme_mmio_write(n, 0x1000 + (db->sqid << 3) + addr, data, size);
+    guard->engaged_in_io = false;
+}
+
+static const MemoryRegionOps nvme_sq_doorbell_ops = {
+    .read = nvme_sq_doorbell_read,
+    .write = nvme_sq_doorbell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 2,
+        .max_access_size = 8,
+    },
+};
+
+/* Before the BAR is registered; each doorbell is on once it has a queue. */
+static void nvme_init_sq_doorbells(NvmeCtrl *n)
+{
+    n->sq_db = g_new0(NvmeSQDoorbell, n->num_queues);
+
+    for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+        NvmeSQDoorbell *db = &n->sq_db[sqid];
+        g_autofree char *name = g_strdup_printf("nvme-sq-doorbell-%u", sqid);
+
+        db->ctrl = n;
+        db->sqid = sqid;
+        db->bh = qemu_bh_new(nvme_sq_doorbell_bh, db);
+        memory_region_init_io(&db->mr, OBJECT(n), &nvme_sq_doorbell_ops, db,
+                              name, 4);
+        memory_region_enable_lockless_io(&db->mr);
+        memory_region_set_enabled(&db->mr, false);
+        memory_region_add_subregion(&n->iomem, 0x1000 + (sqid << 3), &db->mr);
+    }
+}
+
+static void nvme_sq_doorbell_on(NvmeSQueue *sq)
+{
+    NvmeCtrl *n = sq->ctrl;
+    NvmeSQDoorbell *db = &n->sq_db[sq->sqid];
+
+    if (!sq->sqid || n->dbbuf_enabled) {
+        return;
+    }
+
+    qatomic_set(&db->size, sq->size);
+    memory_region_set_enabled(&db->mr, true);
+}
+
+/* A tail rung before this counts: the queue is processed if it is kept. */
+static void nvme_sq_doorbell_off(NvmeSQueue *sq)
+{
+    NvmeSQDoorbell *db = &sq->ctrl->sq_db[sq->sqid];
+
+    if (!sq->sqid || !db->size) {
+        return;
+    }
+
+    qatomic_set(&db->size, 0);
+    memory_region_set_enabled(&db->mr, false);
+    if (nvme_sq_doorbell_take(db)) {
+        qemu_bh_schedule(sq->bh);
+    }
+}
+
 static void nvme_free_sq(NvmeSQueue *sq, NvmeCtrl *n)
 {
     uint16_t offset = sq->sqid << 3;
 
+    nvme_sq_doorbell_off(sq);
     n->sq[sq->sqid] = NULL;
     qemu_bh_delete(sq->bh);
     if (sq->ioeventfd_enabled) {
@@ -5409,6 +5571,7 @@ static void __nvme_init_sq(NvmeSQueue *sq)
     cq = n->cq[cqid];
     QTAILQ_INSERT_TAIL(&(cq->sq_list), sq, entry);
     n->sq[sqid] = sq;
+    nvme_sq_doorbell_on(sq);
 }
 
 static void nvme_init_sq(NvmeSQueue *sq, NvmeCtrl *n, uint64_t dma_addr,
@@ -7903,6 +8066,7 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
              */
             sq->db_addr = dbs_addr + (i << 3);
             sq->ei_addr = eis_addr + (i << 3);
+            nvme_sq_doorbell_off(sq);
             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
 
             if (n->params.ioeventfd && sq->sqid != 0) {
@@ -8542,11 +8706,13 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
         }
     }
 
+    memory_region_transaction_begin();
     for (i = 0; i < n->num_queues; i++) {
         if (n->sq[i] != NULL) {
             nvme_free_sq(n->sq[i], n);
         }
     }
+    memory_region_transaction_commit();
     for (i = 0; i < n->num_queues; i++) {
         if (n->cq[i] != NULL) {
             nvme_free_cq(n->cq[i], n);
@@ -9641,6 +9807,7 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
         bar_size = nvme_mbar_size(n->num_queues, 0, NULL, NULL);
         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
                               bar_size);
+        nvme_init_sq_doorbells(n);
         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->iomem);
         ret = msix_init_exclusive_bar(pci_dev, n->params.msix_qsize, 4, errp);
@@ -9666,6 +9833,7 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
                               msix_table_offset);
         memory_region_add_subregion(&n->bar0, 0, &n->iomem);
+        nvme_init_sq_doorbells(n);
 
         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->bar0);
@@ -10223,7 +10391,8 @@ static void nvme_exit(PCIDevice *pci_dev)
     qemu_bh_delete(n->noted_bh);
     g_free(n->noted_cqs);
     g_free(n->cq);
-    g_free(n->sq);
+    /* A vCPU may still ring a doorbell, whose bottom half finds no queue. */
+    g_clear_pointer(&n->sq, g_free);
     g_free(n->aer_reqs);
 
     if (n->params.cmb_size_mb) {
@@ -10764,7 +10933,10 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
     /* The completion queues' heads, as far as the guest rang them */
     qemu_flush_coalesced_mmio_buffer();
 
-    /* cancel all SQ processing BHs */
+    /*
+     * Cancel all SQ processing BHs. The vCPUs are stopped, and a tail one rang
+     * may not be taken yet: it is saved, and its commands start after the load.
+     */
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
 
@@ -10772,6 +10944,9 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
             continue;
         }
 
+        if (i) {
+            nvme_sq_doorbell_take(&n->sq_db[i]);
+        }
         qemu_bh_cancel(sq->bh);
     }
 
@@ -11185,11 +11360,27 @@ static void nvme_instance_init(Object *obj)
                         nvme_set_smart_warning, NULL, NULL);
 }
 
+/* By now no vCPU is in a doorbell's region, which holds the device. */
+static void nvme_instance_finalize(Object *obj)
+{
+    NvmeCtrl *n = NVME(obj);
+
+    if (!n->sq_db) {
+        return;
+    }
+
+    for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+        qemu_bh_delete(n->sq_db[sqid].bh);
+    }
+    g_free(n->sq_db);
+}
+
 static const TypeInfo nvme_info = {
     .name          = TYPE_NVME,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(NvmeCtrl),
     .instance_init = nvme_instance_init,
+    .instance_finalize = nvme_instance_finalize,
     .class_init    = nvme_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_PCIE_DEVICE },

@@ -1336,6 +1336,24 @@ void qtest_writel(QTestState *s, uint64_t addr, uint32_t value)
     qtest_write(s, "writel", addr, value);
 }
 
+void qtest_writels(QTestState *s, const uint64_t *addrs, const uint32_t *values,
+                   int n)
+{
+    g_autoptr(GString) cmds = g_string_new("");
+
+    for (int i = 0; i < n; i++) {
+        g_string_append_printf(cmds, "writel 0x%" PRIx64 " 0x%x\n", addrs[i],
+                               values[i]);
+    }
+
+    /* QEMU reads this much at once, and carries out all it has read. */
+    g_assert_cmpint(cmds->len, <=, 1024);
+    s->ops.send(s, cmds->str);
+    for (int i = 0; i < n; i++) {
+        qtest_rsp(s);
+    }
+}
+
 void qtest_writeq(QTestState *s, uint64_t addr, uint64_t value)
 {
     qtest_write(s, "writeq", addr, value);

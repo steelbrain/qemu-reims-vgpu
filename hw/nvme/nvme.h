@@ -554,6 +554,24 @@ typedef struct NvmeSQueue {
     QTAILQ_ENTRY(NvmeSQueue) entry;
 } NvmeSQueue;
 
+/*
+ * The doorbell of an I/O submission queue, which a vCPU rings without the BQL
+ * (nvme_sq_doorbell_write()). It lives as long as the controller, its queue
+ * comes and goes.
+ */
+typedef struct NvmeSQDoorbell {
+    struct NvmeCtrl *ctrl;
+    MemoryRegion mr;
+    QEMUBH      *bh;
+    uint16_t    sqid;
+    /* The queue's size; 0 while its doorbell is not taken this way */
+    uint32_t    size;
+    /* The last tail rung that is not taken yet, with NVME_SQ_RUNG; else 0 */
+    uint32_t    rung;
+} NvmeSQDoorbell;
+
+#define NVME_SQ_RUNG (1u << 31)
+
 typedef struct NvmeCQueue {
     struct NvmeCtrl *ctrl;
     uint8_t     phase;
@@ -625,6 +643,8 @@ typedef struct NvmeCtrl {
     /* The I/O completion queues whose doorbells are noted, not taken at once */
     unsigned long *noted_cqs;
     QEMUBH      *noted_bh;
+    /* By queue id; that of the admin queue is not used */
+    NvmeSQDoorbell *sq_db;
     bool        qs_created;
     uint32_t    page_size;
     uint16_t    page_bits;

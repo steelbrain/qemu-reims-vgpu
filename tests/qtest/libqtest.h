@@ -599,6 +599,20 @@ void qtest_writew(QTestState *s, uint64_t addr, uint16_t value);
 void qtest_writel(QTestState *s, uint64_t addr, uint32_t value);
 
 /**
+ * qtest_writels:
+ * @s: #QTestState instance to operate on.
+ * @addrs: Guest addresses to write to.
+ * @values: Value being written to each address.
+ * @n: Number of writes, 20 at most.
+ *
+ * Writes 32-bit values to memory, in order, in one turn of QEMU's main loop:
+ * no bottom half or timer runs between two of them, as for the writes of
+ * vCPUs that the main loop is behind with.
+ */
+void qtest_writels(QTestState *s, const uint64_t *addrs, const uint32_t *values,
+                   int n);
+
+/**
  * qtest_writeq:
  * @s: #QTestState instance to operate on.
  * @addr: Guest address to write to.
