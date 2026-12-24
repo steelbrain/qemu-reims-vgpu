@@ -737,6 +737,9 @@ static int nvme_ns_check_constraints(NvmeNamespace *ns, Error **errp)
 
 int nvme_ns_setup(NvmeNamespace *ns, Error **errp)
 {
+    QTAILQ_INIT(&ns->writes);
+    QTAILQ_INIT(&ns->waiting_flushes);
+
     if (nvme_ns_check_constraints(ns, errp)) {
         return -1;
     }
@@ -797,6 +800,7 @@ static void nvme_ns_unrealize(DeviceState *dev)
     uint32_t nsid = ns->params.nsid;
 
     nvme_ns_drain(ns);
+    nvme_ns_forget_writes(ns);
     nvme_ns_shutdown(ns);
     nvme_ns_cleanup(ns);
 

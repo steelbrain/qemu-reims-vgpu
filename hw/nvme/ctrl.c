@@ -196,6 +196,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio-wait.h"
 #include "qemu/bitops.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
@@ -1588,6 +1589,8 @@ static void nvme_post_cqes(void *opaque)
     }
 }
 
+static void nvme_unorder_write(NvmeRequest *req);
+
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
     assert(cq->cqid == req->sq->cqid);
@@ -1607,6 +1610,8 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
 
     qemu_bh_schedule(cq->bh);
+
+    nvme_unorder_write(req);
 }
 
 static void nvme_process_aers(void *opaque)
@@ -3703,13 +3708,30 @@ typedef struct NvmeFlushAIOCB {
     NvmeNamespace *ns;
     uint32_t nsid;
     bool broadcast;
+
+    /* The subsystem's writes that came before it (nvme_order_write()) */
+    uint64_t order;
+    /* On its namespace's waiting_flushes */
+    bool waiting;
+    QTAILQ_ENTRY(NvmeFlushAIOCB) entry;
 } NvmeFlushAIOCB;
+
+static void nvme_do_flush(NvmeFlushAIOCB *iocb);
+static void nvme_flush_ns_cb(void *opaque, int ret);
 
 static void nvme_flush_cancel(BlockAIOCB *acb)
 {
     NvmeFlushAIOCB *iocb = container_of(acb, NvmeFlushAIOCB, common);
 
     iocb->ret = -ECANCELED;
+
+    if (iocb->waiting) {
+        QTAILQ_REMOVE(&iocb->ns->waiting_flushes, iocb, entry);
+        iocb->waiting = false;
+        /* It has nothing in flight that would complete it; this frees it. */
+        nvme_do_flush(iocb);
+        return;
+    }
 
     if (iocb->aiocb) {
         blk_aio_cancel_async(iocb->aiocb);
@@ -3722,7 +3744,97 @@ static const AIOCBInfo nvme_flush_aiocb_info = {
     .cancel_async = nvme_flush_cancel,
 };
 
-static void nvme_do_flush(NvmeFlushAIOCB *iocb);
+/*
+ * The specification has a flush cover the writes that completed before it was
+ * sent. macOS counts on more: it sends its flush with the file system's last
+ * writes under way, waits for the flush alone, and then writes the superblock
+ * that names what they wrote. So a flush covers each write that the device
+ * took before it, from any queue: it waits until none of them is left, and
+ * only then flushes the namespace. Later writes neither hold it up nor wait.
+ *
+ * Each write takes the next number of its subsystem as it is taken from its
+ * queue, and a flush notes how many there were by then. All of it runs under
+ * the BQL.
+ */
+static void nvme_order_write(NvmeRequest *req)
+{
+    NvmeNamespace *ns = req->ns;
+
+    /* A held command that runs again has its place already. */
+    if (req->writes_to) {
+        return;
+    }
+
+    switch (req->cmd.opcode) {
+    case NVME_CMD_WRITE:
+    case NVME_CMD_WRITE_ZEROES:
+    case NVME_CMD_DSM:
+    case NVME_CMD_COPY:
+    case NVME_CMD_ZONE_APPEND:
+    case NVME_CMD_ZONE_MGMT_SEND:
+        break;
+    default:
+        return;
+    }
+
+    req->writes_to = ns;
+    req->order = ns->subsys->nr_writes++;
+    QTAILQ_INSERT_TAIL(&ns->writes, req, write_entry);
+}
+
+static bool nvme_flush_must_wait(NvmeFlushAIOCB *iocb)
+{
+    NvmeRequest *oldest = QTAILQ_FIRST(&iocb->ns->writes);
+
+    return oldest && oldest->order < iocb->order;
+}
+
+/*
+ * Takes a write that is over, however it ended, off its namespace's list, and
+ * starts each flush that it was the last to hold up.
+ */
+static void nvme_unorder_write(NvmeRequest *req)
+{
+    NvmeNamespace *ns = req->writes_to;
+    NvmeFlushAIOCB *iocb, *next;
+
+    if (!ns) {
+        return;
+    }
+
+    req->writes_to = NULL;
+    QTAILQ_REMOVE(&ns->writes, req, write_entry);
+
+    QTAILQ_FOREACH_SAFE(iocb, &ns->waiting_flushes, entry, next) {
+        if (!nvme_flush_must_wait(iocb)) {
+            QTAILQ_REMOVE(&ns->waiting_flushes, iocb, entry);
+            iocb->waiting = false;
+            nvme_flush_ns_cb(iocb, 0);
+        }
+    }
+}
+
+/*
+ * The namespace goes away: a write that is left, as one that is held for the
+ * VM's resume, must not come back to its list, and a flush that waits for it
+ * fails, as the namespace it was to flush is gone.
+ */
+void nvme_ns_forget_writes(NvmeNamespace *ns)
+{
+    NvmeFlushAIOCB *iocb;
+    NvmeRequest *req;
+
+    while ((req = QTAILQ_FIRST(&ns->writes))) {
+        QTAILQ_REMOVE(&ns->writes, req, write_entry);
+        req->writes_to = NULL;
+    }
+
+    while ((iocb = QTAILQ_FIRST(&ns->waiting_flushes))) {
+        QTAILQ_REMOVE(&ns->waiting_flushes, iocb, entry);
+        iocb->waiting = false;
+        nvme_flush_ns_cb(iocb, -ECANCELED);
+    }
+}
 
 static void nvme_flush_ns_cb(void *opaque, int ret)
 {
@@ -3742,6 +3854,12 @@ static void nvme_flush_ns_cb(void *opaque, int ret)
     }
 
     if (ns) {
+        if (nvme_flush_must_wait(iocb)) {
+            iocb->waiting = true;
+            QTAILQ_INSERT_TAIL(&ns->waiting_flushes, iocb, entry);
+            return;
+        }
+
         trace_pci_nvme_flush_ns(iocb->nsid);
 
         iocb->ns = NULL;
@@ -3798,6 +3916,8 @@ static uint16_t nvme_flush(NvmeCtrl *n, NvmeRequest *req)
     iocb->ns = NULL;
     iocb->nsid = 0;
     iocb->broadcast = (nsid == NVME_NSID_BROADCAST);
+    iocb->order = n->subsys->nr_writes;
+    iocb->waiting = false;
 
     if (!iocb->broadcast) {
         if (!nvme_nsid_valid(n, nsid)) {
@@ -4942,6 +5062,7 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
     }
 
     req->ns = ns;
+    nvme_order_write(req);
 
     switch (ns->csi) {
     case NVME_CSI_NVM:
@@ -5083,6 +5204,7 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
             blk_aio_cancel(r->aiocb);
         } else {
             QTAILQ_REMOVE(&sq->out_req_list, r, entry);
+            nvme_unorder_write(r);
         }
     }
 }
@@ -10409,6 +10531,11 @@ static bool pre_save_validate_aer_req(NvmeRequest *req, Error **errp)
         return false;
     }
 
+    if (req->writes_to) {
+        error_setg(errp, "req->writes_to != NULL");
+        return false;
+    }
+
     if (req->sg.flags & NVME_SG_ALLOC) {
         error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
         return false;
@@ -10444,12 +10571,56 @@ static bool pre_save_validate_cq_req(NvmeRequest *req, Error **errp)
         return false;
     }
 
+    if (req->writes_to) {
+        error_setg(errp, "req->writes_to != NULL");
+        return false;
+    }
+
     if (req->sg.flags & NVME_SG_ALLOC) {
         error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
         return false;
     }
 
     return true;
+}
+
+static bool nvme_ctrl_has_held(NvmeCtrl *n)
+{
+    for (int i = 1; i < n->num_queues; i++) {
+        NvmeRequest *req;
+
+        if (!n->sq[i]) {
+            continue;
+        }
+
+        QTAILQ_FOREACH(req, &n->sq[i]->out_req_list, entry) {
+            if (req->held) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/* Whether a command that a drive has to finish is under way. */
+static bool nvme_ctrl_is_busy(NvmeCtrl *n)
+{
+    for (int i = 0; i < n->num_queues; i++) {
+        NvmeRequest *req;
+
+        if (!n->sq[i]) {
+            continue;
+        }
+
+        QTAILQ_FOREACH(req, &n->sq[i]->out_req_list, entry) {
+            if (i || req->cmd.opcode != NVME_ADM_CMD_ASYNC_EV_REQ) {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
@@ -10487,6 +10658,22 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
 
         trace_pci_nvme_pre_save_ns_drain(n, i);
         nvme_ns_drain(ns);
+    }
+
+    /*
+     * A drain finishes only the requests that the drives have by then. What
+     * follows one of those starts after it: the flush that waited for a write,
+     * or the next range of a trim. A held command, and a flush that waits for
+     * it, finish only once the VM runs again.
+     */
+    AIO_WAIT_WHILE_UNLOCKED(NULL, nvme_ctrl_is_busy(n) &&
+                                  !nvme_ctrl_has_held(n));
+
+    if (nvme_ctrl_has_held(n)) {
+        error_setg(errp, "an NVMe command waits for the VM's resume "
+                   "to run again after its drive's error: resume "
+                   "the VM first");
+        return false;
     }
 
     /*
@@ -10536,12 +10723,6 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
                                                  sq->head, sq->tail, sq->size);
 
         QTAILQ_FOREACH(req, &sq->out_req_list, entry) {
-            if (req->held) {
-                error_setg(errp, "an NVMe command waits for the VM's resume "
-                           "to run again after its drive's error: resume "
-                           "the VM first");
-                return false;
-            }
             assert(req->cmd.opcode == NVME_ADM_CMD_ASYNC_EV_REQ);
         }
     }
