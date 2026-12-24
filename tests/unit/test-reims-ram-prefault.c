@@ -10,7 +10,7 @@
 /* Takes all that is left in slices, and answers the bytes. */
 static uint64_t take_all(ReimsRamPrefault *ram, unsigned *slices)
 {
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
     uint64_t bytes = 0;
 
     *slices = 0;
@@ -31,7 +31,7 @@ static uint64_t take_all(ReimsRamPrefault *ram, unsigned *slices)
 static void assert_next(const ReimsRamPrefault *ram, uint64_t gpa,
                         uint64_t size)
 {
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
 
     g_assert_true(reims_ram_prefault_next(ram, &slice));
     g_assert_cmphex(slice.gpa, ==, gpa);
@@ -40,7 +40,7 @@ static void assert_next(const ReimsRamPrefault *ram, uint64_t gpa,
 
 static void assert_none(const ReimsRamPrefault *ram)
 {
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
 
     g_assert_false(reims_ram_prefault_next(ram, &slice));
 }
@@ -64,7 +64,7 @@ static void test_a_pcs_ram_is_taken_once_from_1_mib(void)
 static void test_a_range_over_1_mib_is_taken_from_it(void)
 {
     ReimsRamPrefault ram = { 0 };
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
 
     reims_ram_prefault_map(&ram, 0, 4 * MiB);
     assert_next(&ram, 1 * MiB, 1 * MiB);
@@ -116,7 +116,7 @@ static void remap_low_ram(ReimsRamPrefault *ram, ReimsRamPrefaultSlice *slice)
 static void test_ram_mapped_again_is_taken_from_its_start(void)
 {
     ReimsRamPrefault ram = { 0 };
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
     unsigned slices;
 
     remap_low_ram(&ram, &slice);
@@ -128,7 +128,7 @@ static void test_ram_mapped_again_is_taken_from_its_start(void)
 static void test_a_call_the_remap_fails_costs_nothing(void)
 {
     ReimsRamPrefault ram = { 0 };
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
     unsigned slices;
 
     remap_low_ram(&ram, &slice);
@@ -140,7 +140,7 @@ static void test_a_call_the_remap_fails_costs_nothing(void)
 static void test_a_refusal_leaves_the_range_until_its_next_map(void)
 {
     ReimsRamPrefault ram = { 0 };
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
     unsigned i, slices;
 
     reims_ram_prefault_map(&ram, 4 * GiB, 1 * GiB);
@@ -168,7 +168,7 @@ static void test_a_refusal_leaves_the_range_until_its_next_map(void)
 static void test_an_end_leaves_the_rest(void)
 {
     ReimsRamPrefault ram = { 0 };
-    ReimsRamPrefaultSlice slice;
+    ReimsRamPrefaultSlice slice = { 0 };
 
     reims_ram_prefault_map(&ram, 4 * GiB, 1 * GiB);
     g_assert_true(reims_ram_prefault_next(&ram, &slice));

@@ -178,7 +178,7 @@ static void reims_graphics_prefault_ram_says(ReimsGraphicsPrefault *pf,
 static void reims_graphics_prefault_ram_slice(ReimsGraphicsPrefault *pf)
 {
     bool spared = pf->ops->ram_spared(), cut = false, some = false;
-    ReimsRamPrefaultSlice slice, after;
+    ReimsRamPrefaultSlice slice = { 0 }, after;
     int64_t t0, done;
 
     WITH_QEMU_LOCK_GUARD(&pf->lock) {
