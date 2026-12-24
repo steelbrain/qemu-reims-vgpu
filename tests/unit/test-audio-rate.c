@@ -688,6 +688,52 @@ static void test_cost(void)
     }
 }
 
+/*
+ * A sound cut short leaves nothing at the start of the next: after
+ * st_rate_forget() silence comes out as silence, in as many frames as before.
+ */
+static void test_forget(void)
+{
+    static const int rates[][2] = {
+        { 48000, 48000 }, { 48000, 44100 }, { 44100, 48000 },
+    };
+    size_t r, i, kept, frames[2];
+    int forget;
+
+    for (r = 0; r < ARRAY_SIZE(rates); r++) {
+        for (forget = 0; forget < 2; forget++) {
+            g_autofree struct st_sample *in = tone(rates[r][0], 1000);
+            g_autofree struct st_sample *none = g_new0(struct st_sample, 1000);
+            g_autofree struct st_sample *out = g_new0(struct st_sample, 2000);
+            void *rate = st_rate_start(rates[r][0], rates[r][1]);
+            size_t isamp = 1000, osamp = 2000;
+
+            st_rate_set_out_mhz(rate, rates[r][0],
+                                (int64_t)rates[r][1] * 1000 + 20000);
+            st_rate_flow(rate, in, out, &isamp, &osamp);
+            g_assert_cmpuint(isamp, ==, 1000);
+            if (forget) {
+                st_rate_forget(rate);
+            }
+            isamp = 1000;
+            osamp = 2000;
+            st_rate_flow(rate, none, out, &isamp, &osamp);
+            g_assert_cmpuint(isamp, ==, 1000);
+            frames[forget] = osamp;
+            for (i = 0, kept = 0; i < osamp; i++) {
+                kept += out[i].l || out[i].r;
+            }
+            if (forget) {
+                g_assert_cmpuint(kept, ==, 0);
+            } else {
+                g_assert_cmpuint(kept, >=, DELAY / 2);
+            }
+            st_rate_stop(rate);
+        }
+        g_assert_cmpuint(frames[0], ==, frames[1]);
+    }
+}
+
 /* A rate never trimmed copies its input frame for frame. */
 static void test_untrimmed_copies(void)
 {
@@ -710,6 +756,7 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/rate/untrimmed-copies", test_untrimmed_copies);
     g_test_add_func("/audio/rate/trim-midway", test_trim_midway);
     g_test_add_func("/audio/rate/trim-steps", test_trim_steps);
+    g_test_add_func("/audio/rate/forget", test_forget);
     g_test_add_func("/audio/rate/tones", test_tones);
     g_test_add_func("/audio/rate/over-full-scale", test_over_full_scale);
     g_test_add_func("/audio/mixeng/cut-formats", test_cut_formats);

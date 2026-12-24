@@ -802,6 +802,11 @@ static void audio_mixeng_backend_set_active_out(AudioBackend *be, SWVoiceOut *sw
             AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(s);
 
             hw->pending_disable = 0;
+            if (sw->empty) {
+                /* The end of the sound before is not the start of this one. */
+                st_rate_forget(sw->rate);
+                sw->resample_buf.pos = 0;
+            }
             if (!hw->enabled) {
                 hw->enabled = true;
                 audio_trim_restart(&hw->trim);

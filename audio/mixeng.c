@@ -694,6 +694,19 @@ void st_rate_stop (void *opaque)
 }
 
 /*
+ * @opaque's input begins anew: the filter forgets the RATE_DELAY frames it
+ * still holds back, which would come out ahead of the new sound. Its
+ * position, and so the frames it takes and gives, stay as they are.
+ */
+void st_rate_forget(void *opaque)
+{
+    struct rate *rate = opaque;
+
+    memset(rate->l, 0, sizeof(rate->l));
+    memset(rate->r, 0, sizeof(rate->r));
+}
+
+/*
  * From now on @opaque resamples its input of @inrate Hz to @outrate_mhz
  * millihertz of output. The interpolation goes on from where it stands, so
  * the output has no step where the rate changes. A rate set this way
