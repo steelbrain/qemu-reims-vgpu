@@ -204,6 +204,8 @@ struct ReimsWlanState {
     ReimsWlanSide awdl;
     RvgAwdl *awdl_air;
     char *awdl_socket;
+    /* What its registers of HT and VHT abilities read, from the first on. */
+    uint8_t awdl_abilities[RWL_REG_AWDL_VHT + 12 - RWL_REG_AWDL_HT];
     /* A frame of the guest's waits in the netdev, which takes no other. */
     bool sending;
     /* The netdev holds frames back until the guest has room for them. */
@@ -1046,6 +1048,8 @@ static uint64_t reims_wlan_read(void *opaque, hwaddr addr, unsigned size)
         return s->awdl.status;
     case RWL_REG_AWDL_CHANNELS:
         return s->awdl_air ? rvg_awdl_channels(s->awdl_air) : 0;
+    case RWL_REG_AWDL_HT ... RWL_REG_AWDL_VHT + 8:
+        return ldl_le_p(s->awdl_abilities + (addr - RWL_REG_AWDL_HT));
     default:
         return 0;
     }
@@ -1309,6 +1313,9 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
                        rvg_status_message(status));
             goto fail;
         }
+        rvg_awdl_capabilities(s->awdl_air, s->awdl_abilities,
+                              s->awdl_abilities + RWL_REG_AWDL_VHT -
+                              RWL_REG_AWDL_HT);
     }
     s->wired_back = timer_new_ms(QEMU_CLOCK_VIRTUAL, reims_wlan_wired_back, s);
     s->nic = qemu_new_nic(&reims_wlan_net_info, &s->conf,

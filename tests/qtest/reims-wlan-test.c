@@ -1258,8 +1258,10 @@ static void test_awdl(void)
     args = g_strdup_printf(WLAN_ARGS, extra);
     guest_start(&g, args);
     g_assert_cmphex(reg(&g, RWL_REG_FEATURES), ==, RWL_FEATURE_AWDL);
-    /* Nobody listens there, who could name one. */
+    /* Nobody listens there, who could name one, or what a radio hears. */
     g_assert_cmphex(reg(&g, RWL_REG_AWDL_CHANNELS), ==, 0);
+    g_assert_cmphex(reg(&g, RWL_REG_AWDL_HT), ==, 0);
+    g_assert_cmphex(reg(&g, RWL_REG_AWDL_VHT + 8), ==, 0);
     /* It runs with the Wi-Fi stopped, which `running` goes by. */
     g.awdl = true;
     describe(&g);
