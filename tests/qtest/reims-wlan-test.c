@@ -23,7 +23,10 @@
  *    with every end of the device; and the wired card's address in place of
  *    the guest's own as a DHCP server sees it, with each frame that is to stay
  *    as it is;
- *  - a host with no NetworkManager, whose guest finds no network.
+ *  - a host with no NetworkManager, whose guest finds no network;
+ *  - AWDL's side: not there without its property, started and stopped apart
+ *    from the Wi-Fi's, its requests answered, its frames taken, and a harm to
+ *    either side that leaves the other running.
  */
 
 #include "qemu/osdep.h"
@@ -58,6 +61,8 @@ typedef struct Guest {
     int host; /* the other end of the netdev */
     /* The guest's own index of each ring. */
     uint32_t next[RWL_RINGS];
+    /* What the ring helpers work: AWDL's side, or the Wi-Fi's. */
+    bool awdl;
 } Guest;
 
 static uint32_t reg(Guest *g, uint32_t at)
@@ -154,10 +159,12 @@ static void describe(Guest *g)
 
 static uint32_t start(Guest *g)
 {
-    set_reg(g, RWL_REG_CONFIG_LO, CONFIG_AT);
-    set_reg(g, RWL_REG_CONFIG_HI, 0);
-    set_reg(g, RWL_REG_CONTROL, RWL_CONTROL_START);
-    return reg(g, RWL_REG_STATUS);
+    set_reg(g, g->awdl ? RWL_REG_AWDL_CONFIG_LO : RWL_REG_CONFIG_LO,
+            CONFIG_AT);
+    set_reg(g, g->awdl ? RWL_REG_AWDL_CONFIG_HI : RWL_REG_CONFIG_HI, 0);
+    set_reg(g, g->awdl ? RWL_REG_AWDL_CONTROL : RWL_REG_CONTROL,
+            RWL_CONTROL_START);
+    return reg(g, g->awdl ? RWL_REG_AWDL_STATUS : RWL_REG_STATUS);
 }
 
 static uint32_t index_of(Guest *g, uint32_t ring, size_t field)
@@ -187,7 +194,7 @@ static void put(Guest *g, uint32_t ring, const void *bytes, uint32_t len)
     g->next[ring]++;
     qtest_writel(g->qts, RING_AT(ring) + offsetof(RwlRingState, producer),
                  g->next[ring]);
-    set_reg(g, RWL_REG_DOORBELL, 1u << ring);
+    set_reg(g, g->awdl ? RWL_REG_AWDL_DOORBELL : RWL_REG_DOORBELL, 1u << ring);
 }
 
 /* Takes the next slot the device filled, and gives it back. */
@@ -1219,6 +1226,81 @@ static void test_not_wired(void)
 }
 #endif
 
+#ifndef _WIN32
+/*
+ * AWDL with nobody at its air's socket, so that the host answers that it
+ * cannot have it on. Both sides use the same guest memory, one after the
+ * other: the one that is started was described last.
+ */
+static void test_awdl(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("reims-wlan-XXXXXX", NULL);
+    g_autofree char *extra = NULL;
+    g_autofree char *args = NULL;
+    uint8_t record[RWL_AWDL_EVENT_MAX];
+    uint8_t power[sizeof(RwlAwdlPower)] = { };
+    uint8_t frame[RWL_FRAME_MIN] = { };
+    Guest g;
+
+    if (!guest_open(&g)) {
+        return;
+    }
+    /* Without the property the registers read 0 and take nothing. */
+    g_assert_cmphex(reg(&g, RWL_REG_FEATURES), ==, 0);
+    describe(&g);
+    g.awdl = true;
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_STOPPED);
+    guest_close(&g);
+
+    memset(&g, 0, sizeof(g));
+    extra = g_strdup_printf("\"awdl\":\"%s/air\",", dir);
+    args = g_strdup_printf(WLAN_ARGS, extra);
+    guest_start(&g, args);
+    g_assert_cmphex(reg(&g, RWL_REG_FEATURES), ==, RWL_FEATURE_AWDL);
+    /* It runs with the Wi-Fi stopped, which `running` goes by. */
+    g.awdl = true;
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    g_assert_cmpint(reg(&g, RWL_REG_STATUS), ==, RWL_STATUS_STOPPED);
+    g_assert_false(running(&g));
+    stl_le_p(power, RWL_AWDL_REQUEST_POWER);
+    stl_le_p(power + 4, sizeof(power));
+    stl_le_p(power + offsetof(RwlAwdlPower, on), 1);
+    power[offsetof(RwlAwdlPower, address)] = 2;
+    put(&g, RWL_RING_REQUEST, power, sizeof(power));
+    g_assert_cmpint(take(&g, RWL_RING_EVENT, record, sizeof(record)), ==,
+                    sizeof(RwlAwdlState));
+    g_assert_cmpint(ldl_le_p(record), ==, RWL_AWDL_EVENT_STATE);
+    g_assert_cmpint(ldl_le_p(record + offsetof(RwlAwdlState, state)), ==,
+                    RWL_AWDL_BUSY);
+    put(&g, RWL_RING_TRANSMIT, frame, sizeof(frame));
+    await_index(&g, RWL_RING_TRANSMIT, offsetof(RwlRingState, consumer), 1);
+    /* An index no ring can hold ends it, and leaves the Wi-Fi to start. */
+    qtest_writel(g.qts, RING_AT(RWL_RING_REQUEST) +
+                 offsetof(RwlRingState, producer), SLOTS + 2);
+    set_reg(&g, RWL_REG_AWDL_DOORBELL, 1u << RWL_RING_REQUEST);
+    while (reg(&g, RWL_REG_AWDL_STATUS) != RWL_STATUS_REFUSED) {
+        g_usleep(1000);
+    }
+    g.awdl = false;
+    describe(&g);
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    g_assert_cmpint(reg(&g, RWL_REG_AWDL_STATUS), ==, RWL_STATUS_REFUSED);
+    /* The other way round: the Wi-Fi stops, and AWDL runs on. */
+    g.awdl = true;
+    g_assert_cmpint(start(&g), ==, RWL_STATUS_RUNNING);
+    set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
+    g_assert_cmpint(reg(&g, RWL_REG_AWDL_STATUS), ==, RWL_STATUS_RUNNING);
+    /* Bus mastering off, and a reset, end both. */
+    qpci_config_writew(g.dev, PCI_COMMAND, PCI_COMMAND_MEMORY);
+    g_assert_cmpint(reg(&g, RWL_REG_AWDL_STATUS), ==, RWL_STATUS_STOPPED);
+    g_free(g.dev);
+    qpci_free_pc(g.bus);
+    qtest_quit(g.qts);
+    g_rmdir(dir);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1239,6 +1321,7 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-wlan/interrupt-to-config",
                    test_interrupt_to_config);
 #endif
+    qtest_add_func("/reims-wlan/awdl", test_awdl);
     qtest_add_func("/reims-wlan/wired", test_wired);
     qtest_add_func("/reims-wlan/not-wired", test_not_wired);
 #endif
