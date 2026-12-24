@@ -23,6 +23,10 @@
  * or an update restarts: QEMU's streams must reach the new one, with no
  * restart of the VM.
  *
+ * Two more have an output each: a sink, and the stand-in PipeWire makes where
+ * there is none. QEMU says at its start that there is no output device beside
+ * a daemon with neither and one with the stand-in, and only there.
+ *
  * A watcher process kills each daemon and removes its directory however the
  * test ends, a SIGKILL included; the daemons read no system or user
  * configuration and reach no D-Bus. Without a pipewire binary on PATH every
@@ -104,6 +108,8 @@ static int64_t clock_ns(QTestState *qts)
 typedef struct {
     /* Whether it loads libpipewire-module-access. */
     bool access;
+    /* The name of the one sink it has, if any. */
+    const char *sink;
     char *dir;
     pid_t pid;
     pid_t watcher;
@@ -118,6 +124,9 @@ static Daemon pwd = { .access = true };
 static Daemon pwd_closed = { .access = false };
 /* The daemon that is started again. */
 static Daemon pwd_again = { .access = true };
+/* The daemons with a sink: one to hear, and PipeWire's stand-in. */
+static Daemon pwd_sink = { .access = true, .sink = "speakers" };
+static Daemon pwd_dummy = { .access = true, .sink = "auto_null" };
 
 /* Remove the daemon's directory and what it holds. */
 static bool dir_remove(const char *dir)
@@ -215,6 +224,7 @@ static void daemon_run(Daemon *d);
 static void daemon_start(Daemon *d)
 {
     g_autofree char *conf = NULL;
+    g_autofree char *sink = NULL;
 
     /*
      * In /tmp, not TMPDIR: the daemon's socket paths must fit a sockaddr_un
@@ -223,6 +233,17 @@ static void daemon_start(Daemon *d)
     d->dir = g_strdup("/tmp/qtest-pipewire-XXXXXX");
     g_assert_nonnull(g_mkdtemp(d->dir));
 
+    if (d->sink) {
+        sink = g_strdup_printf("context.objects = [ { factory = adapter\n"
+                               "    args = {\n"
+                               "        factory.name = "
+                               "support.null-audio-sink\n"
+                               "        node.name = %s\n"
+                               "        media.class = Audio/Sink\n"
+                               "        object.linger = true\n"
+                               "        audio.position = [ FL FR ]\n"
+                               "    } } ]\n", d->sink);
+    }
     conf = g_strconcat("context.properties = {\n"
                        "    core.daemon = true\n"
                        "    core.name = pipewire-0\n"
@@ -231,7 +252,7 @@ static void daemon_start(Daemon *d)
                        "context.modules = [\n" CONF_MODULES,
                        d->access ?
                        "    { name = libpipewire-module-access }\n" : "",
-                       "]\n", NULL);
+                       "]\n", sink, NULL);
     write_conf(d, "pipewire.conf", conf);
     write_conf(d, "client.conf",
                "context.properties = {\n"
@@ -247,7 +268,8 @@ static void daemon_run(Daemon *d)
 {
     g_autofree char *logpath = g_build_filename(d->dir, "pipewire.log", NULL);
     g_autofree char *sock = g_build_filename(d->dir, "pipewire-0", NULL);
-    Daemon *others[] = { &pwd, &pwd_closed, &pwd_again };
+    Daemon *others[] = { &pwd, &pwd_closed, &pwd_again, &pwd_sink,
+                         &pwd_dummy };
     pid_t parent = getpid();
     int64_t deadline;
     int fds[2];
@@ -674,6 +696,41 @@ static void test_hda_daemon_again(void)
     hda_end(&h);
 }
 
+/* Whether QEMU says at its start that the daemon has no output device. */
+static bool says_no_output(Daemon *d)
+{
+    Hda h = { 0 };
+    g_autofree char *errors = g_build_filename(d->dir, "qemu.err", NULL);
+    /* The shell that starts QEMU reads this. */
+    g_autofree char *more = g_strdup_printf("2> %s", errors);
+    g_autofree char *text = NULL;
+
+    hda_start_with(&h, more);
+    hda_end(&h);
+    g_assert_true(g_file_get_contents(errors, &text, NULL, NULL));
+    g_printerr(TEST ": beside %s: %s\n", d->sink ? d->sink : "no sink",
+               *text ? text : "QEMU said nothing");
+    return strstr(text, "pipewire: no sound output device");
+}
+
+/*
+ * A guest whose sound plays nowhere is told of at QEMU's start: beside a
+ * daemon with no sink and one with PipeWire's own stand-in, and not beside
+ * one with an output.
+ */
+static void test_no_output(void)
+{
+    if (!daemon_ensure(&pwd)) {
+        g_test_skip("no pipewire binary on PATH");
+        return;
+    }
+    g_assert_true(says_no_output(&pwd));
+    g_assert_true(daemon_ensure(&pwd_dummy));
+    g_assert_true(says_no_output(&pwd_dummy));
+    g_assert_true(daemon_ensure(&pwd_sink));
+    g_assert_false(says_no_output(&pwd_sink));
+}
+
 /* virtio-sound capture, on an input-only virtio-sound-pci. */
 
 #define SND_PERIOD  4800
@@ -984,6 +1041,8 @@ int main(int argc, char **argv)
                            test_hda_no_answer);
             qtest_add_func("/audio-pipewire/hda-output/daemon-again",
                            test_hda_daemon_again);
+            qtest_add_func("/audio-pipewire/hda-output/no-output",
+                           test_no_output);
         }
         if (qtest_has_device("virtio-sound-pci")) {
             qtest_add_func("/audio-pipewire/virtio-sound/capture",
@@ -1000,5 +1059,7 @@ int main(int argc, char **argv)
     daemon_stop(&pwd);
     daemon_stop(&pwd_closed);
     daemon_stop(&pwd_again);
+    daemon_stop(&pwd_sink);
+    daemon_stop(&pwd_dummy);
     return ret;
 }

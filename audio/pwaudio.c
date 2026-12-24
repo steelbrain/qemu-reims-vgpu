@@ -1270,10 +1270,42 @@ static const struct pw_core_events core_events = {
     .error = on_core_error,
 };
 
+/* Whether PipeWire has a node a person can hear, of all it has. */
+static void
+on_global(void *data, uint32_t id, uint32_t permissions, const char *type,
+          uint32_t version, const struct spa_dict *props)
+{
+    bool *output = data;
+    const char *class, *name;
+
+    if (!props || !g_str_equal(type, PW_TYPE_INTERFACE_Node)) {
+        return;
+    }
+    class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    /*
+     * auto_null is the stand-in, "Dummy Output" to its user, which PipeWire
+     * makes itself where there is no other and which plays nowhere.
+     */
+    if (class && (g_str_has_prefix(class, "Audio/Sink") ||
+                  g_str_equal(class, "Audio/Duplex")) &&
+        g_strcmp0(name, "auto_null")) {
+        *output = true;
+    }
+}
+
+static const struct pw_registry_events registry_events = {
+    PW_VERSION_REGISTRY_EVENTS,
+    .global = on_global,
+};
+
 static bool
 audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
 {
     AudioPw *pw = AUDIO_PW(abe);
+    struct pw_registry *registry;
+    struct spa_hook registry_listener = { 0 };
+    bool output = false;
 
     assert(dev->driver == AUDIODEV_DRIVER_PIPEWIRE);
     trace_pw_audio_init();
@@ -1318,6 +1350,13 @@ audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
         goto fail;
     }
 
+    /* PipeWire names all it has before it answers the sync below. */
+    registry = pw_core_get_registry(pw->core, PW_VERSION_REGISTRY, 0);
+    if (registry) {
+        pw_registry_add_listener(registry, &registry_listener,
+                                 &registry_events, &output);
+    }
+
     /*
      * A sync that fails, a core error in place of its done (on_core_error
      * says it) or no answer by PW_SYNC_WAIT_NS (wait_resync says it), keeps
@@ -1326,7 +1365,15 @@ audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
      * -audiodev named on the command line has no other backend to fall back
      * to, so failing here would end QEMU at its start.
      */
-    wait_resync(pw);
+    if (wait_resync(pw) == 0 && registry && !output) {
+        /* reims-ctl looks for these words, to say it at the VM's start. */
+        warn_report("pipewire: no sound output device: the guest's sound "
+                    "plays nowhere");
+    }
+    if (registry) {
+        spa_hook_remove(&registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)registry);
+    }
     pw_thread_loop_unlock(pw->thread_loop);
     return true;
 
