@@ -200,7 +200,7 @@ static void boot_with(Guest *g, const char *props)
     schedule(g, false);
     qpci_io_writel(g->hc.dev, g->hc.bar, UHCI_USBFLBASEADD, g->frames);
     qpci_io_writew(g->hc.dev, g->hc.bar, UHCI_USBCMD, UHCI_CMD_RS);
-    port_write(g, UHCI_PORT_EN);
+    port_reset(g); /* a device QEMU looked for has had none yet */
     /* this is behind the resets of the machine's own start */
     ask(g, get_descriptor, NULL);
     check_answers(g);
