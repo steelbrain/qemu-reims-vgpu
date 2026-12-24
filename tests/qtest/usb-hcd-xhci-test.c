@@ -1634,6 +1634,11 @@ static void test_xhci_reims_bt_long_transfers(void)
 /* The socket of the service that shares the host's adapter (reims-vgpu). */
 #define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
 #define BT_SERVICE     BT_SERVICE_DIR "/guests"
+/*
+ * An address a host made up for its machine (locally administered). With an
+ * adapter's own, the device first asks the service whether it has that one.
+ */
+#define BT_OWN_ADDRESS "02:22:33:44:55:66"
 
 /*
  * Listens where the service does, so that the test gives the adapter its
@@ -1754,7 +1759,7 @@ static void test_xhci_reims_bt_data_after_events(void)
         return;
     }
 
-    xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+    xhci_test_start(&x, "-device usb-reims-bt,address=" BT_OWN_ADDRESS);
     control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
     bt_control(&x, &control, set_configuration, NULL, 0);
     events = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
@@ -1829,7 +1834,7 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
         return;
     }
 
-    xhci_test_start(&x, "-device usb-reims-bt,address=00:22:33:44:55:66");
+    xhci_test_start(&x, "-device usb-reims-bt,address=" BT_OWN_ADDRESS);
     control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
     bt_control(&x, &control, set_configuration, NULL, 0);
     xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 16);
