@@ -45,7 +45,8 @@ void hvf_nested_virt_enable(bool nested_virt);
  * macOS charges a page of ordinary anonymous memory to the process once for
  * QEMU's mapping of it and once more for the guest's, so a guest's RAM counts
  * twice in the process's physical footprint, the figure that Activity Monitor
- * shows. The hypervisor's own allocations count once.
+ * shows. The hypervisor's own allocations count once. They are there from
+ * macOS 12.1 on an Apple silicon Mac and from 12.0 on an Intel one.
  *
  * Returns memory aligned to the host's page size, for hvf_ram_free, or NULL
  * where the hypervisor has none to give.
