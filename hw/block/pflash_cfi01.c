@@ -90,11 +90,24 @@ struct PFlashCFI01 {
      * stop action (a host disk with no space, by -drive's default
      * werror=enospc), [dirty_start, dirty_end), empty where dirty_start is
      * not below dirty_end: written again from storage as the VM resumes
-     * (pflash_rewrite_cb).
+     * (pflash_vm_state_cb).
      */
     uint64_t dirty_start;
     uint64_t dirty_end;
     VMChangeStateEntry *rewrite;
+
+    /*
+     * The bytes of storage that single byte programs changed one after
+     * another and the drive does not have yet, [program_start, program_end),
+     * empty where they are equal. Firmware programs a variable, or all of its
+     * variable store, a byte at a time, and a write to the drive for each
+     * takes most of the time of it. They go to the drive in one write, with
+     * the addresses ascending as they were programmed, before the guest can
+     * see any of them done and before the next change of the flash
+     * (pflash_program_flush).
+     */
+    uint64_t program_start;
+    uint64_t program_end;
 
     /* block update buffer */
     unsigned char *blk_bytes;
@@ -102,6 +115,13 @@ struct PFlashCFI01 {
 };
 
 static int pflash_post_load(void *opaque, int version_id);
+static void pflash_program_flush(PFlashCFI01 *pfl);
+
+static int pflash_pre_save(void *opaque)
+{
+    pflash_program_flush(opaque);
+    return 0;
+}
 
 static bool pflash_blk_write_state_needed(void *opaque)
 {
@@ -126,6 +146,7 @@ static const VMStateDescription vmstate_pflash = {
     .name = "pflash_cfi01",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = pflash_pre_save,
     .post_load = pflash_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(wcycle, PFlashCFI01),
@@ -256,6 +277,7 @@ static uint32_t pflash_devid_query(PFlashCFI01 *pfl, hwaddr offset)
 
 static void pflash_set_to_read_array_mode(PFlashCFI01 *pfl)
 {
+    pflash_program_flush(pfl);
     /*
      * Reset the flash device to its "just read the data" mode.
      * The command 0x00 is not assigned by the CFI open standard,
@@ -436,16 +458,41 @@ static void pflash_update(PFlashCFI01 *pfl, int offset,
 }
 
 /*
- * As the VM resumes, writes the bytes whose write failed under the drive's
- * stop action again from storage (pflash_update): where it fails again so,
- * they stay to write and QEMU pauses the VM again.
+ * Writes the bytes programmed since the last write to the drive. Called
+ * before all that shows the guest a program is done, or that needs the drive
+ * to have it: a read of the flash, of its status or its bytes; a command
+ * other than another program, among them the one back to reading, with which
+ * firmware ends each run; a program elsewhere than right behind the last;
+ * a reset; a stop of the VM; and the saving of its state. So a kill of QEMU
+ * loses only bytes the guest was still programming, and the drive gets the
+ * changes of the flash in the guest's order.
  */
-static void pflash_rewrite_cb(void *opaque, bool running, RunState state)
+static void pflash_program_flush(PFlashCFI01 *pfl)
+{
+    uint64_t start = pfl->program_start, end = pfl->program_end;
+
+    if (start < end) {
+        pfl->program_start = pfl->program_end = 0;
+        pflash_update(pfl, start, end - start);
+    }
+}
+
+/*
+ * As the VM stops, writes the bytes the guest was programming. As it
+ * resumes, writes the bytes whose write failed under the drive's stop action
+ * again from storage (pflash_update): where it fails again so, they stay to
+ * write and QEMU pauses the VM again.
+ */
+static void pflash_vm_state_cb(void *opaque, bool running, RunState state)
 {
     PFlashCFI01 *pfl = opaque;
     uint64_t start = pfl->dirty_start, end = pfl->dirty_end;
 
-    if (!running || start >= end) {
+    if (!running) {
+        pflash_program_flush(pfl);
+        return;
+    }
+    if (start >= end) {
         return;
     }
 
@@ -527,6 +574,9 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
     switch (pfl->wcycle) {
     case 0:
         /* read mode */
+        if (cmd != 0x10 && cmd != 0x40) {
+            pflash_program_flush(pfl);
+        }
         switch (cmd) {
         case 0x00: /* This model reset value for READ_ARRAY (not CFI) */
             goto mode_read_array;
@@ -588,8 +638,12 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
         case 0x40: /* Single Byte Program */
             trace_pflash_write(pfl->name, "single byte program (1)");
             if (!pfl->ro) {
+                if (offset != pfl->program_end) {
+                    pflash_program_flush(pfl);
+                    pfl->program_start = offset;
+                }
                 pflash_data_write(pfl, offset, value, width, be);
-                pflash_update(pfl, offset, width);
+                pfl->program_end = offset + width;
             } else {
                 pfl->status |= 0x10; /* Programming error */
             }
@@ -714,6 +768,7 @@ static MemTxResult pflash_mem_read_with_attrs(void *opaque, hwaddr addr, uint64_
     PFlashCFI01 *pfl = opaque;
     bool be = !!(pfl->features & (1 << PFLASH_BE));
 
+    pflash_program_flush(pfl);
     if ((pfl->features & (1 << PFLASH_SECURE)) && !attrs.secure) {
         *value = pflash_data_read(opaque, addr, len, be);
     } else {
@@ -920,7 +975,8 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
     if (pfl->blk && !pfl->ro) {
         /* blk_error_action()'s stop records its error in the I/O status */
         blk_iostatus_enable(pfl->blk);
-        pfl->rewrite = qemu_add_vm_change_state_handler(pflash_rewrite_cb, pfl);
+        pfl->rewrite = qemu_add_vm_change_state_handler(pflash_vm_state_cb,
+                                                        pfl);
     }
 }
 
