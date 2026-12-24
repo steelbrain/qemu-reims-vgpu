@@ -743,32 +743,6 @@ static bool reims_wlan_let_frames_in(ReimsWlanState *s)
     return reims_wlan_running(s);
 }
 
-static void reims_wlan_work(void *opaque)
-{
-    ReimsWlanState *s = opaque;
-    bool more = false;
-
-    /* This keeps the device, too, where a step of it takes it off its bus. */
-    RCU_READ_LOCK_GUARD();
-    /* A stopped VM's memory is left as it is; its next start runs this. */
-    if (!runstate_is_running()) {
-        return;
-    }
-    reims_wlan_awdl_work(s);
-    if (!reims_wlan_running(s)) {
-        return;
-    }
-    if (s->link_up) {
-        reims_wlan_set_wired(s, true);
-    }
-    if (reims_wlan_take_requests(s, &more) &&
-        reims_wlan_give_events(s, &more) &&
-        reims_wlan_send_frames(s, &more) &&
-        reims_wlan_let_frames_in(s) && more) {
-        qemu_bh_schedule(s->work);
-    }
-}
-
 /*
  * AWDL's three steps: its records both ways, and the frames both ways. None
  * waits for a netdev. What the library has for the guest stays there while the
@@ -779,7 +753,7 @@ static bool reims_wlan_awdl_take(ReimsWlanState *s, uint32_t which, bool *more)
     ReimsWlanSide *side = &s->awdl;
     ReimsWlanRing *r = &side->ring[which];
     bool frames = which == RWL_RING_TRANSMIT;
-    uint8_t bytes[MAX(RWL_AWDL_REQUEST_MAX, RWL_FRAME_MAX)];
+    uint8_t bytes[MAX_CONST(RWL_AWDL_REQUEST_MAX, RWL_FRAME_MAX)];
     uint32_t most = frames ? RWL_FRAME_MAX : RWL_AWDL_REQUEST_MAX;
     uint32_t n, len, done = 0;
     MemTxResult result;
@@ -826,7 +800,7 @@ static bool reims_wlan_awdl_take(ReimsWlanState *s, uint32_t which, bool *more)
 static bool reims_wlan_awdl_give(ReimsWlanState *s, uint32_t which, bool *more)
 {
     ReimsWlanSide *side = &s->awdl;
-    uint8_t bytes[MAX(RWL_AWDL_EVENT_MAX, RWL_FRAME_MAX)];
+    uint8_t bytes[MAX_CONST(RWL_AWDL_EVENT_MAX, RWL_FRAME_MAX)];
     uint32_t n, done = 0;
     size_t len;
 
@@ -865,6 +839,32 @@ static void reims_wlan_awdl_work(ReimsWlanState *s)
         reims_wlan_awdl_give(s, RWL_RING_EVENT, &more) &&
         reims_wlan_awdl_take(s, RWL_RING_TRANSMIT, &more) &&
         reims_wlan_awdl_give(s, RWL_RING_RECEIVE, &more) && more) {
+        qemu_bh_schedule(s->work);
+    }
+}
+
+static void reims_wlan_work(void *opaque)
+{
+    ReimsWlanState *s = opaque;
+    bool more = false;
+
+    /* This keeps the device, too, where a step of it takes it off its bus. */
+    RCU_READ_LOCK_GUARD();
+    /* A stopped VM's memory is left as it is; its next start runs this. */
+    if (!runstate_is_running()) {
+        return;
+    }
+    reims_wlan_awdl_work(s);
+    if (!reims_wlan_running(s)) {
+        return;
+    }
+    if (s->link_up) {
+        reims_wlan_set_wired(s, true);
+    }
+    if (reims_wlan_take_requests(s, &more) &&
+        reims_wlan_give_events(s, &more) &&
+        reims_wlan_send_frames(s, &more) &&
+        reims_wlan_let_frames_in(s) && more) {
         qemu_bh_schedule(s->work);
     }
 }
