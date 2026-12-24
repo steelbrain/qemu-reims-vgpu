@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# A small read of what the host has in its page cache is copied where it is
+# asked for; every other read of an image file goes to a worker thread, and each
+# gives the same bytes. qemu-io's trace tells which way a read went.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import re
+
+import iotests
+from iotests import qemu_img, qemu_io
+
+SIZE = 1024 * 1024
+MOST = 64 * 1024
+OLD, NEW = 0xaa, 0xbb
+
+img = os.path.join(iotests.test_dir, 'cached.img')
+events = os.path.join(iotests.test_dir, 'cached-events')
+trace = os.path.join(iotests.test_dir, 'cached-trace')
+
+
+def nowait_supported(path):
+    """Whether the host reads a file of path's file system without waiting."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.preadv(fd, [bytearray(4096)], 0, os.RWF_NOWAIT)
+    except BlockingIOError:
+        pass
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def drop():
+    """The image leaves the page cache. Returns whether it did."""
+    fd = os.open(img, os.O_RDWR)
+    try:
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.preadv(fd, [bytearray(4096)], 0, os.RWF_NOWAIT)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+class TestCachedReads(iotests.QMPTestCase):
+    def setUp(self):
+        with open(img, 'wb') as f:
+            f.write(bytes([OLD]) * SIZE)
+        with open(events, 'w', encoding='utf-8') as f:
+            f.write('file_read_cached\nthread_pool_submit_aio\n')
+
+    def tearDown(self):
+        for path in (img, events, trace):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def io(self, *cmds, opts=('-f', 'raw')):
+        """Runs cmds: what each read without a worker gave, and how many
+        requests went to a worker."""
+        if os.path.exists(trace):
+            os.remove(trace)
+        args = ['--trace', f'events={events},file={trace}', *opts]
+        for cmd in cmds:
+            args += ['-c', cmd]
+        out = qemu_io(*args, img).stdout
+        self.assertNotIn('failed', out)
+        self.assertNotIn('error', out)
+        with open(trace, encoding='utf-8') as f:
+            text = f.read()
+        tried = re.findall(r'file_read_cached .* bytes (\d+) ret (-?\d+)',
+                           text)
+        return ([(int(size), int(ret)) for size, ret in tried],
+                len(re.findall('thread_pool_submit_aio ', text)))
+
+    def test_in_memory(self):
+        tried, workers = self.io(f'read -P {OLD} 4k 4k',
+                                 f'readv -P {OLD} 8k 512 3584 4k',
+                                 f'read -P {OLD} 0 {MOST}')
+        self.assertEqual(tried, [(4096, 4096), (8192, 8192), (MOST, MOST)])
+        self.assertEqual(workers, 0)
+
+    def test_large(self):
+        tried, workers = self.io(f'read -P {OLD} 0 {MOST + 512}')
+        self.assertEqual(tried, [])
+        self.assertEqual(workers, 1)
+
+    def test_not_in_memory(self):
+        if not drop():
+            self.case_skip('the file stays in the page cache')
+        tried, workers = self.io(f'read -P {OLD} 512k 4k')
+        self.assertEqual(len(tried), 1)
+        self.assertLess(tried[0][1], 4096)
+        self.assertEqual(workers, 1)
+
+    def test_partly_in_memory(self):
+        if not drop():
+            self.case_skip('the file stays in the page cache')
+        fd = os.open(img, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+        os.pread(fd, 16384, 0)
+        os.close(fd)
+        tried, workers = self.io(f'read -P {OLD} 0 {MOST}')
+        self.assertEqual(len(tried), 1)
+        self.assertLess(tried[0][1], MOST)
+        self.assertEqual(workers, 1)
+
+    def test_hole(self):
+        os.truncate(img, 0)
+        os.truncate(img, SIZE)
+        tried, _ = self.io('read -P 0 64k 4k', 'read -P 0 64k 4k')
+        self.assertEqual(len(tried), 2)
+
+    def test_file_end(self):
+        os.truncate(img, 1000)
+        tried, workers = self.io(f'read -P {OLD} -s 0 -l 1000 0 1024',
+                                 'read -P 0 -s 1000 -l 24 0 1024')
+        self.assertEqual(tried, [(1024, 1000), (1024, 1000)])
+        self.assertEqual(workers, 2)
+
+    def test_written(self):
+        # A read sees each write and discard that ended before it.
+        tried, _ = self.io(f'write -P {NEW} 4k 8k', f'read -P {NEW} 4k 8k',
+                           'write -z 8k 4k', 'read -P 0 8k 4k',
+                           f'read -P {NEW} 4k 4k',
+                           f'aio_write -P {OLD} 4k 4k', 'aio_flush',
+                           f'read -P {OLD} 4k 4k')
+        self.assertEqual(len(tried), 4)
+
+    def test_qcow2(self):
+        qemu_img('create', '-f', 'qcow2', img, str(SIZE))
+        opts = ('-f', 'qcow2', '-d', 'unmap')
+        self.io(f'write -P {OLD} 0 256k', opts=opts)
+        tried, _ = self.io(f'read -P {OLD} 64k 4k', 'discard 64k 64k',
+                           'read -P 0 64k 4k', f'write -P {NEW} 64k 4k',
+                           f'read -P {NEW} 64k 4k', 'read -P 0 68k 4k',
+                           f'read -P {OLD} 128k 64k', opts=opts)
+        self.assertTrue(tried)
+
+    def test_cache_none(self):
+        try:
+            os.close(os.open(img, os.O_RDONLY | os.O_DIRECT))
+        except OSError:
+            self.case_skip('no O_DIRECT here')
+        tried, workers = self.io(f'read -P {OLD} 0 4k',
+                                 opts=('-f', 'raw', '-t', 'none'))
+        self.assertEqual(tried, [])
+        self.assertGreaterEqual(workers, 1)
+
+
+if __name__ == '__main__':
+    with open(img, 'wb') as probe:
+        probe.write(bytes(4096))
+    supported = hasattr(os, 'RWF_NOWAIT') and nowait_supported(img)
+    os.remove(img)
+    if not supported:
+        iotests.notrun('the host has no reads that do not wait')
+    iotests.main(supported_fmts=['raw'],
+                 supported_protocols=['file'],
+                 supported_platforms=['linux'],
+                 supported_aio_modes=['threads'],
+                 supported_cache_modes=['writeback'])

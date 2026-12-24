@@ -185,6 +185,7 @@ typedef struct BDRVRawState {
     bool force_alignment;
     bool drop_cache;
     bool check_cache_dropped;
+    bool no_cached_reads; /* the host refused preadv2() with RWF_NOWAIT */
     struct {
         uint64_t discard_nb_ok;
         uint64_t discard_nb_failed;
@@ -2626,6 +2627,47 @@ static inline bool raw_check_linux_aio(BDRVRawState *s)
 }
 #endif
 
+/* A read that is copied where it is asked for, not by a worker thread */
+#define RAW_CACHED_READ_MAX (64 * KiB)
+
+/*
+ * Reads @bytes that the host has in its page cache, without a worker thread:
+ * the two hand-overs to one and back cost more than a small copy does. Returns
+ * false where a worker is to do the read: it is large, the host has not got all
+ * of it, it goes past the file's end or fails, or the host's kernel or file
+ * system can't tell without waiting. The worker then starts from the beginning,
+ * and answers for the end of the file and for errors.
+ */
+static bool raw_read_cached(BlockDriverState *bs, uint64_t offset,
+                            uint64_t bytes, QEMUIOVector *qiov)
+{
+#ifdef CONFIG_PREADV2_NOWAIT
+    BDRVRawState *s = bs->opaque;
+    ssize_t len;
+
+    /* With O_DIRECT it would wait for the disk all the same. */
+    if (bytes > RAW_CACHED_READ_MAX || (s->open_flags & O_DIRECT) ||
+        qatomic_read(&s->no_cached_reads)) {
+        return false;
+    }
+
+    len = preadv2(s->fd, qiov->iov, qiov->niov, offset, RWF_NOWAIT);
+    if (len < 0) {
+        len = -errno;
+    }
+    trace_file_read_cached(bs, offset, bytes, len);
+
+    /* An old kernel does not know the call or, with EINVAL, the flag. */
+    if (len == -EOPNOTSUPP || len == -ENOSYS || len == -EINVAL) {
+        qatomic_set(&s->no_cached_reads, true);
+    }
+
+    return len == bytes;
+#else
+    return false;
+#endif
+}
+
 static int coroutine_fn GRAPH_RDLOCK
 raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
            QEMUIOVector *qiov, int type, int flags)
@@ -2692,6 +2734,12 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
 #endif
     }
 
+    assert(qiov->size == bytes);
+    if (type == QEMU_AIO_READ && raw_read_cached(bs, offset, bytes, qiov)) {
+        ret = 0;
+        goto out;
+    }
+
     acb = (RawPosixAIOData) {
         .bs             = bs,
         .aio_fildes     = s->fd,
@@ -2704,7 +2752,6 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
         },
     };
 
-    assert(qiov->size == bytes);
     ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
         /* TODO Use pwritev2() instead if it's available */

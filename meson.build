@@ -2653,6 +2653,9 @@ config_host_data.set('CONFIG_VALLOC', cc.has_function('valloc'))
 config_host_data.set('CONFIG_MEMALIGN', cc.has_function('memalign'))
 config_host_data.set('CONFIG_PPOLL', cc.has_function('ppoll'))
 config_host_data.set('CONFIG_PREADV', cc.has_function('preadv', prefix: '#include <sys/uio.h>'))
+config_host_data.set('CONFIG_PREADV2_NOWAIT',
+                     cc.has_function('preadv2', prefix: '#define _GNU_SOURCE\n#include <sys/uio.h>') and
+                     cc.has_header_symbol('sys/uio.h', 'RWF_NOWAIT', prefix: '#define _GNU_SOURCE'))
 config_host_data.set('CONFIG_PTHREAD_FCHDIR_NP', cc.has_function('pthread_fchdir_np'))
 config_host_data.set('CONFIG_SENDFILE', cc.has_function('sendfile'))
 config_host_data.set('CONFIG_SETNS', cc.has_function('setns') and cc.has_function('unshare'))
