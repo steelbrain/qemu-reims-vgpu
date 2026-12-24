@@ -11,6 +11,8 @@
 #ifndef AUDIO_TRIM_H
 #define AUDIO_TRIM_H
 
+#include "qemu/atomic.h"
+
 /*
  * The trim of a playback voice's rate.
  *
@@ -69,6 +71,26 @@
 #define AUDIO_TRIM_WAIT_FALL_US 4000
 #define AUDIO_TRIM_WAIT_RISE_US 10000
 
+/*
+ * A voice that plays a reserve of silence before its guest's samples
+ * (start-reserve.h) learns from its gaps as DirectSound's does. Where the
+ * guest's samples go on after a gap, its reserve and the level it keeps are
+ * AUDIO_TRIM_KEEP_STEP_US more from then on, and at most
+ * AUDIO_TRIM_GAP_MOST_US more in all, or what the driver's own buffer can take
+ * (HWVoiceOut's @gap_most_us) where that is less. So the guest's sound comes
+ * at most 90 ms later than without gaps, and a host that wakes QEMU or the
+ * guest late again finds that much in hand. It stays until the voice is
+ * closed, and does not come down again, as on DirectSound: what made a gap,
+ * another program's work, comes back, and a reserve given up in between would
+ * cost a gap each time.
+ *
+ * A gap is a voice that ran out and is given more within AUDIO_TRIM_GAP_NS,
+ * its guest's sound not stopped between: a sound's own end leaves the voice
+ * empty too, and a guest that stays away longer is past what a reserve covers.
+ */
+#define AUDIO_TRIM_GAP_MOST_US 90000
+#define AUDIO_TRIM_GAP_NS (500 * 1000000LL)
+
 typedef struct AudioTrimBucket {
     /* Its last read; the margin's least in it, in us. */
     int64_t end_ns;
@@ -100,6 +122,14 @@ typedef struct AudioTrim {
     bool waits;
     bool has_first;
     int64_t first_us;
+    /* The voice ran out, and when, its guest's sound not stopped since. */
+    bool ran_dry;
+    int64_t dry_ns;
+    /*
+     * What the gaps have added to the reserve, in us. Written before the
+     * samples that follow a gap, read by the thread that plays them.
+     */
+    int gap_us;
 } AudioTrim;
 
 /* @mhz in whole hertz, halves away from zero. */
@@ -154,23 +184,53 @@ static inline void audio_trim_restart(AudioTrim *t)
 static inline void audio_trim_begin(AudioTrim *t)
 {
     t->waits = false;
-    t->keep_us = MIN(t->first_us, t->keep_max_us);
+    t->keep_us = MIN(t->first_us, t->keep_max_us + t->gap_us);
 }
 
 /*
- * The voice holds nothing, its reserve still to come or its audio run out:
- * its buckets start again. Returns whether the offset may have changed.
+ * The voice holds nothing at @now_ns, its reserve still to come or its audio
+ * run out: its buckets start again. Returns whether the offset may have
+ * changed.
  */
-static inline bool audio_trim_dry(AudioTrim *t)
+static inline bool audio_trim_dry(AudioTrim *t, int64_t now_ns)
 {
     if (!t->open) {
         return false;
     }
+    t->ran_dry = true;
+    t->dry_ns = now_ns;
     if (t->waits && t->has_first) {
         audio_trim_begin(t);
     }
     audio_trim_restart(t);
     return !t->waits;
+}
+
+/* The guest's sound has stopped: what follows it is no gap's end. */
+static inline void audio_trim_stop(AudioTrim *t)
+{
+    t->ran_dry = false;
+}
+
+/*
+ * The voice is given samples at @now_ns. After a gap, the reserve that comes
+ * before them grows, to at most @most_us over what the voice began with.
+ * Returns whether it did.
+ */
+static inline bool audio_trim_resume(AudioTrim *t, int64_t now_ns, int most_us)
+{
+    bool gap = t->ran_dry && now_ns - t->dry_ns < AUDIO_TRIM_GAP_NS;
+    int more = MIN(AUDIO_TRIM_KEEP_STEP_US, most_us - t->gap_us);
+
+    t->ran_dry = false;
+    if (!gap || more <= 0) {
+        return false;
+    }
+    qatomic_set(&t->gap_us, t->gap_us + more);
+    if (!t->waits) {
+        t->keep_us += more;
+    }
+    return true;
 }
 
 /* The audio ran out before the write cursor: keep more, and start again. */

@@ -1,6 +1,7 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
 # audio-mixeng-be.c
+audio_trim_gap(void *voice, int gap_us, int64_t keep_us) "voice=%p, gap_us=%d, keep_us=%" PRId64
 audio_trim_out(void *voice, bool waits, int64_t least_us, int64_t drift_mhz, int64_t keep_us, int offset_hz, uint32_t buckets) "voice=%p, waits=%d, least_us=%" PRId64 ", drift_mhz=%" PRId64 ", keep_us=%" PRId64 ", offset_hz=%d, buckets=%u"
 
 # alsaaudio.c

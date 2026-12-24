@@ -83,6 +83,12 @@ typedef struct HWVoiceOut {
      * made another (audio_trim_init()).
      */
     AudioTrim trim;
+    /*
+     * The most the voice's gaps may add to its reserve, in us
+     * (AUDIO_TRIM_GAP_MOST_US): nothing, unless the driver's init_out, which
+     * plays that reserve, says more.
+     */
+    int gap_most_us;
 
     QLIST_HEAD (sw_out_listhead, SWVoiceOut) sw_head;
     QLIST_HEAD (sw_cap_listhead, SWVoiceCap) cap_head;

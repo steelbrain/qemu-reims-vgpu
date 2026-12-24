@@ -52,7 +52,7 @@ static int play(size_t cycle, int64_t phase_us, int late_us, bool reserve,
             size_t held = posted - taken, give = 0, silence = 0;
 
             if (reserve) {
-                silence = audio_start_reserve(&r, FREQ, held, want);
+                silence = audio_start_reserve(&r, FREQ, held, want, 0);
             } else if (!held) {
                 silence = want;
             }
@@ -108,17 +108,22 @@ static void test_reserve(void)
     AudioStartReserve r = { };
 
     /* Nothing held: silence, and the reserve is still to come. */
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 0, 256), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 0, 256, 0), ==, 256);
     /* 576 frames, and the cycle's 256. */
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256), ==, 256);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256), ==, 256);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256), ==, 256);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256), ==, 64);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 192), ==, 0);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 1, 256), ==, 0);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 0), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 0), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 0), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 0), ==, 64);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 192, 0), ==, 0);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 1, 256, 0), ==, 0);
     /* Run out, it begins again. */
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 0, 255), ==, 255);
-    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 0, 255, 0), ==, 255);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 0), ==, 256);
+
+    /* 10 ms more after a gap: 480 frames. */
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 0, 256, 10000), ==, 256);
+    g_assert_cmpuint(audio_start_reserve(&r, FREQ, 4096, 256, 10000), ==, 256);
+    g_assert_cmpuint(r.left, ==, 576 + 480);
 }
 
 int main(int argc, char **argv)

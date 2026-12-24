@@ -34,20 +34,24 @@ typedef struct AudioStartReserve {
     size_t left;
 } AudioStartReserve;
 
-/* The reserve's frames, at @freq frames a second in cycles of @cycle frames. */
-static inline size_t audio_start_reserve_frames(int freq, size_t cycle)
+/*
+ * The reserve's frames, at @freq frames a second in cycles of @cycle frames,
+ * of a voice whose gaps have added @gap_us to it (trim.h).
+ */
+static inline size_t audio_start_reserve_frames(int freq, size_t cycle,
+                                                int gap_us)
 {
-    return (size_t)freq * AUDIO_START_RESERVE_US / 1000000 + cycle;
+    return (size_t)freq * (AUDIO_START_RESERVE_US + gap_us) / 1000000 + cycle;
 }
 
 /*
  * The frames of silence a voice of @freq frames a second gives next, of the
  * @want its host asks for in a cycle, where the guest's samples it holds are
  * @held frames: all of them where it holds none, and the reserve's where it
- * begins to play, or begins again after it ran out.
+ * begins to play, or begins again after it ran out, @gap_us more by its gaps.
  */
 static inline size_t audio_start_reserve(AudioStartReserve *r, int freq,
-                                         size_t held, size_t want)
+                                         size_t held, size_t want, int gap_us)
 {
     size_t silence;
 
@@ -57,7 +61,7 @@ static inline size_t audio_start_reserve(AudioStartReserve *r, int freq,
     }
     if (!r->playing) {
         r->playing = true;
-        r->left = audio_start_reserve_frames(freq, want);
+        r->left = audio_start_reserve_frames(freq, want, gap_us);
     }
     silence = MIN(r->left, want);
     r->left -= silence;

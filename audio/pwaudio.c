@@ -223,10 +223,13 @@ qpw_held(PWVoice *v, int32_t filled)
  * ring at once.
  */
 static uint32_t
-qpw_most(PWVoice *v)
+qpw_most(PWVoiceOut *pw)
 {
+    PWVoice *v = &pw->v;
+    uint64_t gaps = (uint64_t)pw->hw.trim.gap_us * v->info.rate / 1000000;
+
     return MIN(v->highwater_mark +
-               qatomic_read(&v->cycle_frames) * v->frame_size,
+               (gaps + qatomic_read(&v->cycle_frames)) * v->frame_size,
                RINGBUFFER_SIZE);
 }
 
@@ -235,6 +238,7 @@ static void
 playback_on_process(void *data)
 {
     PWVoice *v = data;
+    PWVoiceOut *vo = container_of(v, PWVoiceOut, v);
     void *p;
     struct pw_buffer *b;
     struct spa_buffer *buf;
@@ -290,10 +294,9 @@ playback_on_process(void *data)
      */
     silence = audio_start_reserve(&v->reserve, v->info.rate,
                                   MAX(avail, 0) / v->frame_size,
-                                  n_bytes / v->frame_size);
+                                  n_bytes / v->frame_size,
+                                  qatomic_read(&vo->hw.trim.gap_us));
     if (silence) {
-        PWVoiceOut *vo = container_of(data, PWVoiceOut, v);
-
         n_bytes = silence * v->frame_size;
         audio_pcm_info_clear_buf(&vo->hw.info, p, silence);
     } else {
@@ -635,7 +638,7 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
     filled = spa_ringbuffer_get_write_index(&v->ring, &index);
     holds = true;
     held = qpw_held(v, filled);
-    avail = (int32_t)qpw_most(v) - filled;
+    avail = (int32_t)qpw_most(pw) - filled;
     if (avail < 0) {
         avail = 0;
     }
@@ -675,7 +678,7 @@ qpw_write(HWVoiceOut *hw, void *data, size_t len)
         goto done_unlock;
     }
     filled = spa_ringbuffer_get_write_index(&v->ring, &index);
-    avail = (int32_t)qpw_most(v) - filled;
+    avail = (int32_t)qpw_most(pw) - filled;
 
     trace_pw_write(filled, avail, index, len);
     if (avail <= 0) {
@@ -976,6 +979,7 @@ qpw_init_out(HWVoiceOut *hw, struct audsettings *as)
     v->highwater_mark = MIN(RINGBUFFER_SIZE,
                             (ppdo->has_latency ? ppdo->latency : 46440)
                             * (uint64_t)v->info.rate / 1000000 * v->frame_size);
+    hw->gap_most_us = AUDIO_TRIM_GAP_MOST_US;
 
     pw_thread_loop_unlock(c->thread_loop);
     return 0;

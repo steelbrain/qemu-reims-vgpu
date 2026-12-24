@@ -21,6 +21,9 @@
 
 typedef struct Play {
     int breaks;
+    /* When the last was, in seconds, and what they added to the reserve. */
+    double last_break;
+    int gap_us;
     /* When the trim began, in seconds, or -1; its offset at the end. */
     double began;
     int offset_hz;
@@ -41,13 +44,15 @@ static int cmp(const void *a, const void *b)
  * Play @secs of a guest whose clock runs @ppm slower than the host's, in
  * cycles of @cycle frames, from the host's second 0, its posts up to
  * 1.5 ms late, and 4.5 ms from the 600th second on, as a busy guest's are.
- * The voice is read every 10 ms and at each post, as QEMU runs its audio.
+ * The voice is read every 10 ms and at each post, as QEMU runs its audio, and
+ * its gaps may add @gap_most_us to its reserve. Each @hold_every seconds the
+ * host holds QEMU and the guest still for up to @hold seconds.
  */
-static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
+static Play play_held(int ppm, size_t cycle, double secs, bool trims, int seed,
+                      int gap_most_us, double hold_every, double hold)
 {
     const double grid = GRID_S * (1 + ppm * 1e-6);
     const double pace = (double)PERIOD / FREQ * (1 + ppm * 1e-6);
-    const double most = LATENCY_S * FREQ + cycle;
     g_autoptr(GRand) rnd = g_rand_new_with_seed(seed);
     g_autofree double *waits = g_new(double, (size_t)(secs / 0.08));
     Play r = { .began = -1 };
@@ -59,6 +64,7 @@ static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
     size_t n = 0, late;
     int64_t tick = 0;
     double phase = FIRST_S + g_rand_double(rnd) * 0.004;
+    double next_hold = hold_every;
 
     audio_trim_init_waiting(&t, FREQ);
     while (true) {
@@ -66,6 +72,14 @@ static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
 
         if (post > secs) {
             break;
+        }
+        if (hold && now >= next_hold) {
+            double until = next_hold + hold * (0.5 + g_rand_double(rnd) / 2);
+
+            post = MAX(post, until);
+            next_read = MAX(next_read, until);
+            next_hold += hold_every;
+            continue;
         }
         if (next_cycle == now) {
             size_t want = cycle;
@@ -76,8 +90,10 @@ static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
 
                 if (!held && reserve.playing) {
                     r.breaks++;
+                    r.last_break = now;
                 }
-                silence = audio_start_reserve(&reserve, FREQ, held, want);
+                silence = audio_start_reserve(&reserve, FREQ, held, want,
+                                              t.gap_us);
                 given = silence ? 0 : MIN(held, want);
                 ring -= given;
                 want -= silence + given;
@@ -87,7 +103,7 @@ static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
         }
         if (trims) {
             if (ring < 1) {
-                audio_trim_dry(&t);
+                audio_trim_dry(&t, (int64_t)(now * 1e9));
             } else {
                 double held = ring + MAX(0, cycle - (now - last_cycle) * FREQ);
 
@@ -108,18 +124,31 @@ static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
             } while (tick * grid + phase < n * pace);
             post = tick * grid + g_rand_double(rnd) *
                    (tick * grid > 600 ? 0.0045 : 0.0015);
+            /* A guest that was held posts what it owes at once. */
+            post = MAX(post, now);
         } else {
             next_read += 0.01005;
         }
-        moved = MIN(queue, most - ring);
+        if (queue >= 1) {
+            audio_trim_resume(&t, (int64_t)(now * 1e9), gap_most_us);
+        }
+        moved = MIN(queue, LATENCY_S * FREQ + cycle +
+                           (double)t.gap_us * FREQ / 1000000 - ring);
         ring += moved;
         queue -= moved;
     }
     r.offset_hz = t.offset_hz;
+    r.gap_us = t.gap_us;
     late = MIN(n, 7000);
     qsort(waits + n - late, late, sizeof(double), cmp);
     r.late_ms = waits[n - late + late / 2];
     return r;
+}
+
+static Play play(int ppm, size_t cycle, double secs, bool trims, int seed)
+{
+    return play_held(ppm, cycle, secs, trims, seed, AUDIO_TRIM_GAP_MOST_US,
+                     0, 0);
 }
 
 static const size_t cycles[] = { 256, 512, 1024, 2048 };
@@ -191,9 +220,75 @@ static void test_short_sounds(void)
         for (k = 0; k < 800; k++) {
             audio_trim_read(&t, (i * 1000LL + k) * 10000000, 20000 - k * 20);
         }
-        audio_trim_dry(&t);
+        audio_trim_dry(&t, (i * 1000LL + k) * 10000000);
         g_assert_true(t.waits);
         g_assert_cmpint(t.offset_hz, ==, 0);
+    }
+}
+
+/*
+ * On a host that holds QEMU still for 50 to 100 ms each 20 s, the sound breaks
+ * a few times and then no more: its gaps have added what the holds need. With
+ * a reserve that learns nothing it breaks to the end.
+ */
+static void test_held(void)
+{
+    size_t c;
+
+    for (c = 0; c < ARRAY_SIZE(cycles); c++) {
+        Play r = play_held(30, cycles[c], 3600, true, 7,
+                           AUDIO_TRIM_GAP_MOST_US, 20, 0.1);
+        Play old = play_held(30, cycles[c], 3600, true, 7, 0, 20, 0.1);
+
+        g_test_message("held up to 100 ms each 20 s, cycles of %zu: %d breaks, "
+                       "the last after %.0f s, %d ms more in reserve, a wait "
+                       "of %.1f ms at the end; learning nothing %d, the last "
+                       "after %.0f s, %.1f ms", cycles[c], r.breaks,
+                       r.last_break, r.gap_us / 1000, r.late_ms, old.breaks,
+                       old.last_break, old.late_ms);
+        g_assert_cmpfloat(r.last_break, <, 1800);
+        g_assert_cmpint(r.breaks, <, 20);
+        g_assert_cmpint(r.gap_us, <=, AUDIO_TRIM_GAP_MOST_US);
+        g_assert_cmpint(old.breaks, >, 2 * r.breaks);
+        g_assert_cmpfloat(old.last_break, >, 3500);
+    }
+}
+
+/*
+ * A gap adds 10 ms, up to the most the driver takes. A sound's own end adds
+ * nothing, nor does a guest that stays away for longer.
+ */
+static void test_gaps(void)
+{
+    AudioTrim t;
+    int64_t now = 0;
+    int i, k;
+
+    audio_trim_init_waiting(&t, FREQ);
+    /* A voice that has not played yet has no gap. */
+    audio_trim_dry(&t, now);
+    g_assert_false(audio_trim_resume(&t, now, 25000));
+    for (i = 0; i < 6; i++) {
+        /* Long enough for the first level, 20 ms. */
+        for (k = 0; k < 1200; k++) {
+            audio_trim_read(&t, now += 10000000, 20000);
+        }
+        audio_trim_dry(&t, now);
+        switch (i) {
+        case 0:
+            audio_trim_stop(&t);
+            break;
+        case 1:
+            now += AUDIO_TRIM_GAP_NS;
+            break;
+        default:
+            now += 80000000;
+        }
+        g_assert_cmpint(audio_trim_resume(&t, now, 25000), ==,
+                        i > 1 && i < 5);
+        g_assert_cmpint(t.gap_us, ==, MIN(MAX(i - 1, 0) * 10000, 25000));
+        g_assert_cmpint(t.keep_us, ==, 20000 + t.gap_us);
+        g_assert_false(audio_trim_resume(&t, now, 25000));
     }
 }
 
@@ -206,5 +301,7 @@ int main(int argc, char **argv)
     g_test_add_func("/audio/trim/untrimmed", test_untrimmed);
     g_test_add_func("/audio/trim/agree", test_agree);
     g_test_add_func("/audio/trim/short-sounds", test_short_sounds);
+    g_test_add_func("/audio/trim/gaps", test_gaps);
+    g_test_add_func("/audio/trim/held", test_held);
     return g_test_run();
 }

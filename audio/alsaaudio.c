@@ -660,8 +660,8 @@ static void alsa_write_reserve(HWVoiceOut *hw, snd_pcm_t *handle)
     if (avail < 0 || (snd_pcm_uframes_t)avail < buffer) {
         return;
     }
-    frames = MIN(audio_start_reserve_frames(hw->info.freq, period),
-                 buffer / 2);
+    frames = MIN(audio_start_reserve_frames(hw->info.freq, period,
+                                            hw->trim.gap_us), buffer / 2);
     silence = g_malloc(frames * hw->info.bytes_per_frame);
     audio_pcm_info_clear_buf(&hw->info, silence, frames);
     snd_pcm_writei(handle, silence, frames);
@@ -735,6 +735,7 @@ static int alsa_init_out(HWVoiceOut *hw, struct audsettings *as)
     struct alsa_params_req req;
     struct alsa_params_obt obt;
     snd_pcm_t *handle;
+    snd_pcm_uframes_t buffer, period;
     struct audsettings obt_as;
     Audiodev *dev = hw->s->dev;
     int err;
@@ -757,6 +758,14 @@ static int alsa_init_out(HWVoiceOut *hw, struct audsettings *as)
 
     audio_pcm_init_info (&hw->info, &obt_as);
     hw->samples = obt.samples;
+    /* The card's buffer stays as it is, and half of it is the reserve's most */
+    if (snd_pcm_get_params(handle, &buffer, &period) >= 0 &&
+        buffer / 2 > period) {
+        int64_t most = muldiv64(buffer / 2 - period, 1000000, obt.freq) -
+                       AUDIO_START_RESERVE_US;
+
+        hw->gap_most_us = MIN(MAX(most, 0), AUDIO_TRIM_GAP_MOST_US);
+    }
 
     alsa->pollhlp.s = hw->s;
     alsa->handle = handle;

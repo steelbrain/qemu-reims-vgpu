@@ -402,7 +402,24 @@ static bool qpa_write_reserve(PAVoiceOut *p)
     p->dry = false;
     ba = pa_stream_get_buffer_attr(p->stream);
     frames = audio_start_reserve_frames(
-        hw->info.freq, ba ? ba->minreq / hw->info.bytes_per_frame : 0);
+        hw->info.freq, ba ? ba->minreq / hw->info.bytes_per_frame : 0,
+        hw->trim.gap_us);
+    if (ba && hw->trim.gap_us) {
+        /* The server's buffer takes what the gaps have added too. */
+        pa_buffer_attr more = *ba;
+        uint32_t length = p->ba.tlength +
+                          pa_usec_to_bytes(hw->trim.gap_us, &p->ss);
+
+        if (more.tlength < length) {
+            pa_operation *o;
+
+            more.tlength = length;
+            o = pa_stream_set_buffer_attr(p->stream, &more, NULL, NULL);
+            if (o) {
+                pa_operation_unref(o);
+            }
+        }
+    }
     silence = g_malloc(frames * hw->info.bytes_per_frame);
     audio_pcm_info_clear_buf(&hw->info, silence, frames);
     return pa_stream_write(p->stream, silence,
@@ -847,6 +864,7 @@ static int qpa_init_out(HWVoiceOut *hw, struct audsettings *as)
     /* hw->samples counts in frames */
     hw->samples = audio_buffer_frames(
         qapi_AudiodevPaPerDirectionOptions_base(ppdo), &obt_as, 46440);
+    hw->gap_most_us = AUDIO_TRIM_GAP_MOST_US;
 
     return 0;
 }

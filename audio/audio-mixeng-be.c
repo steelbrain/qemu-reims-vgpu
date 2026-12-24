@@ -527,7 +527,7 @@ void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held)
 
     if (held) {
         audio_pcm_hw_margin_out(hw, muldiv64(held, 1000000, hw->info.freq));
-    } else if (audio_trim_dry(t)) {
+    } else if (audio_trim_dry(t, qemu_clock_get_ns(QEMU_CLOCK_REALTIME))) {
         audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
     }
 }
@@ -1079,6 +1079,7 @@ static void audio_run_out(AudioMixengBackend *s)
             trace_audio_out_disable();
             hw->enabled = false;
             hw->pending_disable = false;
+            audio_trim_stop(&hw->trim);
             if (k->enable_out) {
                 k->enable_out(hw, false);
             }
@@ -1096,6 +1097,12 @@ static void audio_run_out(AudioMixengBackend *s)
             continue;
         }
 
+        if (hw_free &&
+            audio_trim_resume(&hw->trim,
+                              qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+                              hw->gap_most_us)) {
+            trace_audio_trim_gap(hw, hw->trim.gap_us, hw->trim.keep_us);
+        }
         prev_rpos = hw->mix_buf.pos;
         played = audio_pcm_hw_run_out(hw, live);
         replay_audio_out(&played);
