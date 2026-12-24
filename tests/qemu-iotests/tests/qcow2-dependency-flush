@@ -475,6 +475,61 @@ class TestDependencyFlush(iotests.QMPTestCase):
             crash_points=points, log_entries=len(entries), rounds=rounds,
             covered=covered)
 
+    def test_compressed_clusters_replaced(self):
+        # Four compressed clusters share a host cluster. Once each is written,
+        # discarded or zeroed, that one is free, but the L2 table on the disk
+        # still refers to it: the next write may not land in it. A kill leaves
+        # every write made before it, flushed or not.
+        old = [(16 + i) * CLUSTER for i in range(4)]
+        qemu_io('-f', 'qcow2', *[a for at in old for a in
+                                 ('-c', f'write -c -P {OLD} {at} {CLUSTER}')],
+                img)
+        hosts = {(l2_entry(img, at // CLUSTER) & ((1 << 54) - 1)) // CLUSTER
+                 for at in old}
+        self.assertEqual(len(hosts), 1, hosts)
+        shutil.copyfile(img, base)
+        self.run_io(f'write -P {NEW} {old[0]} {CLUSTER}',
+                    f'discard {old[1]} {CLUSTER}',
+                    f'write -z -u {old[2]} {CLUSTER}',
+                    f'write -P {NEW} {old[3]} {CLUSTER}',
+                    f'write -P {NEW2} {8 * CLUSTER} {CLUSTER}', 'flush',
+                    f'write -P {NEW2} {9 * CLUSTER} {CLUSTER}', 'flush',
+                    qcow2_opts='discard=unmap,discard-no-unref=on')
+        entries = read_log(log)
+        with open(base, 'rb') as f:
+            base_bytes = f.read()
+        allowed = [(old[0], (OLD, NEW)), (old[1], (OLD, 0)),
+                   (old[2], (OLD, 0)), (old[3], (OLD, NEW)),
+                   (8 * CLUSTER, (0, NEW2)), (9 * CLUSTER, (0, NEW2))]
+        for i in range(len(entries)):
+            try:
+                data = guest_bytes(build(base_bytes, entries, range(i + 1)))
+            except subprocess.CalledProcessError as e:
+                self.fail(f'killed after log entry {i}: {e.output}')
+            for at, values in allowed:
+                got = set(data[at:at + CLUSTER])
+                self.assertTrue(got <= set(values),
+                                f'killed after log entry {i}: guest bytes '
+                                f'{sorted(got)[:4]} at {at}, '
+                                f'allowed {sorted(values)}')
+        # Closed, and closed after a reopen read only, which can write no
+        # refcount later.
+        again = os.path.join(iotests.test_dir, 'dep-again.qcow2')
+        shutil.copyfile(base, again)
+        qemu_io('-f', 'qcow2', '-c',
+                f'write -P {NEW} {old[0]} {4 * CLUSTER}', '-c', 'reopen -r',
+                again)
+        for path in (img, again):
+            res = qemu_img_check('-f', 'qcow2', path)
+            self.assertEqual(res.get('corruptions', 0), 0, res)
+            self.assertEqual(res.get('leaks', 0), 0, res)
+        os.remove(again)
+        say('compressed_clusters_replaced',
+            'no write landed in the host cluster of replaced compressed ones '
+            'before the L2 table was on the disk; each kill read old or new '
+            'data, and the closed image leaked nothing',
+            log_entries=len(entries))
+
     def inject(self, event, iotype, cmds, expect, target, rounds, writes):
         """Fails, once, the request blkdebug's rule names, checks that it
         failed, and returns the evidence: qemu-io's exit status after its

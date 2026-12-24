@@ -415,6 +415,10 @@ typedef struct BDRVQcow2State {
     QTAILQ_HEAD (, Qcow2DiscardRegion) discards;
     bool cache_discards;
 
+    /* Host clusters that replaced compressed clusters still hold a use of */
+    uint64_t held_clusters[256];
+    int nb_held_clusters;
+
     /* Backing file path and format as stored in the image (this is not the
      * effective path/format, which may be the result of a runtime option
      * override) */
@@ -894,6 +898,7 @@ void GRAPH_RDLOCK qcow2_free_clusters(BlockDriverState *bs,
 void GRAPH_RDLOCK
 qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
                        enum qcow2_discard_type type);
+int GRAPH_RDLOCK qcow2_free_held_clusters(BlockDriverState *bs);
 void GRAPH_RDLOCK
 qcow2_discard_cluster(BlockDriverState *bs, uint64_t offset,
                       uint64_t length, QCow2ClusterType ctype,

@@ -1156,6 +1156,30 @@ void qcow2_free_clusters(BlockDriverState *bs,
 }
 
 /*
+ * Drops the uses that replaced compressed clusters had of their host clusters
+ * (qcow2_free_any_cluster()), once the L2 tables on the disk no longer refer
+ * to them.
+ */
+int qcow2_free_held_clusters(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int i, ret;
+
+    if (!s->nb_held_clusters) {
+        return 0;
+    }
+
+    /* After a failure they stay leaked. */
+    ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    for (i = 0; ret >= 0 && i < s->nb_held_clusters; i++) {
+        qcow2_free_clusters(bs, s->held_clusters[i], s->cluster_size,
+                            QCOW2_DISCARD_NEVER);
+    }
+    s->nb_held_clusters = 0;
+    return ret;
+}
+
+/*
  * Free a cluster using its L2 entry (handles clusters of all types, e.g.
  * normal cluster, compressed cluster, etc.)
  */
@@ -1179,11 +1203,24 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
     switch (ctype) {
     case QCOW2_CLUSTER_COMPRESSED:
         {
-            uint64_t coffset;
+            uint64_t coffset, end;
             int csize;
 
+            /*
+             * The next write may take a host cluster as soon as its refcount
+             * is 0, and its data lands there at once. A crash before the L2
+             * table is on the disk then leaves the old entry on those bytes,
+             * and what the guest had flushed is lost. So hold the clusters.
+             */
             qcow2_parse_compressed_l2_entry(bs, l2_entry, &coffset, &csize);
-            qcow2_free_clusters(bs, coffset, csize, type);
+            end = coffset + csize;
+            for (coffset = start_of_cluster(s, coffset); coffset < end;
+                 coffset += s->cluster_size) {
+                if (s->nb_held_clusters == ARRAY_SIZE(s->held_clusters)) {
+                    qcow2_free_held_clusters(bs);
+                }
+                s->held_clusters[s->nb_held_clusters++] = coffset;
+            }
         }
         break;
     case QCOW2_CLUSTER_NORMAL:

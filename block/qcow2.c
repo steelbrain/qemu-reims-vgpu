@@ -2114,6 +2114,11 @@ qcow2_reopen_prepare(BDRVReopenState *state,BlockReopenQueue *queue,
             goto fail;
         }
 
+        ret = qcow2_free_held_clusters(state->bs);
+        if (ret < 0) {
+            goto fail;
+        }
+
         ret = bdrv_flush(state->bs);
         if (ret < 0) {
             goto fail;
@@ -2875,7 +2880,10 @@ static int GRAPH_RDLOCK qcow2_inactivate(BlockDriverState *bs)
                           bdrv_get_device_or_node_name(bs));
     }
 
-    ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    ret = qcow2_free_held_clusters(bs);
+    if (!ret) {
+        ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    }
     if (ret) {
         result = ret;
         error_report("Failed to flush the L2 table cache: %s",
@@ -5070,6 +5078,9 @@ static int GRAPH_RDLOCK make_completely_empty(BlockDriverState *bs)
     if (ret < 0) {
         goto fail;
     }
+
+    /* Every refcount goes, those of the held clusters too */
+    s->nb_held_clusters = 0;
 
     /* Refcounts will be broken utterly */
     ret = qcow2_mark_dirty(bs);
