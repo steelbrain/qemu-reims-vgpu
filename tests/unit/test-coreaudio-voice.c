@@ -14,7 +14,7 @@
 #define FRAME 8
 #define SAMPLES 2228
 #define CYCLE 512
-#define MS SCALE_MS
+#define MS ((int64_t)SCALE_MS)
 
 /* The time, the device there is, and what was asked of it. */
 static struct {
@@ -193,7 +193,7 @@ static void test_no_device(void)
     g_assert_cmpuint(give(v, 15010, 1), ==, 15 * FREQ);
     /* A guest that gives nothing for a minute does not catch it up. */
     mac.now += 60000 * MS;
-    g_assert_cmpuint(give(v, 1000, 1), <=, FREQ + SAMPLES);
+    g_assert_cmpuint(give(v, 1010, 1), ==, SAMPLES + FREQ);
     enable(v, false);
     end(v);
     assert_calls("");

@@ -174,17 +174,14 @@ static inline size_t coreaudio_voice_room(CoreaudioVoice *v, int64_t now)
         v->dropped = 0;
     }
     if (v->dropping) {
-        uint64_t due = muldiv64(MAX(now - v->since_ns, 0), v->freq,
-                                NANOSECONDS_PER_SECOND);
+        uint64_t due = MAX(muldiv64(MAX(now - v->since_ns, 0), v->freq,
+                                    NANOSECONDS_PER_SECOND), v->dropped);
 
-        due -= MIN(due, v->dropped);
-        if (due > v->size) {
+        if (due - v->dropped > v->size) {
             /* The guest gave nothing for a while: go on from now. */
-            v->since_ns = now;
-            v->dropped = 0;
-            due = v->samples;
+            v->dropped = due - v->samples;
         }
-        return due;
+        return due - v->dropped;
     }
     most = MIN(v->samples + v->cycle +
                muldiv64(v->freq, v->gap_us, 1000000), v->size);
