@@ -834,6 +834,11 @@ typedef struct QEMU_PACKED NvmeCopyCmd {
     uint16_t    appmask;
 } NvmeCopyCmd;
 
+/* In the last byte of NvmeCopyCmd's control */
+enum {
+    NVME_COPY_FUA = 1 << 6,
+};
+
 typedef struct QEMU_PACKED NvmeCopySourceRangeFormat0_2 {
     uint32_t sparams;
     uint8_t  rsvd4[4];

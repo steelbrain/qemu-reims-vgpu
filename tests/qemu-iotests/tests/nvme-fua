@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+# group: rw quick
+#
+# A write with Force Unit Access to an NVMe disk outlives QEMU: once the guest
+# has seen it complete, a kill of QEMU loses neither its data nor the place a
+# qcow2 image gave it, which it keeps in memory until a flush.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import struct
+
+import iotests
+from iotests import imgfmt, log, qemu_img, qemu_img_create, qemu_io
+from nvme_disk import DATA, SLOT, poke, start_disk
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_protocols=['file'],
+                          supported_platforms=['linux'])
+
+if iotests.qemu_default_machine != 'pc':
+    iotests.notrun('the disk is found as the pc machine lays it out')
+
+WRITE = 0x01
+WRITE_ZEROES = 0x08
+COPY = 0x19
+FUA = 1 << 30
+
+SIZE = 4096
+BLOCKS = SIZE // 512
+SOURCE = 1024 * 1024
+
+OLD, NEW, COPIED = 1, 2, 3
+
+
+def held_after_kill(opcode: int, fua: int) -> int:
+    """
+    The byte that the image's first blocks hold once a guest wrote them, saw
+    the write complete, and QEMU was killed.
+    """
+    with iotests.FilePath('disk') as disk, iotests.VM() as vm:
+        qemu_img_create('-f', imgfmt, disk, '12M')
+        qemu_io('-c', f'write -P {OLD} 0 64k',
+                '-c', f'write -P {COPIED} {SOURCE} 64k', disk)
+        # The write gets a new cluster, as the snapshot holds the old one.
+        qemu_img('snapshot', '-c', 'snap', disk)
+
+        vm.add_drive(disk, 'discard=unmap', interface='none')
+        if opcode == COPY:
+            # A disk given to the controller itself takes no copies.
+            vm.add_device(f'nvme,serial=nvme0,addr={SLOT:#x}')
+            vm.add_device('nvme-ns,drive=drive0,nsid=1')
+        else:
+            vm.add_device(f'nvme,drive=drive0,serial=nvme0,addr={SLOT:#x}')
+        vm.launch()
+        queue = start_disk(vm)
+
+        if opcode == COPY:
+            poke(vm, DATA, struct.pack('<IIQHIHIHH', 0, 0, SOURCE // 512,
+                                       BLOCKS - 1, 0, 0, 0, 0, 0))
+            cdw12 = 0  # one range
+        else:
+            poke(vm, DATA, bytes([NEW]) * SIZE)
+            cdw12 = BLOCKS - 1
+        queue.run(vm, opcode, nsid=1, prp1=DATA, cdw12=cdw12 | fua)
+        vm.kill()
+
+        for byte in (OLD, NEW, COPIED, 0):
+            if qemu_io('-r', '-c', f'read -P {byte} 0 {SIZE}', disk,
+                       check=False).returncode == 0:
+                return byte
+        raise AssertionError('the blocks hold neither old nor new data')
+
+
+# Without the flag the place is still in memory at the kill: this shows that
+# the kill comes early enough to lose it.
+assert held_after_kill(WRITE, 0) == OLD
+
+for name, command, new in (('write', WRITE, NEW),
+                           ('write zeroes', WRITE_ZEROES, 0),
+                           ('copy', COPY, COPIED)):
+    held = held_after_kill(command, FUA)
+    log(f'{name}: {"kept" if held == new else "lost"}')

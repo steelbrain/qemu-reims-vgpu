@@ -2267,7 +2267,7 @@ static void nvme_misc_cb(void *opaque, int ret)
     nvme_enqueue_req_completion(nvme_cq(req), req);
 }
 
-void nvme_rw_complete_cb(void *opaque, int ret)
+static void nvme_rw_done_cb(void *opaque, int ret)
 {
     NvmeRequest *req = opaque;
     NvmeNamespace *ns = req->ns;
@@ -2325,6 +2325,33 @@ void nvme_rw_complete_cb(void *opaque, int ret)
     }
 
     nvme_enqueue_req_completion(nvme_cq(req), req);
+}
+
+/*
+ * A write whose guest set Force Unit Access may complete only once its data
+ * would survive a power loss, or QEMU's death: the drive is flushed first,
+ * which writes an image format's tables too (a qcow2 image keeps the place of
+ * newly written data in memory until then). With the volatile write cache off
+ * the block layer has flushed each write already.
+ */
+static bool nvme_needs_flush(BlockBackend *blk, bool fua)
+{
+    return fua && blk_enable_write_cache(blk);
+}
+
+void nvme_rw_complete_cb(void *opaque, int ret)
+{
+    NvmeRequest *req = opaque;
+    NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
+    BlockBackend *blk = req->ns->blkconf.blk;
+
+    if (!ret && nvme_is_write(req) &&
+        nvme_needs_flush(blk, le16_to_cpu(rw->control) & NVME_RW_FUA)) {
+        req->aiocb = blk_aio_flush(blk, nvme_rw_done_cb, req);
+        return;
+    }
+
+    nvme_rw_done_cb(req, ret);
 }
 
 static void nvme_rw_cb(void *opaque, int ret)
@@ -3334,6 +3361,18 @@ static bool nvme_copy_corresp_pi_format(NvmeNamespace *sns, NvmeNamespace *dns,
     return true;
 }
 
+static void nvme_copy_flush_cb(void *opaque, int ret)
+{
+    NvmeCopyAIOCB *iocb = opaque;
+
+    if (ret < 0 && iocb->ret >= 0) {
+        iocb->ret = ret;
+        iocb->req->status = NVME_WRITE_FAULT;
+    }
+
+    nvme_copy_done(iocb);
+}
+
 static void nvme_do_copy(NvmeCopyAIOCB *iocb)
 {
     NvmeRequest *req = iocb->req;
@@ -3354,6 +3393,12 @@ static void nvme_do_copy(NvmeCopyAIOCB *iocb)
     }
 
     if (iocb->idx == iocb->nr) {
+        if (nvme_needs_flush(dns->blkconf.blk,
+                             copy->control[2] & NVME_COPY_FUA)) {
+            iocb->aiocb = blk_aio_flush(dns->blkconf.blk, nvme_copy_flush_cb,
+                                        iocb);
+            return;
+        }
         goto done;
     }
 
