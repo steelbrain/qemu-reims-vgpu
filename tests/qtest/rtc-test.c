@@ -745,14 +745,13 @@ static void periodic_shorter_while_off(void)
 
         /* The tick that is due comes, and the next is half a second ahead. */
         cmos_write(RTC_REG_B, b | REG_B_PIE);
-        clock_step(NANOSECONDS_PER_SECOND / 1000);
+        start = clock_step(NANOSECONDS_PER_SECOND / 1000);
         cmos_write(RTC_REG_A, between[i]);
         cmos_write(RTC_REG_B, b);
         cmos_write(RTC_REG_A, 3);
         cmos_write(RTC_REG_B, b | REG_B_PIE);
 
         cmos_read(RTC_REG_C);
-        start = clock_step(0);
         do {
             tick = clock_step_next();
         } while (!(cmos_read(RTC_REG_C) & REG_C_PF));
