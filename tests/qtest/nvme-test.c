@@ -810,8 +810,8 @@ typedef struct FlushTest {
     uint64_t buf;
 } FlushTest;
 
-/* The next answer on the queue of @sq is to the command @cid, with @status */
-static void io_done(nvme_sq *sq, uint16_t cid, uint16_t status)
+/* The command that the next answer on the queue of @sq, with @status, is to */
+static uint16_t io_next_done(nvme_sq *sq, uint16_t status)
 {
     gint64 start = g_get_monotonic_time();
     NvmeCqe cqe;
@@ -821,8 +821,15 @@ static void io_done(nvme_sq *sq, uint16_t cid, uint16_t status)
         g_usleep(1000);
     }
     cqe = nvme_handle_cqe(sq);
-    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, cid);
     g_assert_cmphex(le16_to_cpu(cqe.status) >> 1, ==, status);
+
+    return le16_to_cpu(cqe.cid);
+}
+
+/* The next answer on the queue of @sq is to the command @cid, with @status */
+static void io_done(nvme_sq *sq, uint16_t cid, uint16_t status)
+{
+    g_assert_cmpint(io_next_done(sq, status), ==, cid);
 }
 
 static void admin(FlushTest *t, uint8_t opcode, uint64_t prp1, uint32_t cdw10,
@@ -1394,13 +1401,14 @@ static void nvmetest_doorbells_together(void *obj, void *data,
     Together w = { .t = &t };
     uint64_t rings[2], shadow;
     nvme_sq *sq = t.sq;
+    uint16_t cid;
 
     flush_test_start(&t, obj, alloc);
     rings[0] = sq[0].common.doorbell;
     rings[1] = sq[1].common.doorbell;
 
     /* Of the tails rung on a queue the last counts, highest or not. */
-    for (int cid = 1; cid <= 3; cid++) {
+    for (cid = 1; cid <= 3; cid++) {
         io_put(&t, &sq[0], cid);
     }
     io_put(&t, &sq[1], 4);
@@ -1410,8 +1418,10 @@ static void nvmetest_doorbells_together(void *obj, void *data,
     also_write(&w, rings[0], 2);
     write_together(&w);
     io_done(&sq[1], 4, NVME_SUCCESS);
-    io_done(&sq[0], 1, NVME_SUCCESS);
-    io_done(&sq[0], 2, NVME_SUCCESS);
+    /* Commands that are under way together may end in any order. */
+    cid = io_next_done(&sq[0], NVME_SUCCESS);
+    g_assert(cid == 1 || cid == 2);
+    io_done(&sq[0], 3 - cid, NVME_SUCCESS);
     io_none_done(&t);
     qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, rings[0], 3);
     io_done(&sq[0], 3, NVME_SUCCESS);
