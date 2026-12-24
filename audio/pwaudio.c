@@ -66,6 +66,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AudioPw, AUDIO_PW)
 
 static AudioBackendClass *audio_pw_parent_class;
 static const struct pw_core_events core_events;
+static const struct pw_registry_events pin_registry_events;
 
 struct AudioPw {
     AudioMixengBackend parent_obj;
@@ -82,6 +83,38 @@ struct AudioPw {
      */
     bool lost;
     int64_t tried;
+
+    /*
+     * A pinned microphone (in.name): the capture stream must record that one
+     * host source or nothing, never another device the session manager would
+     * substitute. WirePlumber's own node.dont-fallback is ignored by 0.4
+     * (Ubuntu 24.04, our release floor), so QEMU holds the pin itself: it
+     * watches PipeWire's registry for a SOURCE of that node.name, connects the
+     * capture stream only while such a source exists, and records silence (the
+     * unrun path) when it is absent or has gone. Owned by the thread loop.
+     * The registry callbacks only record what the registry says, under the
+     * thread loop; the capture stream is made and dropped against it by
+     * qpw_pin_sync, called on the voice's own calls (qpw_streaming,
+     * qpw_voice_set_enabled), never from the callback -- so no callback walks
+     * the voices, and a source seen before a voice exists is picked up by that
+     * voice's first call.
+     *   pin_in_name   the input target (in.name), or NULL for no pin
+     *   pin_registry  the registry whose globals it watches, kept for life
+     *   pin_in_present / pin_in_id  whether the source is here, and its global
+     */
+    const char *pin_in_name;
+    struct pw_registry *pin_registry;
+    struct spa_hook pin_registry_listener;
+    bool pin_in_present;
+    uint32_t pin_in_id;
+    /*
+     * The present source's object.serial, which PipeWire never reuses: the
+     * capture's target.object is bound to it, not to the node.name, so a
+     * second source that takes the same name in the window before the stream
+     * links cannot catch the capture. NULL where the source gave none, and the
+     * name is used instead.
+     */
+    char *pin_in_serial;
 };
 
 
@@ -143,6 +176,12 @@ typedef struct PWVoice {
     int64_t unrun_ns, unrun_since;
     bool dropping;
     RateCtl rate;
+    /*
+     * A pinned capture: when its stream was last (re)made, to throttle a
+     * remake to once a second (qpw_pin_sync). Per voice, so two voices on one
+     * pin do not wait on each other.
+     */
+    int64_t pin_tried;
     /*
      * The voice's enables, those in which it dropped, and the bytes it
      * dropped or recorded as silence.
@@ -530,6 +569,7 @@ qpw_voice_unrun_enable(PWVoice *v, bool enable)
 }
 
 static void qpw_reconnect(AudioPw *c);
+static void qpw_pin_sync(AudioPw *c, PWVoice *v);
 
 /*
  * Whether PipeWire runs the voice's stream, under the thread loop's lock. A
@@ -542,6 +582,8 @@ qpw_streaming(AudioPw *c, PWVoice *v)
         NANOSECONDS_PER_SECOND) {
         qpw_reconnect(c);
     }
+    /* A pinned capture's stream follows the source the registry reported. */
+    qpw_pin_sync(c, v);
     return v->stream &&
         pw_stream_get_state(v->stream, NULL) == PW_STREAM_STATE_STREAMING;
 }
@@ -840,7 +882,38 @@ qpw_stream_new(AudioPw *c, PWVoice *v, const char *stream_name,
 
     trace_pw_period(buf_samples, v->info.rate);
     if (name) {
-        pw_properties_set(props, PW_KEY_TARGET_OBJECT, name);
+        /*
+         * A pinned capture binds to the present source's object.serial, which
+         * is never reused, rather than its node.name, so a later source of the
+         * same name cannot catch it in the link window. We connect only while
+         * the source is here (qpw_voice_open), so a serial is set by then;
+         * the name is the fallback where the source gave no serial.
+         */
+        const char *target = name;
+        if (dir == SPA_DIRECTION_INPUT && c->pin_in_serial) {
+            target = c->pin_in_serial;
+        }
+        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target);
+        if (dir == SPA_DIRECTION_INPUT) {
+            /*
+             * The pin's safety net, alongside "connect only while the source
+             * is here" (qpw_voice_open, qpw_pin_sync): should the session
+             * manager ever try to move this capture to another source, it must
+             * fail rather than record the default. dont-reconnect is what holds
+             * the pin on BOTH versions -- WirePlumber falls back only `if
+             * reconnect or not has_defined_target`, so a stream with
+             * target.object and dont-reconnect never falls back; instead the
+             * node is destroyed, and qpw_pin_sync then remakes it when the
+             * source returns. dont-fallback also refuses a substitute at
+             * connect on 0.5 (which honours it; 0.4 ignores it); we connect
+             * only when the source is present, so it never errors a wanted
+             * connect. restore-target stops a remembered move from overriding
+             * the target. Keep all three: none is redundant.
+             */
+            pw_properties_set(props, "node.dont-fallback", "true");
+            pw_properties_set(props, "node.dont-reconnect", "true");
+            pw_properties_set(props, "state.restore-target", "false");
+        }
     }
     v->stream = pw_stream_new(c->core, stream_name, props);
     if (v->stream == NULL) {
@@ -895,6 +968,16 @@ qpw_voice_open(AudioPw *c, PWVoice *v)
         qpw_reconnect(c);
     }
     if (c->lost) {
+        return 0;
+    }
+    /*
+     * A pinned microphone whose source is not present records silence: the
+     * stream is left unmade, as it is while the daemon is away, and the voice
+     * runs at its rate (qpw_voice_unrun). qpw_pin_sync makes it, on the voice's
+     * next call, once the source appears. Only the capture side is pinned this
+     * way; a pinned speaker may be moved by the session manager, not gated here.
+     */
+    if (!v->playback && c->pin_in_name && !c->pin_in_present) {
         return 0;
     }
     return qpw_stream_new(c, v, ppdo->stream_name ?: dev->id, ppdo->name,
@@ -1033,10 +1116,14 @@ qpw_voice_fini(AudioPw *c, PWVoice *v)
 {
     g_autofree char *name = NULL;
 
+    /* Read v->stream under the lock: qpw_pin_sync (on QEMU's thread, in a
+     * voice's own call) may null it as the pinned source goes, so a check
+     * outside the lock could race to pw_stream_get_name(NULL). */
+    pw_thread_loop_lock(c->thread_loop);
     if (!v->stream) {
+        pw_thread_loop_unlock(c->thread_loop);
         return;
     }
-    pw_thread_loop_lock(c->thread_loop);
     name = g_strdup(pw_stream_get_name(v->stream));
     pw_stream_destroy(v->stream);
     v->stream = NULL;
@@ -1092,7 +1179,9 @@ qpw_voice_reopen(AudioPw *c, PWVoice *v, bool enabled)
     v->drop_pending = false;
     v->ran = false;
     v->reserve = (AudioStartReserve) { 0 };
-    if (qpw_voice_open(c, v) == 0 && enabled) {
+    /* A pinned capture whose source is absent opens no stream (records
+     * silence); guard the activation against that NULL. */
+    if (qpw_voice_open(c, v) == 0 && v->stream && enabled) {
         pw_stream_set_active(v->stream, true);
     }
 }
@@ -1114,6 +1203,21 @@ qpw_reconnect(AudioPw *c)
     if (!core) {
         return;
     }
+    /*
+     * The pin registry is the caller's proxy; pw_core_disconnect does not free
+     * it (the core only logs it leaked), so destroy it here, before the old
+     * core goes, and remake it on the new core below. Forget which source was
+     * present: the pinned captures stay unmade (recording silence) until the
+     * new registry names the source again (pin_on_global), made by the voice's
+     * own call (qpw_pin_sync).
+     */
+    if (c->pin_registry) {
+        spa_hook_remove(&c->pin_registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)c->pin_registry);
+        c->pin_registry = NULL;
+    }
+    c->pin_in_present = false;
+    g_clear_pointer(&c->pin_in_serial, g_free);
     /* This destroys the voices' streams too (stream_destroy). */
     spa_hook_remove(&c->core_listener);
     pw_core_disconnect(c->core);
@@ -1122,6 +1226,15 @@ qpw_reconnect(AudioPw *c)
     c->lost = false;
     spa_zero(c->core_listener);
     pw_core_add_listener(c->core, &c->core_listener, &core_events, c);
+    if (c->pin_in_name) {
+        spa_zero(c->pin_registry_listener);
+        c->pin_registry = pw_core_get_registry(c->core, PW_VERSION_REGISTRY, 0);
+        if (c->pin_registry) {
+            pw_registry_add_listener(c->pin_registry,
+                                     &c->pin_registry_listener,
+                                     &pin_registry_events, c);
+        }
+    }
     info_report("pipewire: connected again");
     QLIST_FOREACH(out, &s->hw_head_out, entries) {
         qpw_voice_reopen(c, &PW_VOICE_OUT(out)->v, out->enabled);
@@ -1138,6 +1251,9 @@ qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
     if (enable && c->lost) {
         qpw_reconnect(c);
     }
+    /* Make or drop a pinned capture's stream against the present source, so
+     * enabling one whose source is here starts it at once. */
+    qpw_pin_sync(c, v);
     qpw_voice_unrun_enable(v, enable);
     if (v->stream) {
         pw_stream_set_active(v->stream, enable);
@@ -1303,6 +1419,121 @@ static const struct pw_registry_events registry_events = {
     .global = on_global,
 };
 
+/* An audio SOURCE a capture can read, by its media.class: a real or virtual
+ * source, or a duplex -- never a sink or a sink's monitor. */
+static bool
+qpw_pin_is_source(const char *class)
+{
+    return class && (g_str_has_prefix(class, "Audio/Source") ||
+                     g_str_equal(class, "Audio/Duplex"));
+}
+
+/*
+ * The pinned capture's stream against the source the registry last reported,
+ * on the thread loop and under its lock, driven by the voice's own calls
+ * (qpw_streaming, qpw_voice_set_enabled) -- never from a registry callback,
+ * which would walk the voices without serialising with QEMU's thread. It makes
+ * the stream when the source is present and there is none (or it has died),
+ * drops it when the source is gone, and leaves the voice recording silence
+ * (qpw_voice_unrun) meanwhile. A remake is throttled to once a second, as the
+ * reconnect is. A voice not reading (a paused VM) does not call in, so a source
+ * that returns while paused is taken up at the next read, not before.
+ */
+static void
+qpw_pin_sync(AudioPw *c, PWVoice *v)
+{
+    enum pw_stream_state st;
+
+    if (v->playback || !c->pin_in_name) {
+        return;
+    }
+    if (!c->pin_in_present) {
+        if (v->stream) {
+            /*
+             * Drop the stream so nothing is re-homed to another device.
+             * Disconnect before destroy: pw_stream_destroy fires .destroy
+             * (stream_destroy nulls v->stream) before it unlinks the node, and
+             * the data thread's capture_on_process asserts on v->stream until
+             * the node is gone.
+             */
+            pw_stream_disconnect(v->stream);
+            pw_stream_destroy(v->stream);
+        }
+        return;
+    }
+    if (v->stream) {
+        st = pw_stream_get_state(v->stream, NULL);
+        if (st != PW_STREAM_STATE_ERROR && st != PW_STREAM_STATE_UNCONNECTED) {
+            return;
+        }
+        /*
+         * The stream died though the source's global is still here: dont-
+         * reconnect had WirePlumber destroy our node when it could not link
+         * the target -- our callback fired on the global before WirePlumber
+         * had a linkable for it (a replug race), or the session manager
+         * restarted. Drop the dead stream and make another below.
+         */
+        pw_stream_disconnect(v->stream);
+        pw_stream_destroy(v->stream);
+    }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - v->pin_tried <
+        NANOSECONDS_PER_SECOND) {
+        return;
+    }
+    v->pin_tried = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qpw_voice_reopen(c, v, container_of(v, PWVoiceIn, v)->hw.enabled);
+}
+
+/*
+ * The pinned microphone's source appeared, or went, on the thread loop. These
+ * only record what the registry says; qpw_pin_sync makes or drops the stream
+ * on the voice's next call. A global of the pin's node.name that is a source
+ * (not a sink or a monitor) holds the pin; a node of the pin's name whose class
+ * is not a source is not a microphone and is passed over. While one source is
+ * held, a second of the same name is passed over; it is not announced again, so
+ * if the held one then goes the capture stays silent until a source of the name
+ * is announced afresh -- silence, never the wrong device.
+ */
+static void
+pin_on_global(void *data, uint32_t id, uint32_t permissions, const char *type,
+              uint32_t version, const struct spa_dict *props)
+{
+    AudioPw *c = data;
+    const char *class, *name;
+
+    if (c->pin_in_present || !props ||
+        !g_str_equal(type, PW_TYPE_INTERFACE_Node)) {
+        return;
+    }
+    name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    if (g_strcmp0(name, c->pin_in_name) || !qpw_pin_is_source(class)) {
+        return;
+    }
+    c->pin_in_present = true;
+    c->pin_in_id = id;
+    g_free(c->pin_in_serial);
+    c->pin_in_serial = g_strdup(spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL));
+}
+
+static void
+pin_on_global_remove(void *data, uint32_t id)
+{
+    AudioPw *c = data;
+
+    if (!c->pin_in_present || id != c->pin_in_id) {
+        return;
+    }
+    c->pin_in_present = false;
+    g_clear_pointer(&c->pin_in_serial, g_free);
+}
+
+static const struct pw_registry_events pin_registry_events = {
+    PW_VERSION_REGISTRY_EVENTS,
+    .global = pin_on_global,
+    .global_remove = pin_on_global_remove,
+};
+
 static bool
 audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
 {
@@ -1362,6 +1593,24 @@ audio_pw_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
     }
 
     /*
+     * A pinned microphone: keep a registry of our own for the backend's life,
+     * so pin_on_global/pin_on_global_remove hold the pin as sources come and
+     * go. Adding it before the sync below lets it find a source already there
+     * at the VM's start, so the first capture connects at once.
+     */
+    pw->pin_in_name = (dev->u.pipewire.in && dev->u.pipewire.in->name)
+                      ? dev->u.pipewire.in->name : NULL;
+    if (pw->pin_in_name) {
+        pw->pin_registry =
+            pw_core_get_registry(pw->core, PW_VERSION_REGISTRY, 0);
+        if (pw->pin_registry) {
+            pw_registry_add_listener(pw->pin_registry,
+                                     &pw->pin_registry_listener,
+                                     &pin_registry_events, pw);
+        }
+    }
+
+    /*
      * A sync that fails, a core error in place of its done (on_core_error
      * says it) or no answer by PW_SYNC_WAIT_NS (wait_resync says it), keeps
      * the backend: a voice whose stream PipeWire then never runs plays and
@@ -1398,6 +1647,13 @@ audio_pw_finalize(Object *obj)
     if (pw->thread_loop) {
         pw_thread_loop_stop(pw->thread_loop);
     }
+
+    if (pw->pin_registry) {
+        spa_hook_remove(&pw->pin_registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)pw->pin_registry);
+        pw->pin_registry = NULL;
+    }
+    g_clear_pointer(&pw->pin_in_serial, g_free);
 
     if (pw->core) {
         spa_hook_remove(&pw->core_listener);
