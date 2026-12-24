@@ -1,6 +1,7 @@
 abort_before_flush: killed by SIGABRT after its write reached the file, with no flush after it; read zeros, then zeros or new data
 .compressed_clusters_freed: two flushes freed the replaced compressed clusters, and the next write took their host cluster; each kill read old or new data
 .compressed_clusters_replaced: no write landed in the host cluster of replaced compressed ones before the L2 table was on the disk; each kill read old or new data, and the closed image leaked nothing
+.discards_after_snapshot: writes, discards and zeroes in turn over clusters a snapshot shares flushed nothing between them; no crash point left a refcount too low, and the closed image leaked nothing
 .eviction: a dirty L2 slice was evicted before the last write, after a flush covering its data; each crash point read zeros or new data
 .fail_l2_write: flushed unlocked, found the dependency covered, and its L2 write failed with EIO; no corruption, each crash point read zeros or new data
 .fail_refcount_write: its refcount write under the lock failed with EIO in round 0, before any unlocked flush; no corruption, each crash point read zeros or new data
@@ -16,6 +17,6 @@ abort_before_flush: killed by SIGABRT after its write reached the file, with no 
 .writes_after_snapshot_unflushed: closed right after the writes, and closed after a reopen read only: nothing leaked
 .
 ----------------------------------------------------------------------
-Ran 16 tests
+Ran 17 tests
 
 OK

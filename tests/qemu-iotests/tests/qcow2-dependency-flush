@@ -638,12 +638,14 @@ class TestDependencyFlush(iotests.QMPTestCase):
         shutil.copyfile(img, base)
         return shared
 
-    def check_shared(self, shared):
+    def check_shared(self, shared, zeroed=()):
         """No crash leaves a cluster with fewer uses than tables that refer to
         it, at an L2 table's write or at a refcount block's; the closed image
-        leaked nothing, and the snapshot reads as it was taken."""
+        leaked nothing, and the snapshot reads as it was taken. The `zeroed`
+        clusters of `shared` were discarded or zeroed, the others written."""
         points, entries, _ = self.check_crashes(
-            [(at, CLUSTER, (OLD, NEW)) for at in shared])
+            [(at, CLUSTER, (OLD, 0) if at in zeroed else (OLD, NEW))
+             for at in shared])
         with open(base, 'rb') as f:
             base_bytes = f.read()
         blocks = 0
@@ -685,6 +687,38 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'writes to clusters a snapshot shares flushed nothing between '
             'them; no crash point left a refcount too low, and the closed '
             'image leaked nothing', **counts)
+
+    def test_discards_after_snapshot(self):
+        # A discard, or zeroes, over a cluster an internal snapshot shares
+        # drops a use of it, as a write there does; here they take turns.
+        count = 4
+        shared = self.start_shared(6 * count)
+        cmds = []
+        for i in range(0, len(shared), 3):
+            cmds += [f'write -P {NEW} {shared[i]} {CLUSTER}',
+                     f'discard {shared[i + 1]} {CLUSTER}',
+                     f'write -z -u {shared[i + 2]} {CLUSTER}']
+        half = 3 * count
+        self.run_io(*cmds[:half], 'flush', *cmds[half:], 'flush',
+                    qcow2_opts='discard=unmap,discard-no-unref=on')
+        zeroed = [at for i, at in enumerate(shared) if i % 3]
+        entries, counts = self.check_shared(shared, zeroed)
+
+        for at in zeroed:
+            self.assertEqual(l2_entry(img, at // CLUSTER), 1)
+        self.assertFalse(any(e[2] & LOG_DISCARD for e in entries),
+                         'a discard of what the snapshot holds')
+        data = [i for i, e in enumerate(entries)
+                if e[3] == bytes([NEW]) * CLUSTER]
+        self.assertEqual(len(data), 2 * count)
+        for part in (data[:count], data[count:]):
+            self.assertFalse(any(e[2] & LOG_FLUSH
+                                 for e in entries[part[0]:part[-1]]),
+                             'a flush between two writes')
+        say('discards_after_snapshot',
+            'writes, discards and zeroes in turn over clusters a snapshot '
+            'shares flushed nothing between them; no crash point left a '
+            'refcount too low, and the closed image leaked nothing', **counts)
 
     def test_first_writes_after_snapshot(self):
         # The first write copies the L2 table the snapshot shares, and drops

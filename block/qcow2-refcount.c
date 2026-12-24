@@ -1184,31 +1184,20 @@ void qcow2_free_clusters(BlockDriverState *bs,
 }
 
 /*
- * Whether @l2_entry, of a normal cluster, has the cluster's one use without
- * the flag that says so. A snapshot's delete that was cut short leaves such
- * entries: it writes the refcounts first, and the flags after them.
- */
-static bool GRAPH_RDLOCK is_unflagged_owner(BlockDriverState *bs,
-                                            uint64_t l2_entry)
-{
-    BDRVQcow2State *s = bs->opaque;
-    uint64_t refcount;
-
-    return !(l2_entry & QCOW_OFLAG_COPIED) &&
-           qcow2_get_refcount(bs, (l2_entry & L2E_OFFSET_MASK) >>
-                                  s->cluster_bits, &refcount) >= 0 &&
-           refcount == 1;
-}
-
-/*
  * Free a cluster using its L2 entry (handles clusters of all types, e.g.
  * normal cluster, compressed cluster, etc.)
  *
  * The next write may take a host cluster as soon as its refcount is 0, and its
  * data lands there at once. A crash before the L2 table is on the disk then
  * leaves the old entry on those bytes, and what the guest had flushed is lost.
- * So the uses of a compressed cluster, and of one that no entry flags as its
- * own, drop later, with those of replaced clusters. The caller calls
+ * So the uses of a compressed cluster, and of one that its entry does not flag
+ * as its own, drop later, with those of replaced clusters. An internal
+ * snapshot holds most of the latter, so there is nothing to discard, and
+ * lowering their refcounts at once would write and flush the L2 tables or the
+ * refcount blocks with s->lock held, for each discard after a write that
+ * allocated and each such write after a discard. The delete of a snapshot that
+ * was cut short leaves others whose one use this is: it writes the refcounts
+ * first, and the flags after them. The caller calls
  * qcow2_limit_replaced_clusters() once it holds no L2 slice.
  */
 void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
@@ -1248,7 +1237,7 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
             qcow2_signal_corruption(bs, false, -1, -1,
                                     "Cannot free unaligned cluster %#llx",
                                     l2_entry & L2E_OFFSET_MASK);
-        } else if (is_unflagged_owner(bs, l2_entry)) {
+        } else if (!(l2_entry & QCOW_OFLAG_COPIED)) {
             g_array_append_val(s->replaced, offset);
         } else {
             qcow2_free_clusters(bs, offset, s->cluster_size, type);

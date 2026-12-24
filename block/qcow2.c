@@ -2814,8 +2814,8 @@ qcow2_co_flush_before_new_l2(BlockDriverState *bs, uint64_t offset)
  * Flushes the image with s->lock dropped once half of the replaced clusters
  * wait that may, and drops their refcounts. Only a write that finds the other
  * half waiting too, as the guest writes faster than that flush, does so with
- * s->lock held (qcow2_limit_replaced_clusters()). One write at a time waits
- * here; the others go on.
+ * s->lock held (qcow2_limit_replaced_clusters()). One write or discard at a
+ * time waits here; the others go on.
  */
 static int coroutine_fn GRAPH_RDLOCK
 qcow2_co_flush_replaced(BlockDriverState *bs)
@@ -4388,8 +4388,11 @@ qcow2_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
     }
 
     qemu_co_mutex_lock(&s->lock);
-    ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_REQUEST,
-                                false);
+    ret = qcow2_co_flush_replaced(bs);
+    if (ret >= 0) {
+        ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_REQUEST,
+                                    false);
+    }
     qemu_co_mutex_unlock(&s->lock);
     return ret;
 }
