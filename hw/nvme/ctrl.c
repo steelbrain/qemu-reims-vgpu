@@ -1663,10 +1663,32 @@ static void nvme_post_cqes(void *opaque)
     }
 }
 
+/*
+ * Posts what waits for @cq now rather than in its bottom half, which holds the
+ * device's registers off against a DMA to them, as this does.
+ */
+static void nvme_post_cqes_at_once(NvmeCQueue *cq)
+{
+    MemReentrancyGuard *guard = &DEVICE(cq->ctrl)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    trace_pci_nvme_post_at_once(cq->cqid);
+
+    /* It would find nothing to post and interrupt the guest again. */
+    qemu_bh_cancel(cq->bh);
+
+    guard->engaged_in_io = true;
+    nvme_post_cqes(cq);
+    guard->engaged_in_io = engaged;
+}
+
 static void nvme_unorder_write(NvmeRequest *req);
 
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
+    NvmeSQueue *sq = req->sq;
+    bool at_once;
+
     assert(cq->cqid == req->sq->cqid);
     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
                                           le32_to_cpu(req->cqe.result),
@@ -1680,12 +1702,28 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 
     nvme_sg_unmap(&req->sg);
 
-    QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
+    QTAILQ_REMOVE(&sq->out_req_list, req, entry);
     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
 
-    qemu_bh_schedule(cq->bh);
+    /*
+     * The bottom half lets the answers of commands that end together share one
+     * interrupt. A guest that sends one command at a time has no other on its
+     * queue, and gets the answer without that turn of the main loop. A failed
+     * command's takes the turn: a reset or a deleted queue cancels commands,
+     * whose answers its caller drops or posts.
+     */
+    at_once = sq->sqid && !req->status && QTAILQ_EMPTY(&sq->out_req_list) &&
+              nvme_sq_empty(sq);
+    if (!at_once) {
+        qemu_bh_schedule(cq->bh);
+    }
 
     nvme_unorder_write(req);
+
+    /* A flush that waited for this write may have posted both answers. */
+    if (at_once && !QTAILQ_EMPTY(&cq->req_list)) {
+        nvme_post_cqes_at_once(cq);
+    }
 }
 
 static void nvme_process_aers(void *opaque)

@@ -1277,6 +1277,53 @@ static void nvmetest_doorbells_noted(void *obj, void *data,
     told_end(&told);
     flush_test_end(&t);
 }
+
+/*
+ * The answer to the only command on a queue is posted at once. Answers that can
+ * share an interrupt with one still to come, and those to commands that failed,
+ * wait a turn of the main loop, as the admin queue's do.
+ */
+static void nvmetest_answer_at_once(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Told told;
+
+    flush_test_start(&t, obj, alloc);
+    told_start(&told, &t, "pci_nvme_post_at_once");
+    io_both(&t, 1);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==, IO_QUEUES);
+
+    /* The first command is held in its drive. */
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 3, "pwritev", "held");
+    io_send(&t, &t.sq[0], NVME_CMD_READ, FLUSH_NSID, 4);
+    io_done(&t.sq[0], 4, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==, IO_QUEUES);
+    let_go(&t, "held");
+    io_done(&t.sq[0], 3, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 1);
+
+    /* A write and the flush that waits for it, each on a queue of its own */
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 5, "pwritev", "held");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 6);
+    io_none_done(&t);
+    let_go(&t, "held");
+    io_done(&t.sq[0], 5, NVME_SUCCESS);
+    io_done(&t.sq[1], 6, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 3);
+
+    /* No namespace has this number. */
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 77, 7);
+    io_done(&t.sq[0], 7, NVME_INVALID_FIELD | NVME_DNR);
+    admin(&t, NVME_ADM_CMD_DELETE_SQ, 0, 2, 0);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 3);
+
+    told_end(&told);
+    flush_test_end(&t);
+}
 #endif
 
 static void nvme_register_nodes(void)
@@ -1375,6 +1422,12 @@ static void nvme_register_nodes(void)
     qos_add_test("doorbells-noted", "nvme", nvmetest_doorbells_noted,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=doorbells-noted",
+    });
+
+    qos_add_test("answer-at-once", "nvme", nvmetest_answer_at_once,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("answer-at-once", ""),
     });
 #endif
 }
