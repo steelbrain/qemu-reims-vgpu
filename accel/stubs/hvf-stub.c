@@ -22,3 +22,13 @@ void hvf_nested_virt_enable(bool nested_virt)
      * As such, do nothing here instead of marking as unreachable.
      */
 }
+
+void *hvf_ram_alloc(size_t size)
+{
+    g_assert_not_reached();
+}
+
+void hvf_ram_free(void *ptr, size_t size)
+{
+    g_assert_not_reached();
+}

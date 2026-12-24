@@ -39,6 +39,21 @@ extern bool hvf_nested_virt;
 void hvf_nested_virt_enable(bool nested_virt);
 
 /*
+ * hvf_ram_alloc: private, zeroed memory for a RAMBlock of an HVF guest.
+ * @size: in bytes, a multiple of the host's page size.
+ *
+ * macOS charges a page of ordinary anonymous memory to the process once for
+ * QEMU's mapping of it and once more for the guest's, so a guest's RAM counts
+ * twice in the process's physical footprint, the figure that Activity Monitor
+ * shows. The hypervisor's own allocations count once.
+ *
+ * Returns memory aligned to the host's page size, for hvf_ram_free, or NULL
+ * where the hypervisor has none to give.
+ */
+void *hvf_ram_alloc(size_t size);
+void hvf_ram_free(void *ptr, size_t size);
+
+/*
  * The interrupt ID of the SPI of the hypervisor's GIC that the MSI of
  * @address and @data pulses, for hvf_pulse_spi, or 0 where the GIC is not the
  * hypervisor's (hvf_irqchip_in_kernel()) or the message is no GICv2m frame's.

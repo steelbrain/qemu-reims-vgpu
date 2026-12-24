@@ -3,6 +3,8 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
 # hvf-accel-ops.c
+hvf_ram_alloc(size_t size, void *ptr, int ret) "size:0x%08zx ptr:%p ret:0x%x"
+hvf_ram_free(void *ptr, size_t size) "ptr:%p size:0x%08zx"
 hvf_vm_map(uint64_t paddr, uint64_t size, void *vaddr, uint8_t flags, const char r, const char w, const char e) "paddr:0x%016"PRIx64" size:0x%08"PRIx64" vaddr:%p flags:0x%02x/%c%c%c"
 hvf_vm_unmap(uint64_t paddr, uint64_t size) "paddr:0x%016"PRIx64" size:0x%08"PRIx64
 hvf_vm_protect(uint64_t paddr, size_t size, uint8_t flags, const char r, const char w, const char e) "paddr:0x%016"PRIx64" size:0x%08zx flags:0x%02x/%c%c%c"

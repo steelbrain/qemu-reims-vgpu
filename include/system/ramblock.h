@@ -40,6 +40,8 @@ struct RAMBlock {
     Error *cpr_blocker;
     int fd;
     uint64_t fd_offset;
+    /* @host is hvf_ram_alloc's */
+    bool hvf_ram;
 #ifdef _WIN32
     /*
      * Shared RAM's section (RAM_SHARED): @host is a view of the whole

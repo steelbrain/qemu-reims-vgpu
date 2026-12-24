@@ -61,6 +61,23 @@ void assert_hvf_ok_impl(hv_return_t ret, const char *file, unsigned int line,
     abort();
 }
 
+void *hvf_ram_alloc(size_t size)
+{
+    void *ptr = NULL;
+    hv_return_t ret = hv_vm_allocate(&ptr, size, HV_ALLOCATE_DEFAULT);
+
+    trace_hvf_ram_alloc(size, ptr, ret);
+    return ret == HV_SUCCESS ? ptr : NULL;
+}
+
+void hvf_ram_free(void *ptr, size_t size)
+{
+    hv_return_t ret = hv_vm_deallocate(ptr, size);
+
+    trace_hvf_ram_free(ptr, size);
+    assert_hvf_ok(ret);
+}
+
 static void do_hv_vm_protect(hwaddr start, size_t size,
                              hv_memory_flags_t flags)
 {
