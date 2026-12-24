@@ -36,6 +36,9 @@ tests = {
   # all code tested by test-audio-trim is inside audio/trim.h and
   # audio/start-reserve.h
   'test-audio-trim': [],
+  # all code tested by test-virtio-snd-pace is inside
+  # hw/audio/virtio-snd-pace.h
+  'test-virtio-snd-pace': [],
   # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
   # all code tested by test-reims-keys is inside hw/display/reims-keys.h

@@ -18,8 +18,10 @@
 
 #include "hw/virtio/virtio.h"
 #include "qemu/audio.h"
+#include "qemu/timer.h"
 #include "standard-headers/linux/virtio_ids.h"
 #include "standard-headers/linux/virtio_snd.h"
+#include "hw/audio/virtio-snd-pace.h"
 
 #define TYPE_VIRTIO_SND "virtio-sound-device"
 #define VIRTIO_SND(obj) \
@@ -112,6 +114,12 @@ struct VirtIOSoundPCMBuffer {
     /* Used for the TX queue for lazy I/O copy from `elem` */
     bool populated;
     /*
+     * In RX / Capture, the buffer is full and waits for `due_ns`, in
+     * QEMU_CLOCK_VIRTUAL's time (hw/audio/virtio-snd-pace.h).
+     */
+    bool full;
+    int64_t due_ns;
+    /*
      * VirtIOSoundPCMBuffer is an unsized type because it ends with an array of
      * bytes. The size of `data` is determined from the I/O message's read-only
      * or write-only size when allocating VirtIOSoundPCMBuffer.
@@ -131,6 +139,9 @@ struct VirtIOSoundPCMStream {
     } voice;
     uint32_t latency_bytes;
     QSIMPLEQ_HEAD(, VirtIOSoundPCMBuffer) queue;
+    /* Input: when the queue's full buffers, its first, complete. */
+    VirtIOSoundPace pace;
+    QEMUTimer *due;
 };
 
 /*
