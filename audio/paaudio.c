@@ -11,6 +11,7 @@
 #include "start-reserve.h"
 
 #include <pulse/pulseaudio.h>
+#include "paaudio-volume.h"
 
 #define TYPE_AUDIO_PA "audio-pa"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioPa, AUDIO_PA)
@@ -728,7 +729,7 @@ static void qpa_set_sink_input_volume(PAConnection *c, pa_stream *stream,
 
     v.channels = vol->channels;
     for (i = 0; i < vol->channels; ++i) {
-        v.values[i] = ((PA_VOLUME_NORM - PA_VOLUME_MUTED) * vol->vol[i]) / 255;
+        v.values[i] = qpa_volume(vol->vol[i]);
     }
 
     op = pa_context_set_sink_input_volume(c->context,
@@ -1028,7 +1029,7 @@ static void qpa_set_source_output_volume(PAConnection *c, pa_stream *stream,
 
     v.channels = vol->channels;
     for (i = 0; i < vol->channels; ++i) {
-        v.values[i] = ((PA_VOLUME_NORM - PA_VOLUME_MUTED) * vol->vol[i]) / 255;
+        v.values[i] = qpa_volume(vol->vol[i]);
     }
 
     op = pa_context_set_source_output_volume(c->context,
