@@ -1352,7 +1352,11 @@ static void reims_wlan_reset(Object *obj, ResetType type)
     reims_wlan_drop_awdl(s, RWL_STATUS_STOPPED);
     s->wifi.config_lo = s->wifi.config_hi = 0;
     s->awdl.config_lo = s->awdl.config_hi = 0;
-    s->driver = 0;
+    /* The word was the boot's before, and the log is to say so. */
+    if (s->driver) {
+        s->driver = 0;
+        rvg_station_driver(s->station, 0);
+    }
 }
 
 static const VMStateDescription vmstate_reims_wlan = {

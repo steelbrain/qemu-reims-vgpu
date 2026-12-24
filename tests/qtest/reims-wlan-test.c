@@ -297,6 +297,11 @@ static void test_driver(void)
     qpci_device_enable(g.dev);
     g.bar = qpci_iomap(g.dev, 0, NULL);
     g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
+    /* A second reset with no word between, and a word the host does not know. */
+    qtest_system_reset(g.qts);
+    qpci_device_enable(g.dev);
+    g.bar = qpci_iomap(g.dev, 0, NULL);
+    g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
     set_reg(&g, RWL_REG_DRIVER, 0xffffffff);
     g_assert_cmphex(reg(&g, RWL_REG_DRIVER), ==, 0xffffffff);
     guest_close(&g);
