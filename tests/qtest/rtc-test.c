@@ -724,6 +724,35 @@ static void periodic_interrupt(void)
                     NANOSECONDS_PER_SECOND * 0.5);
 }
 
+/*
+ * On the host's clock, the guest's seconds begin with the host's: whenever a
+ * guest reads the seconds, they are those the host's clock shows.
+ */
+static void host_second(void)
+{
+    QTestState *vm_clock = global_qtest;
+    int64_t end;
+
+    /* A clock that starts at a whole second is far from the host's here. */
+    do {
+        g_usleep(10 * 1000);
+    } while (g_get_real_time() % G_USEC_PER_SEC < G_USEC_PER_SEC * 3 / 10 ||
+             g_get_real_time() % G_USEC_PER_SEC > G_USEC_PER_SEC / 2);
+
+    global_qtest = qtest_init("-rtc base=utc,clock=host");
+    end = g_get_monotonic_time() + G_USEC_PER_SEC * 5 / 4;
+    do {
+        int64_t before = g_get_real_time() / G_USEC_PER_SEC;
+        int sec = bcd2dec(cmos_read(RTC_SECONDS));
+        int64_t after = g_get_real_time() / G_USEC_PER_SEC;
+
+        g_assert_cmpint((sec - before % 60 + 60) % 60, <=, after - before);
+    } while (g_get_monotonic_time() < end);
+
+    qtest_quit(global_qtest);
+    global_qtest = vm_clock;
+}
+
 int main(int argc, char **argv)
 {
     QTestState *s;
@@ -750,6 +779,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rtc/misc/fuzz-registers", fuzz_registers);
     qtest_add_func("/rtc/periodic/timer", periodic_timer);
     qtest_add_func("/rtc/periodic/interrupt", periodic_interrupt);
+    qtest_add_func("/rtc/check-time/host-second", host_second);
 
     ret = g_test_run();
 

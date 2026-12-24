@@ -755,12 +755,23 @@ static void rtc_set_date_from_host(ISADevice *dev)
 {
     MC146818RtcState *s = MC146818_RTC(dev);
     struct tm tm;
+    int64_t now;
 
-    qemu_get_timedate(&tm, 0);
+    /* The date and @now must come from the same second. */
+    do {
+        now = qemu_clock_get_ns(rtc_clock);
+        qemu_get_timedate(&tm, 0);
+    } while (qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND !=
+             now / NANOSECONDS_PER_SECOND);
 
     s->base_rtc = mktimegm(&tm);
-    s->last_update = qemu_clock_get_ns(rtc_clock);
-    s->offset = 0;
+    s->last_update = now;
+    /*
+     * The date is in whole seconds. Start as far into its second as the host's
+     * clock is, or the guest's is behind by that much for as long as it runs.
+     * The other clocks do not begin at a second of the host's.
+     */
+    s->offset = rtc_clock == QEMU_CLOCK_HOST ? now % NANOSECONDS_PER_SECOND : 0;
 
     /* set the CMOS date */
     rtc_set_cmos(s, &tm);
