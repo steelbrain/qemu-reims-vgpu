@@ -313,6 +313,8 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_VMAPPLE_VIRTIO_BLK') and
    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
    ['vmapple-virtio-blk-test'] : []) + \
+  (config_all_accel.has_key('CONFIG_HVF') and have_hmp and
+   config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['hvf-vcpu-exit-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

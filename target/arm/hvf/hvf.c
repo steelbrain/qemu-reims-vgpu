@@ -2658,6 +2658,19 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
     flush_cpu_state(cpu);
 
     do {
+        /*
+         * hv_vcpus_exit() can come while an exit of the guest's own, such as
+         * an access to a device, is on its way here. With the vGIC,
+         * hv_vcpu_run() then takes the request as answered by that exit, and
+         * the next call runs the guest on. So read after each exit what was
+         * asked: cpu_exit() sets exit_request before it kicks. The barrier
+         * keeps the read behind the exit, for who kicks without the BQL.
+         */
+        smp_mb();
+        if (qatomic_read(&cpu->exit_request)) {
+            return EXCP_INTERRUPT;
+        }
+
         if (!(cpu->singlestep_flags & SSTEP_NOIRQ) &&
             hvf_inject_interrupts(cpu)) {
             return EXCP_INTERRUPT;
