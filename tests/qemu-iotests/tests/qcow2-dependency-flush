@@ -623,16 +623,18 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'before the L2 table was on the disk; each kill read old or new '
             'data, and the closed image leaked nothing', **counts)
 
-    def start_shared(self, nb):
+    def start_shared(self, nb, copied=True):
         """The guest offsets of nb clusters that an internal snapshot shares
         and that hold OLD. The first write after the snapshot copies the L2
-        table, with flushes of its own: it is in the base already."""
+        table, with flushes of its own: where `copied`, it is in the base
+        already."""
         shared = [(16 + i) * CLUSTER for i in range(nb)]
         qemu_io('-f', 'qcow2', '-c',
                 f'write -P {OLD} {shared[0]} {nb * CLUSTER}', img)
         qemu_img('snapshot', '-c', 'snap', img)
-        qemu_io('-f', 'qcow2', '-c', f'write -P {NEW2} {8 * CLUSTER} 4096',
-                img)
+        if copied:
+            qemu_io('-f', 'qcow2', '-c',
+                    f'write -P {NEW2} {8 * CLUSTER} 4096', img)
         shutil.copyfile(img, base)
         return shared
 
@@ -683,6 +685,23 @@ class TestDependencyFlush(iotests.QMPTestCase):
             'writes to clusters a snapshot shares flushed nothing between '
             'them; no crash point left a refcount too low, and the closed '
             'image leaked nothing', **counts)
+
+    def test_first_writes_after_snapshot(self):
+        # The first write copies the L2 table the snapshot shares, and drops
+        # a use of the old one once the L1 table is on the disk.
+        shared = self.start_shared(2, copied=False)
+        self.run_io(*[f'write -P {NEW} {at} {CLUSTER}' for at in shared],
+                    'flush')
+        entries, counts = self.check_shared(shared)
+
+        first, second = [i for i, e in enumerate(entries)
+                         if e[3] == bytes([NEW]) * CLUSTER]
+        self.assertFalse(any(e[2] & LOG_FLUSH for e in entries[first:second]),
+                         'a flush between two writes')
+        say('first_writes_after_snapshot',
+            'the second write after an L2 table was copied flushed nothing; '
+            'no crash point left a refcount too low, and the closed image '
+            'leaked nothing', **counts)
 
     def test_writes_after_snapshot_failed_flush(self):
         # The flush after the L2 write fails, so the next one may not drop

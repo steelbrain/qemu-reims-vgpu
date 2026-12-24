@@ -788,10 +788,15 @@ get_cluster_table(BlockDriverState *bs, uint64_t offset,
             return ret;
         }
 
-        /* Then decrease the refcount of the old table */
+        /*
+         * Then decrease the refcount of the old table, which an internal
+         * snapshot still holds, as that of a replaced cluster: later, as an
+         * L2 table and a refcount block that wait for each other cost a flush
+         * with s->lock held. l2_allocate() has written the L1 entry that no
+         * longer refers to it, and flushed that.
+         */
         if (l2_offset) {
-            qcow2_free_clusters(bs, l2_offset, s->l2_size * l2_entry_size(s),
-                                QCOW2_DISCARD_OTHER);
+            g_array_append_val(s->replaced, l2_offset);
         }
 
         /* Get the offset of the newly-allocated l2 table */

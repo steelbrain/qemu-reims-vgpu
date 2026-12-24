@@ -418,10 +418,11 @@ typedef struct BDRVQcow2State {
     /*
      * The clusters whose refcounts are still to drop
      * (qcow2_drop_replaced_clusters()), by their offsets: the old ones of
-     * copied writes, and those that qcow2_free_any_cluster() may not free at
-     * once. The L2 tables that no longer refer to the first
-     * nb_replaced_written were written by the time bs->file->bs->write_gen
-     * was replaced_written_gen.
+     * copied writes and of copied L2 tables, and those that
+     * qcow2_free_any_cluster() may not free at once. The L2 tables that no
+     * longer refer to the first nb_replaced_written were written by the time
+     * bs->file->bs->write_gen was replaced_written_gen, and the L1 table
+     * before them.
      */
     GArray *replaced;
     guint nb_replaced_written;
