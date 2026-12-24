@@ -28,6 +28,9 @@ tests = {
   # all code tested by test-dsound-ring is inside audio/dsound-ring.h and
   # audio/trim.h
   'test-dsound-ring': [],
+  # all code tested by test-coreaudio-voice is inside audio/coreaudio-voice.h,
+  # audio/start-reserve.h and audio/trim.h
+  'test-coreaudio-voice': [],
   # all code tested by test-start-reserve is inside audio/start-reserve.h
   'test-start-reserve': [],
   # all code tested by test-audio-trim is inside audio/trim.h and

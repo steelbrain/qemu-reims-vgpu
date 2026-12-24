@@ -19,6 +19,13 @@ alsa_fini_out(void) ""
 alsa_enable_out(bool enable) "enable=%d"
 alsa_enable_in(bool enable) "enable=%d"
 
+# coreaudio.m
+coreaudio_open(void *voice, bool ok, uint32_t device, int freq, int channels, int64_t took_us) "voice=%p, ok=%d, device=%u, freq=%d, channels=%d, took_us=%" PRId64
+coreaudio_enable(void *voice, bool enable, int64_t at_us) "voice=%p, enable=%d, at_us=%" PRId64
+coreaudio_start(void *voice, bool ok, int64_t took_us) "voice=%p, ok=%d, took_us=%" PRId64
+coreaudio_stop(void *voice, uint64_t played, int64_t first_us, int64_t took_us) "voice=%p, played=%" PRIu64 " frames, first_us=%" PRId64 ", took_us=%" PRId64
+coreaudio_close(void *voice, int64_t took_us) "voice=%p, took_us=%" PRId64
+
 # ossaudio.c
 oss_version(int version) "OSS version = 0x%x"
 oss_out_params(int req_fmt, int obt_fmt, int req_channels, int obt_channels, int req_freq, int obt_freq, int req_nfrags, int obt_nfrags, int req_fragsize, int obt_fragsize) "fmt=%d->%d, channels %d->%d, freq=%d->%d, nfrags=%d->%d, fragsize=%d->%d"
