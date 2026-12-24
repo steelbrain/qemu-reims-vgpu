@@ -1043,6 +1043,8 @@ static uint64_t reims_wlan_read(void *opaque, hwaddr addr, unsigned size)
         return s->awdl.config_hi;
     case RWL_REG_AWDL_STATUS:
         return s->awdl.status;
+    case RWL_REG_AWDL_CHANNELS:
+        return s->awdl_air ? rvg_awdl_channels(s->awdl_air) : 0;
     default:
         return 0;
     }

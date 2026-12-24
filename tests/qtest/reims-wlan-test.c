@@ -1247,6 +1247,7 @@ static void test_awdl(void)
     }
     /* Without the property the registers read 0 and take nothing. */
     g_assert_cmphex(reg(&g, RWL_REG_FEATURES), ==, 0);
+    g_assert_cmphex(reg(&g, RWL_REG_AWDL_CHANNELS), ==, 0);
     describe(&g);
     g.awdl = true;
     g_assert_cmpint(start(&g), ==, RWL_STATUS_STOPPED);
@@ -1257,6 +1258,8 @@ static void test_awdl(void)
     args = g_strdup_printf(WLAN_ARGS, extra);
     guest_start(&g, args);
     g_assert_cmphex(reg(&g, RWL_REG_FEATURES), ==, RWL_FEATURE_AWDL);
+    /* Nobody listens there, who could name one. */
+    g_assert_cmphex(reg(&g, RWL_REG_AWDL_CHANNELS), ==, 0);
     /* It runs with the Wi-Fi stopped, which `running` goes by. */
     g.awdl = true;
     describe(&g);
