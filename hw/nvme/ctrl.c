@@ -104,7 +104,8 @@
  *   Indicates the maximum data transfer size for a command that transfers data
  *   between host-accessible memory and the controller. The value is specified
  *   as a power of two (2^n) and is in units of the minimum memory page size
- *   (CAP.MPSMIN). The default value is 7 (i.e. 512 KiB).
+ *   (CAP.MPSMIN). The default value is 8 (i.e. 1 MiB), the most that macOS
+ *   sends in a command.
  *
  * - `vsl`
  *   Indicates the maximum data size limit for the Verify command. Like `mdts`,
@@ -10439,7 +10440,7 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("msix_qsize", NvmeCtrl, params.msix_qsize, 65),
     DEFINE_PROP_UINT8("aerl", NvmeCtrl, params.aerl, 3),
     DEFINE_PROP_UINT32("aer_max_queued", NvmeCtrl, params.aer_max_queued, 64),
-    DEFINE_PROP_UINT8("mdts", NvmeCtrl, params.mdts, 7),
+    DEFINE_PROP_UINT8("mdts", NvmeCtrl, params.mdts, 8),
     DEFINE_PROP_UINT8("vsl", NvmeCtrl, params.vsl, 7),
     DEFINE_PROP_BOOL("use-intel-id", NvmeCtrl, params.use_intel_id, false),
     DEFINE_PROP_BOOL("legacy-cmb", NvmeCtrl, params.legacy_cmb, false),

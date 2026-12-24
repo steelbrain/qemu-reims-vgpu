@@ -1589,6 +1589,62 @@ static void nvmetest_doorbell_saved(void *obj, void *data,
     unlink(path);
 }
 
+/* A read or write of @nlb blocks from the first, whose data is in @pages */
+static void io_send_pages(FlushTest *t, nvme_sq *sq, uint8_t opcode,
+                          uint32_t nsid, uint16_t cid, const uint64_t *pages,
+                          int num_pages, uint32_t nlb)
+{
+    uint64_t sqe = nvme_get_next_sqe(sq, opcode, cid, pages[0]);
+    uint64_t list = guest_alloc(t->ctrl.alloc, 4096);
+
+    g_assert_cmpint(num_pages, >, 2);
+    g_assert_cmpint(num_pages, <=, 1 + 4096 / sizeof(uint64_t));
+    for (int i = 1; i < num_pages; i++) {
+        uint64_t entry = cpu_to_le64(pages[i]);
+
+        qtest_memwrite(t->qts, list + (i - 1) * sizeof(entry), &entry,
+                       sizeof(entry));
+    }
+
+    list = cpu_to_le64(list);
+    qtest_memwrite(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, dptr.prp2), &list,
+                   sizeof(list));
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, nsid), nsid);
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw12), nlb - 1);
+    nvme_commit_sqe(sq);
+}
+
+/* A command moves 1 MiB at most, wherever in a page it starts. */
+#define LARGEST_BLOCKS (MiB / 512)
+#define LARGEST_PAGES (MiB / 4096 + 1)
+static void nvmetest_largest_command(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    const uint8_t opcodes[] = { NVME_CMD_READ, NVME_CMD_WRITE };
+    FlushTest t = {};
+    uint64_t pages[LARGEST_PAGES], buf;
+    uint16_t cid = 1;
+
+    flush_test_start(&t, obj, alloc);
+    buf = guest_alloc(alloc, sizeof(pages) / sizeof(pages[0]) * 4096);
+    for (int i = 0; i < ARRAY_SIZE(pages); i++) {
+        pages[i] = buf + i * 4096;
+    }
+
+    for (int offset = 0; offset < 4096; offset += 4096 - 512) {
+        pages[0] = buf + offset;
+        for (int i = 0; i < ARRAY_SIZE(opcodes); i++) {
+            io_send_pages(&t, t.sq, opcodes[i], 1, cid, pages,
+                          ARRAY_SIZE(pages), LARGEST_BLOCKS);
+            io_done(t.sq, cid++, NVME_SUCCESS);
+            io_send_pages(&t, t.sq, opcodes[i], 1, cid, pages,
+                          ARRAY_SIZE(pages), LARGEST_BLOCKS + 1);
+            io_done(t.sq, cid++, NVME_INVALID_FIELD | NVME_DNR);
+        }
+    }
+    flush_test_end(&t);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1679,6 +1735,11 @@ static void nvme_register_nodes(void)
     qos_add_test("flush-saved", "nvme", nvmetest_flush_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=flush-saved",
+    });
+
+    qos_add_test("largest-command", "nvme", nvmetest_largest_command,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=largest-command",
     });
 
     qos_add_test("doorbells-together", "nvme", nvmetest_doorbells_together,

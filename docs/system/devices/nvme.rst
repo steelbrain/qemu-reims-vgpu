@@ -45,7 +45,7 @@ parameters.
 ``msix_qsize=UINT16`` (default: ``65``)
   The number of MSI-X vectors that the device should support.
 
-``mdts=UINT8`` (default: ``7``)
+``mdts=UINT8`` (default: ``8``)
   Set the Maximum Data Transfer Size of the device.
 
 ``use-intel-id`` (default: ``off``)
