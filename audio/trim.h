@@ -88,15 +88,17 @@
  * its guest's sound not stopped between: a sound's own end leaves the voice
  * empty too, and a guest that stays away longer is past what a reserve covers.
  *
- * Such a voice's level is the most of the last buckets' leasts, not the least
- * (@reserve). A host or guest that is late for a moment takes from the
- * reserve, which is there for that, and gives it back as it catches up. Were
- * that dip the level, the trim would slow the sound down to fill it, and each
- * dip would add to the delay for good: with a host held for up to 100 ms each
- * 20 s, about a second in an hour (test_held).
+ * Such a voice's level leaves out a least more than AUDIO_TRIM_DIP_US under
+ * the middle one of the last buckets (@reserve). A host or guest that is late
+ * for a moment takes from the reserve, which is there for that, and gives it
+ * back as it catches up. Were that dip the level, the trim would slow the
+ * sound down to fill it, and each dip would add to the delay for good: with a
+ * host held for up to 100 ms each 20 s, about a second in an hour (test_held).
+ * What the clocks and a busy guest do moves all the leasts, or by less.
  */
 #define AUDIO_TRIM_GAP_MOST_US 90000
 #define AUDIO_TRIM_GAP_NS (500 * 1000000LL)
+#define AUDIO_TRIM_DIP_US 10000
 
 typedef struct AudioTrimBucket {
     /* Its last read; the margin's least in it, in us. */
@@ -291,6 +293,31 @@ static inline int64_t audio_trim_drift(const AudioTrim *t)
 }
 
 /*
+ * The voice's level: the least of the last AUDIO_TRIM_LEVEL buckets, without
+ * a moment's dips where the voice plays a reserve.
+ */
+static inline int64_t audio_trim_level(const AudioTrim *t)
+{
+    int64_t least[AUDIO_TRIM_LEVEL] = { };
+    unsigned n = MIN(t->buckets, AUDIO_TRIM_LEVEL), i, k;
+
+    /* From the least up. */
+    for (i = 0; i < n; i++) {
+        int64_t us = audio_trim_bucket(t, i)->least_us;
+
+        for (k = i; k > 0 && least[k - 1] > us; k--) {
+            least[k] = least[k - 1];
+        }
+        least[k] = us;
+    }
+    i = 0;
+    while (t->reserve && least[i] < least[n / 2] - AUDIO_TRIM_DIP_US) {
+        i++;
+    }
+    return least[i];
+}
+
+/*
  * A read of the voice at @now_ns with its audio flowing, @margin_us past the
  * write cursor. Returns whether the offset changed.
  */
@@ -299,7 +326,6 @@ static inline bool audio_trim_read(AudioTrim *t, int64_t now_ns,
 {
     AudioTrimBucket *b;
     int64_t level, mhz;
-    unsigned i;
     int old = t->offset_hz;
 
     if (!t->open) {
@@ -328,12 +354,7 @@ static inline bool audio_trim_read(AudioTrim *t, int64_t now_ns,
     if (t->buckets >= AUDIO_TRIM_DRIFT_MIN) {
         t->drift_mhz = audio_trim_drift(t);
     }
-    level = b->least_us;
-    for (i = 1; i < MIN(t->buckets, AUDIO_TRIM_LEVEL); i++) {
-        int64_t least = audio_trim_bucket(t, i)->least_us;
-
-        level = t->reserve ? MAX(level, least) : MIN(level, least);
-    }
+    level = audio_trim_level(t);
     if (t->waits) {
         if (t->buckets >= AUDIO_TRIM_LEVEL && !t->has_first) {
             t->has_first = true;
