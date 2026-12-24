@@ -27,6 +27,15 @@
 
 #define MAX_BUFFER_MIB 500
 
+/*
+ * macOS's driver gives the device one address for a queue's used ring and reads
+ * another, 4 KiB further on, where the queue's memory starts near the end of a
+ * 4 KiB page. A queue gets pages of its own, and then the two are one, where
+ * twice its memory is over a page: with an arm64 guest's 16 KiB pages at 256
+ * entries, but at neither 64 nor 128.
+ */
+#define VIRTIO_SND_QUEUE_SIZE 256
+
 #define VIRTIO_SOUND_JACK_DEFAULT 0
 #define VIRTIO_SOUND_STREAM_DEFAULT 2
 #define VIRTIO_SOUND_CHMAP_DEFAULT 0
@@ -1320,13 +1329,15 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
     virtio_add_feature(&vsnd->features, VIRTIO_F_VERSION_1);
 
     vsnd->queues[VIRTIO_SND_VQ_CONTROL] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_ctrl);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE, virtio_snd_handle_ctrl);
     vsnd->queues[VIRTIO_SND_VQ_EVENT] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_event);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE, virtio_snd_handle_event);
     vsnd->queues[VIRTIO_SND_VQ_TX] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_tx_xfer);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE,
+                         virtio_snd_handle_tx_xfer);
     vsnd->queues[VIRTIO_SND_VQ_RX] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_rx_xfer);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE,
+                         virtio_snd_handle_rx_xfer);
     QTAILQ_INIT(&vsnd->cmdq);
     QSIMPLEQ_INIT(&vsnd->invalid);
 }
