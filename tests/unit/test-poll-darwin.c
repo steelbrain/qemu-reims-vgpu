@@ -18,8 +18,9 @@ static int compare(const void *a, const void *b)
 }
 
 /*
- * macOS holds back a background program's timers most, by about 100 ms: a
- * wait that select() makes shows it on any machine, busy or not.
+ * macOS holds back a background program's timers most: a wait of 10 ms that
+ * select() makes took 44 ms at the median on one Mac (macOS 26.7.3) and over
+ * 100 ms on another, and poll()'s took 12 ms.
  */
 static void test_on_time(void)
 {
@@ -39,7 +40,7 @@ static void test_on_time(void)
     qsort(us, WAITS, sizeof(us[0]), compare);
     g_test_message("a wait of 10 ms took %" PRId64 " us at the median",
                    us[WAITS / 2]);
-    g_assert_cmpint(us[WAITS / 2], <, 50 * 1000);
+    g_assert_cmpint(us[WAITS / 2], <, 25 * 1000);
 }
 
 /* poll() has no answer for this one, beside one it knows. */
