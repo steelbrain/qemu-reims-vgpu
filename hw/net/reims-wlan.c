@@ -54,12 +54,12 @@
  * a frame is changed, and without `wired` nothing is.
  *
  * `radio` says whose Wi-Fi the guest gets: network-manager is the host's, as
- * its NetworkManager has it. Where the library cannot have it as the VM
- * starts, the VM starts all the same, with Wi-Fi that finds no network until
- * the VM's next start, and the log says so. In its place x-station names
- * made-up networks, for a harness; it may be written again while the VM runs
- * (qom-set). Its text names networks and may hold keys, so it is not in any
- * message.
+ * its NetworkManager has it, or on a Windows host native-wifi, as its Native
+ * Wifi API has it. Where the library cannot have it as the VM starts, the VM
+ * starts all the same, with Wi-Fi that finds no network until the VM's next
+ * start, and the log says so. In its place x-station names made-up networks,
+ * for a harness; it may be written again while the VM runs (qom-set). Its text
+ * names networks and may hold keys, so it is not in any message.
  *
  * The device is not migratable.
  */
@@ -103,6 +103,15 @@ QEMU_BUILD_BUG_ON(RWL_WIRE_SIZES_VERSION != RWL_VERSION);
 #define REIMS_WLAN_BAR 0
 /* Where the PCI Express capability sits in the config space. */
 #define REIMS_WLAN_EXP_OFFSET 0xac
+
+/* `radio` for the host's own Wi-Fi, and the library's name for it. */
+#ifdef CONFIG_WIN32
+#define HOST_RADIO_NAME "native-wifi"
+#define HOST_RADIO RVG_STATION_RADIO_NATIVE_WIFI
+#else
+#define HOST_RADIO_NAME "network-manager"
+#define HOST_RADIO RVG_STATION_RADIO_NETWORK_MANAGER
+#endif
 
 /* The most slots of one ring that one run of the bottom half takes. */
 #define REIMS_WLAN_BUDGET 256
@@ -1019,8 +1028,7 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
     };
     RvgStationConfig c = {
         .struct_size = sizeof(c),
-        .radio = s->radio ? RVG_STATION_RADIO_NETWORK_MANAGER :
-                            RVG_STATION_RADIO_MADE_UP,
+        .radio = s->radio ? HOST_RADIO : RVG_STATION_RADIO_MADE_UP,
         .callbacks = &callbacks,
     };
     RvgStatus status;
@@ -1031,8 +1039,8 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
                    TYPE_REIMS_WLAN);
         return;
     }
-    if (s->radio && strcmp(s->radio, "network-manager")) {
-        error_setg(errp, "%s: radio is network-manager", TYPE_REIMS_WLAN);
+    if (s->radio && strcmp(s->radio, HOST_RADIO_NAME)) {
+        error_setg(errp, "%s: radio is " HOST_RADIO_NAME, TYPE_REIMS_WLAN);
         return;
     }
     if (s->wired && !qemu_find_netdev(s->wired)) {
@@ -1133,6 +1141,10 @@ static void reims_wlan_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     device_class_set_props(dc, reims_wlan_properties);
+    /* For whoever asks a QEMU what it has: -device reims-wlan,help. */
+    object_class_property_set_description(klass, "radio",
+                                          "The host's own Wi-Fi: "
+                                          HOST_RADIO_NAME);
     object_class_property_add_bool(klass, "running", reims_wlan_get_running,
                                    NULL);
     object_class_property_add_str(klass, "x-station", NULL,
