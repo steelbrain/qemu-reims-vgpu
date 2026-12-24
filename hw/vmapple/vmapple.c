@@ -752,10 +752,12 @@ static GlobalProperty vmapple_compat_defaults[] = {
     { "virtio-sound-pci", "x-ascending-capabilities", "on" },
     /*
      * macOS's virtio-net driver can miss the completion of its first control
-     * command, which QEMU gives before the driver waits for it, and the
-     * interface then never comes up. Offer no control queue, nor the
-     * features that need one. The device stays promiscuous, as it resets,
-     * and passes the guest every frame its backend delivers.
+     * command, and the interface then never comes up. The control queue has
+     * 64 entries, and in a queue that small the driver can look for the
+     * completions at another address than it gave the device
+     * (VIRTIO_SND_QUEUE_SIZE). Offer no control queue, nor the features that
+     * need one. The device stays promiscuous, as it resets, and passes the
+     * guest every frame its backend delivers.
      */
     { TYPE_VIRTIO_NET, "ctrl_vq", "off" },
     { TYPE_VIRTIO_NET, "ctrl_rx", "off" },
