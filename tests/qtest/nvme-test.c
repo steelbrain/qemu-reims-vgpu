@@ -1149,29 +1149,20 @@ static void nvmetest_flush_reset(void *obj, void *data, QGuestAllocator *alloc)
     flush_test_end(&t);
 }
 
-/*
- * A VM that is saved has its flush done by then, and the write before it, which
- * is one with Force Unit Access and so makes a flush of its own in between.
- */
-static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
+/* Saves the VM to a file that nothing reads, and leaves it stopped. */
+static void save_vm(FlushTest *t)
 {
-    g_autofree char *path = g_strdup_printf("%s/nvme-flush-%d", g_get_tmp_dir(),
+    g_autofree char *path = g_strdup_printf("%s/nvme-saved-%d", g_get_tmp_dir(),
                                             getpid());
     g_autofree char *uri = g_strdup_printf("file:%s", path);
     gint64 start = g_get_monotonic_time();
-    FlushTest t = {};
     bool saved = false;
 
-    flush_test_start(&t, obj, alloc);
-    flush_limit_write(&t, NVME_RW_FUA, 1);
-    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 2);
-    io_none_done(&t);
-
-    qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
+    qtest_qmp_assert_success(t->qts, "{ 'execute': 'migrate', 'arguments': "
                              "{ 'uri': %s } }", uri);
     while (!saved) {
         QDict *reply = qtest_qmp_assert_success_ref(
-            t.qts, "{ 'execute': 'query-migrate' }");
+            t->qts, "{ 'execute': 'query-migrate' }");
         const char *status = qdict_get_try_str(reply, "status");
 
         g_assert_cmpstr(status, !=, "failed");
@@ -1181,6 +1172,22 @@ static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
         g_usleep(1000);
     }
     unlink(path);
+}
+
+/*
+ * A VM that is saved has its flush done by then, and the write before it, which
+ * is one with Force Unit Access and so makes a flush of its own in between.
+ */
+static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, NVME_RW_FUA, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 2);
+    io_none_done(&t);
+
+    save_vm(&t);
     g_assert(nvme_cqe_pending(&t.cq[0]));
     g_assert(nvme_cqe_pending(&t.cq[1]));
     flush_test_end(&t);
@@ -1589,6 +1596,22 @@ static void nvmetest_doorbell_saved(void *obj, void *data,
     unlink(path);
 }
 
+/* It is answered in the VM that was saved too, once that runs on. */
+static void nvmetest_doorbell_run_on(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 1, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_READ, 1, 2);
+    save_vm(&t);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
 /* A read or write of @nlb blocks from the first, whose data is in @pages */
 static void io_send_pages(FlushTest *t, nvme_sq *sq, uint8_t opcode,
                           uint32_t nsid, uint16_t cid, const uint64_t *pages,
@@ -1750,6 +1773,11 @@ static void nvme_register_nodes(void)
     qos_add_test("doorbells-any", "nvme", nvmetest_doorbells_any,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=doorbells-any",
+    });
+
+    qos_add_test("doorbell-run-on", "nvme", nvmetest_doorbell_run_on,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbell-run-on",
     });
 
     qos_add_test("doorbell-saved", "nvme", nvmetest_doorbell_saved,

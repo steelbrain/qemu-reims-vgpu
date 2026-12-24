@@ -5207,6 +5207,17 @@ static void nvme_run_held(void *opaque, bool running, RunState state)
         return;
     }
 
+    /*
+     * A save cancels the queues' bottom halves (nvme_ctrl_pre_save()), and a VM
+     * that runs on after it has the commands it rang just before the stop still
+     * to be processed, as one that was loaded has.
+     */
+    for (int i = 0; i < n->num_queues; i++) {
+        if (n->sq[i]) {
+            qemu_bh_schedule(n->sq[i]->bh);
+        }
+    }
+
     for (int i = 1; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
         NvmeRequest *req, *next;
