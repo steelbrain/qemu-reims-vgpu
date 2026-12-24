@@ -103,11 +103,13 @@ class TestCachedReads(iotests.QMPTestCase):
     def test_partly_in_memory(self):
         if not drop():
             self.case_skip('the file stays in the page cache')
+        # The part in memory ends at 512 KiB: a file system that compresses
+        # reads up to 128 KiB, and to such a border, for any part of them.
         fd = os.open(img, os.O_RDONLY)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-        os.pread(fd, 16384, 0)
+        os.pread(fd, 16384, 496 * 1024)
         os.close(fd)
-        tried, workers = self.io(f'read -P {OLD} 0 {MOST}')
+        tried, workers = self.io(f'read -P {OLD} 496k {MOST}')
         self.assertEqual(len(tried), 1)
         self.assertLess(tried[0][1], MOST)
         self.assertEqual(workers, 1)
