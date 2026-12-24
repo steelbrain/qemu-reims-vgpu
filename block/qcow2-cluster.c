@@ -1923,9 +1923,7 @@ again:
             if (*m) {
                 break;
             }
-            qemu_co_mutex_unlock(&s->lock);
-            ret = bdrv_co_flush(bs->file->bs);
-            qemu_co_mutex_lock(&s->lock);
+            ret = qcow2_co_flush_before_alloc(bs);
             if (ret < 0) {
                 return ret;
             }

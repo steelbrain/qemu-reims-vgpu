@@ -1986,6 +1986,7 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
 #endif
 
     qemu_co_queue_init(&s->thread_task_queue);
+    qemu_co_queue_init(&s->flush_before_alloc_queue);
 
     return ret;
 
@@ -2786,6 +2787,33 @@ static coroutine_fn GRAPH_RDLOCK int qcow2_co_pwritev_task_entry(AioTask *task)
 }
 
 /*
+ * Flushes the image's file with s->lock dropped, for an allocation that is
+ * about to flush it with the lock held. An allocation that comes while such a
+ * flush runs waits for that one instead of adding its own: writes that reach a
+ * new part of the disk together would otherwise flush the file one after the
+ * other. What it leaves unflushed is little, and the flush under the lock
+ * takes it.
+ */
+int coroutine_fn qcow2_co_flush_before_alloc(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int ret;
+
+    if (s->flushing_before_alloc) {
+        qemu_co_queue_wait(&s->flush_before_alloc_queue, &s->lock);
+        return 0;
+    }
+
+    s->flushing_before_alloc = true;
+    qemu_co_mutex_unlock(&s->lock);
+    ret = bdrv_co_flush(bs->file->bs);
+    qemu_co_mutex_lock(&s->lock);
+    s->flushing_before_alloc = false;
+    qemu_co_queue_restart_all(&s->flush_before_alloc_queue);
+    return ret;
+}
+
+/*
  * A write at @offset that has to make or copy its L2 table flushes the image's
  * file as it does (l2_allocate()): all that the guest wrote and did not flush
  * reaches the disk while every other request waits for s->lock. Flushes the
@@ -2797,17 +2825,13 @@ qcow2_co_flush_before_new_l2(BlockDriverState *bs, uint64_t offset)
 {
     BDRVQcow2State *s = bs->opaque;
     int l1_index = offset_to_l1_index(s, offset);
-    int ret;
 
     if (l1_index < s->l1_size &&
         (s->l1_table[l1_index] & QCOW_OFLAG_COPIED)) {
         return 0;
     }
 
-    qemu_co_mutex_unlock(&s->lock);
-    ret = bdrv_co_flush(bs->file->bs);
-    qemu_co_mutex_lock(&s->lock);
-    return ret;
+    return qcow2_co_flush_before_alloc(bs);
 }
 
 /*

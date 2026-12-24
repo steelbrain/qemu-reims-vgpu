@@ -430,6 +430,10 @@ typedef struct BDRVQcow2State {
     /* A write flushes the image so that these can drop, s->lock dropped */
     bool flushing_replaced;
 
+    /* qcow2_co_flush_before_alloc() runs; the others that need it wait */
+    bool flushing_before_alloc;
+    CoQueue flush_before_alloc_queue;
+
     /* Backing file path and format as stored in the image (this is not the
      * effective path/format, which may be the result of a runtime option
      * override) */
@@ -895,6 +899,8 @@ qcow2_refcount_area(BlockDriverState *bs, uint64_t offset,
                     int new_refblock_index,
                     uint64_t new_refblock_offset);
 
+int coroutine_fn GRAPH_RDLOCK
+qcow2_co_flush_before_alloc(BlockDriverState *bs);
 bool qcow2_has_refcount_block(BlockDriverState *bs, uint64_t nb_clusters);
 int64_t GRAPH_RDLOCK
 qcow2_alloc_clusters(BlockDriverState *bs, uint64_t size);
