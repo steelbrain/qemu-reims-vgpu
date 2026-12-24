@@ -2365,6 +2365,52 @@ static void reims_graphics_connected_set(Object *obj, Visitor *v,
 }
 
 /*
+ * The `cursor-display` property's get: the display the guest's cursor is on
+ * (rvg_graphics_device_cursor_display), over which the guest scales the
+ * usb-tablet's position.
+ */
+static void reims_graphics_cursor_display_get(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    uint32_t display =
+        s->device ? rvg_graphics_device_cursor_display(s->device) : 0;
+
+    visit_type_uint32(v, name, &display, errp);
+}
+
+/*
+ * The `cursor-display` property's set: has the guest move its cursor to the
+ * middle of a display (rvg_graphics_device_bring_cursor), which the property
+ * reads once the guest has. reims-ctl sets it before it moves the tablet over
+ * QMP on a VM with several displays plugged in; a window's pointer moves the
+ * cursor by itself. It runs under the BQL and waits for nothing.
+ */
+static void reims_graphics_cursor_display_set(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    uint32_t display;
+
+    if (!visit_type_uint32(v, name, &display, errp)) {
+        return;
+    }
+    if (!s->device) {
+        error_setg(errp, "%s: the device is not realized",
+                   TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    if (!rvg_graphics_device_bring_cursor(s->device, display)) {
+        error_setg(errp, "%s: the guest can't move its cursor to display %"
+                   PRIu32 ": its driver has not started or takes no such "
+                   "request, or that display shows nothing",
+                   TYPE_REIMS_GRAPHICS_PCI, display);
+    }
+}
+
+/*
  * The x-write-counts property: a set to true has the library write its
  * degradation counts on stderr now (rvg_write_counts), where they changed
  * since it last wrote them, as it does at a reset and at the exit, so that a
@@ -3878,6 +3924,10 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
                               &bool_type_info,
                               reims_graphics_display_changes_get, NULL, NULL,
                               NULL);
+    object_class_property_add(klass, "cursor-display", "uint32",
+                              &uint32_type_info,
+                              reims_graphics_cursor_display_get,
+                              reims_graphics_cursor_display_set, NULL, NULL);
     object_class_property_add_str(klass, "snapshot-refusal",
                                   reims_graphics_snapshot_refusal_get, NULL);
     object_class_property_add(klass, "x-write-counts", "bool",
