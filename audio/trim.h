@@ -87,6 +87,13 @@
  * A gap is a voice that ran out and is given more within AUDIO_TRIM_GAP_NS,
  * its guest's sound not stopped between: a sound's own end leaves the voice
  * empty too, and a guest that stays away longer is past what a reserve covers.
+ *
+ * Such a voice's level is the most of the last buckets' leasts, not the least
+ * (@reserve). A host or guest that is late for a moment takes from the
+ * reserve, which is there for that, and gives it back as it catches up. Were
+ * that dip the level, the trim would slow the sound down to fill it, and each
+ * dip would add to the delay for good: with a host held for up to 100 ms each
+ * 20 s, about a second in an hour (test_held).
  */
 #define AUDIO_TRIM_GAP_MOST_US 90000
 #define AUDIO_TRIM_GAP_NS (500 * 1000000LL)
@@ -122,6 +129,8 @@ typedef struct AudioTrim {
     bool waits;
     bool has_first;
     int64_t first_us;
+    /* The voice plays a reserve, which a moment's lateness is taken from. */
+    bool reserve;
     /* The voice ran out, and when, its guest's sound not stopped since. */
     bool ran_dry;
     int64_t dry_ns;
@@ -155,11 +164,15 @@ static inline void audio_trim_init(AudioTrim *t, int freq)
     t->keep_max_us = AUDIO_TRIM_KEEP_MAX_US;
 }
 
-/* The same, for a trim that waits until the clocks part. */
+/*
+ * The same, for a voice that plays a reserve (start-reserve.h), whose trim
+ * waits until the clocks part.
+ */
 static inline void audio_trim_init_waiting(AudioTrim *t, int freq)
 {
     audio_trim_init(t, freq);
     t->waits = true;
+    t->reserve = true;
 }
 
 /*
@@ -315,9 +328,11 @@ static inline bool audio_trim_read(AudioTrim *t, int64_t now_ns,
     if (t->buckets >= AUDIO_TRIM_DRIFT_MIN) {
         t->drift_mhz = audio_trim_drift(t);
     }
-    level = INT64_MAX;
-    for (i = 0; i < MIN(t->buckets, AUDIO_TRIM_LEVEL); i++) {
-        level = MIN(level, audio_trim_bucket(t, i)->least_us);
+    level = b->least_us;
+    for (i = 1; i < MIN(t->buckets, AUDIO_TRIM_LEVEL); i++) {
+        int64_t least = audio_trim_bucket(t, i)->least_us;
+
+        level = t->reserve ? MAX(level, least) : MIN(level, least);
     }
     if (t->waits) {
         if (t->buckets >= AUDIO_TRIM_LEVEL && !t->has_first) {

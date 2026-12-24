@@ -228,8 +228,9 @@ static void test_short_sounds(void)
 
 /*
  * On a host that holds QEMU still for 50 to 100 ms each 20 s, the sound breaks
- * a few times and then no more: its gaps have added what the holds need. With
- * a reserve that learns nothing it breaks to the end.
+ * a few times, until its gaps have added what the holds need, and it is no
+ * later at the end than the most reserve makes it. With a reserve that learns
+ * nothing it goes on breaking.
  */
 static void test_held(void)
 {
@@ -246,11 +247,11 @@ static void test_held(void)
                        "after %.0f s, %.1f ms", cycles[c], r.breaks,
                        r.last_break, r.gap_us / 1000, r.late_ms, old.breaks,
                        old.last_break, old.late_ms);
-        g_assert_cmpfloat(r.last_break, <, 1800);
-        g_assert_cmpint(r.breaks, <, 20);
+        g_assert_cmpint(r.breaks, <=, 9);
         g_assert_cmpint(r.gap_us, <=, AUDIO_TRIM_GAP_MOST_US);
-        g_assert_cmpint(old.breaks, >, 2 * r.breaks);
-        g_assert_cmpfloat(old.last_break, >, 3500);
+        g_assert_cmpint(old.breaks, >, 3 * r.breaks);
+        g_assert_cmpfloat(r.late_ms, <, 85.4 + 12 + 90 +
+                                        cycles[c] * 1000.0 / FREQ);
     }
 }
 
