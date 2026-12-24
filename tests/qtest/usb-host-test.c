@@ -6,6 +6,9 @@
  * meanwhile, and to keep the guest's order: what the guest asks during a call
  * reaches the device after it.
  *
+ * And with several devices of the same IDs, of which QEMU has one: no other is
+ * ever taken for it.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -178,15 +181,18 @@ static void check_answers(Guest *g)
     }
 }
 
-static void boot(Guest *g)
+static void boot_with(Guest *g, const char *props)
 {
+    g_autofree char *args =
+        g_strdup_printf("-device piix3-usb-uhci,id=uhci,addr=1d.0 "
+                        "-device usb-host,id=dev,bus=uhci.0,port=1,"
+                        "guest-resets-all=on,%s", props);
+
     drop("log");
     drop("hold");
     drop("fail");
     g_setenv("LD_PRELOAD", g_getenv("QTEST_FAKE_LIBUSB"), true);
-    g->qs = qtest_pc_boot("-device piix3-usb-uhci,id=uhci,addr=1d.0 "
-                          "-device usb-host,id=dev,bus=uhci.0,port=1,"
-                          "hostbus=250,hostaddr=120,guest-resets-all=on");
+    g->qs = qtest_pc_boot("%s", args);
     g_unsetenv("LD_PRELOAD");
     qusb_pci_init_one(g->qs->pcibus, &g->hc, QPCI_DEVFN(0x1d, 0), 4);
     g->frames = guest_alloc(&g->qs->alloc, 4096);
@@ -200,6 +206,11 @@ static void boot(Guest *g)
     check_answers(g);
     drop("log");
     g->start = g_get_monotonic_time();
+}
+
+static void boot(Guest *g)
+{
+    boot_with(g, "hostbus=250,hostaddr=120");
 }
 
 /* QEMU has answered since the boot, though a call was held for ten seconds */
@@ -337,6 +348,218 @@ static void test_reset_fails(void)
     end(&g);
 }
 
+#define HOST_DEVICE "usb-host,id=dev,vendorid=0x1234,productid=0x5678"
+
+static QTestState *start(const char *devices, const char *args)
+{
+    QTestState *qts;
+
+    drop("log");
+    drop("hold");
+    drop("fail");
+    put("devices", devices);
+    g_setenv("LD_PRELOAD", g_getenv("QTEST_FAKE_LIBUSB"), true);
+    qts = qtest_initf("-machine pc -device piix3-usb-uhci,id=uhci %s", args);
+    g_unsetenv("LD_PRELOAD");
+    return qts;
+}
+
+static void quit(QTestState *qts)
+{
+    qtest_quit(qts);
+    drop("devices");
+}
+
+/*
+ * The host has these devices now. QEMU looks at them every two seconds, and as
+ * it starts to run, which it does here thrice; each look tells what was open
+ * as it began.
+ */
+static void check_has(QTestState *qts, const char *devices, const char *want)
+{
+    g_autofree char *line = g_strdup_printf("look%s\n", want);
+    g_autofree char *text = NULL;
+
+    put("devices", devices);
+    for (int i = 0; i < 3; i++) {
+        qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+        drop("log");
+        qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+    }
+    text = asked();
+    if (!g_str_has_prefix(text, line)) {
+        g_test_message("the host has %s, QEMU did: %s", devices, text);
+    }
+    g_assert_true(g_str_has_prefix(text, line));
+}
+
+static void restart_guest(QTestState *qts)
+{
+    qtest_system_reset(qts);
+}
+
+/* Without serial numbers: one that was there as the device left stays out */
+static void test_twin_left(void)
+{
+    QTestState *qts = start("1 10 5678 -\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "1 10 5678 -\n", " 1:10");
+    check_has(qts, "2 11 5678 -\n1 10 5678 -\n", " 1:10");
+    check_has(qts, "2 11 5678 -\n", "");
+    restart_guest(qts);
+    check_has(qts, "2 11 5678 -\n", "");
+    check_has(qts, "2 11 5678 -\n1 12 5678 -\n", " 1:12");
+    quit(qts);
+}
+
+/* The same, where QEMU never saw both plugged in: only a new one is taken */
+static void test_twin_unknown(void)
+{
+    QTestState *qts = start("1 10 5678 -\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "1 10 5678 -\n", " 1:10");
+    check_has(qts, "2 11 5678 -\n", "");
+    check_has(qts, "2 11 5678 -\n", "");
+    check_has(qts, "2 12 5678 -\n", " 2:12");
+    quit(qts);
+}
+
+/* The device is taken in another port, and not one of two that may be it */
+static void test_twin_moved(void)
+{
+    QTestState *qts = start("1 10 5678 -\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "1 10 5678 -\n2 11 5678 -\n", " 1:10");
+    check_has(qts, "2 11 5678 -\n", "");
+    check_has(qts, "2 11 5678 -\n3 12 5678 -\n4 13 5678 -\n", "");
+    check_has(qts, "2 11 5678 -\n3 12 5678 -\n", " 3:12");
+    quit(qts);
+}
+
+/* A serial number tells a device in any port, whenever it came */
+static void test_twin_serial(void)
+{
+    QTestState *qts = start("1 10 5678 A\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "1 10 5678 A\n2 11 5678 B\n", " 1:10");
+    check_has(qts, "2 11 5678 B\n", "");
+    restart_guest(qts);
+    check_has(qts, "2 11 5678 B\n3 12 5678 C\n", "");
+    check_has(qts, "1 13 5678 B\n3 12 5678 C\n", "");
+    check_has(qts, "1 17 5678 -\n3 18 5678 ?\n", "");
+    check_has(qts, "2 14 5678 B\n4 15 5678 A\n", " 4:15");
+    /* it was moved between two looks */
+    check_has(qts, "2 14 5678 B\n3 16 5678 A\n", " 3:16");
+    quit(qts);
+}
+
+/* Two with one serial number: the port tells */
+static void test_twin_same_serial(void)
+{
+    QTestState *qts = start("1 10 5678 A\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "2 11 5678 A\n1 10 5678 A\n", " 1:10");
+    check_has(qts, "2 11 5678 A\n", "");
+    restart_guest(qts);
+    check_has(qts, "2 11 5678 A\n", "");
+    check_has(qts, "2 11 5678 A\n1 12 5678 A\n", " 1:12");
+    quit(qts);
+}
+
+/*
+ * A suspend takes the device out, and a resume adds it again in another QEMU,
+ * which is told what the first one knew.
+ */
+static QTestState *resume(QTestState *qts, const char *devices)
+{
+    g_autofree char *last = NULL;
+    QDict *answer = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
+                              "'path': '/machine/peripheral/dev', "
+                              "'property': 'last-device'}}");
+
+    g_assert(qdict_haskey(answer, "return"));
+    last = g_strdup(qdict_get_str(answer, "return"));
+    qobject_unref(answer);
+    qtest_qmp_device_del(qts, "dev");
+    quit(qts);
+
+    qts = start(devices, "");
+    qtest_qmp_assert_success(qts, "{'execute': 'device_add', 'arguments': {"
+                             "'driver': 'usb-host', 'id': 'dev', "
+                             "'vendorid': 4660, 'productid': 22136, "
+                             "'last-device': %s}}", last);
+    return qts;
+}
+
+static void test_twin_resume(void)
+{
+    QTestState *qts = start("1 10 5678 -\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "2 11 5678 -\n1 10 5678 -\n", " 1:10");
+    /* both are there: the port tells */
+    qts = resume(qts, "2 21 5678 -\n1 20 5678 -\n");
+    check_has(qts, "2 21 5678 -\n1 20 5678 -\n", " 1:20");
+    /* it is gone, and another is there that no QEMU saw */
+    qts = resume(qts, "2 31 5678 -\n3 32 5678 -\n");
+    check_has(qts, "2 31 5678 -\n3 32 5678 -\n", "");
+    /* the same after a second suspend, and it comes back */
+    qts = resume(qts, "2 41 5678 -\n3 42 5678 -\n");
+    check_has(qts, "2 41 5678 -\n3 42 5678 -\n", "");
+    check_has(qts, "2 41 5678 -\n3 42 5678 -\n4 43 5678 -\n", " 4:43");
+    quit(qts);
+}
+
+static void test_twin_resume_serial(void)
+{
+    QTestState *qts = start("1 10 5678 A;,=\n", "-device " HOST_DEVICE);
+
+    check_has(qts, "2 11 5678 B\n1 10 5678 A;,=\n", " 1:10");
+    qts = resume(qts, "1 20 5678 B\n");
+    check_has(qts, "1 20 5678 B\n", "");
+    /* it was moved while the VM was suspended */
+    qts = resume(qts, "1 30 5678 B\n3 31 5678 A;,=\n");
+    check_has(qts, "1 30 5678 B\n3 31 5678 A;,=\n", " 3:31");
+    quit(qts);
+}
+
+/* The host says at once that the device left, before QEMU looks */
+static void test_twin_nodev(void)
+{
+    Guest g;
+
+    put("devices", "1 10 5678 A\n");
+    boot_with(&g, "vendorid=0x1234,productid=0x5678");
+    /* QEMU looks now, and not again for two seconds */
+    check_has(g.qs->qts, "1 10 5678 A\n", " 1:10");
+    put("devices", "2 11 5678 A\n");
+    put("fail", "");
+    port_reset(&g);
+    await_asked("reset 0\nreset done\nreset 0\nreset done\n");
+    check_has(g.qs->qts, "2 11 5678 A\n", "");
+    end(&g);
+    drop("devices");
+}
+
+/* One that leaves takes no other device of the guest's with it */
+static void test_other_stays(void)
+{
+    QTestState *qts = start("1 10 5678 -\n2 11 9abc -\n",
+                            "-device " HOST_DEVICE " -device usb-host,"
+                            "id=other,vendorid=0x1234,productid=0x9abc");
+    g_autofree char *text = NULL;
+
+    check_has(qts, "1 10 5678 -\n2 11 9abc -\n", " 1:10 2:11");
+    qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+    drop("log");
+    put("devices", "2 11 9abc -\n");
+    qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+    text = asked();
+    /* the look that misses it, and the one its close makes */
+    g_assert_cmpstr(text, ==, "look 1:10 2:11\nreset 0\nreset done\n"
+                              "look 2:11\n");
+    quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -359,11 +582,21 @@ int main(int argc, char **argv)
     qtest_add_func("/usb-host/unplug", test_unplug);
     qtest_add_func("/usb-host/quit", test_quit);
     qtest_add_func("/usb-host/reset-fails", test_reset_fails);
+    qtest_add_func("/usb-host/twin-left", test_twin_left);
+    qtest_add_func("/usb-host/twin-unknown", test_twin_unknown);
+    qtest_add_func("/usb-host/twin-moved", test_twin_moved);
+    qtest_add_func("/usb-host/twin-serial", test_twin_serial);
+    qtest_add_func("/usb-host/twin-same-serial", test_twin_same_serial);
+    qtest_add_func("/usb-host/twin-resume", test_twin_resume);
+    qtest_add_func("/usb-host/twin-resume-serial", test_twin_resume_serial);
+    qtest_add_func("/usb-host/twin-nodev", test_twin_nodev);
+    qtest_add_func("/usb-host/other-stays", test_other_stays);
     ret = g_test_run();
 
     drop("log");
     drop("hold");
     drop("fail");
+    drop("devices");
     g_rmdir(dir);
     g_free(dir);
     return ret;

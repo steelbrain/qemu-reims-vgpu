@@ -9,6 +9,11 @@
  * caller that finds it held writes BLOCKED: QEMU's main loop would have stood
  * still there.
  *
+ * Where the file devices is there, the host has the devices of its lines
+ * instead, each a port, an address, a product ID and a serial number, "-" for
+ * none, "?" for one that can't be read. Each look at them writes which of them
+ * QEMU has open.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -16,11 +21,16 @@
 #include <poll.h>
 #include <libusb.h>
 
-struct libusb_device { int refs; };
-struct libusb_device_handle { int open; };
+struct libusb_device {
+    int port, addr, product;
+    char serial[32];
+    struct libusb_device_handle *open; /* of one in the file devices */
+};
+struct libusb_device_handle { libusb_device *dev; };
 
-static struct libusb_device device;
-static struct libusb_device_handle handle;
+static struct libusb_device device = { .port = 1, .addr = 120 };
+static struct libusb_device plugged[16];
+static struct libusb_device_handle handle = { &device };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int wake[2] = { -1, -1 };
 static struct libusb_pollfd pollfd;
@@ -125,11 +135,60 @@ void libusb_set_pollfd_notifiers(libusb_context *ctx,
 {
 }
 
+/* One device is one struct for as long as it is plugged in, as in libusb */
+static libusb_device *plug(int port, int addr, int product, const char *serial)
+{
+    libusb_device *unused = NULL;
+
+    for (int i = 0; i < ARRAY_SIZE(plugged); i++) {
+        libusb_device *dev = &plugged[i];
+
+        if (dev->addr == addr && dev->port == port) {
+            return dev;
+        }
+        if (!unused && !dev->addr) {
+            unused = dev;
+        }
+    }
+    g_assert(unused);
+    unused->port = port;
+    unused->addr = addr;
+    unused->product = product;
+    g_strlcpy(unused->serial, serial, sizeof(unused->serial));
+    return unused;
+}
+
 ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
 {
-    *list = calloc(2, sizeof(**list));
-    (*list)[0] = &device;
-    return 1;
+    g_autofree char *file = path("devices");
+    g_autofree char *text = NULL;
+    g_autoptr(GString) opened = g_string_new("look");
+    g_auto(GStrv) lines = NULL;
+    int n = 0;
+
+    *list = calloc(ARRAY_SIZE(plugged) + 1, sizeof(**list));
+    if (!g_file_get_contents(file, &text, NULL, NULL)) {
+        (*list)[0] = &device;
+        return 1;
+    }
+    lines = g_strsplit(text, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        int port, addr, product;
+        char serial[32];
+
+        if (sscanf(lines[i], "%d %d %x %31s", &port, &addr, &product,
+                   serial) == 4) {
+            (*list)[n++] = plug(port, addr, product, serial);
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(plugged); i++) {
+        if (plugged[i].open) {
+            g_string_append_printf(opened, " %d:%d", plugged[i].port,
+                                   plugged[i].addr);
+        }
+    }
+    say("%s\n", opened->str);
+    return n;
 }
 
 void libusb_free_device_list(libusb_device **list, int unref)
@@ -154,12 +213,12 @@ uint8_t libusb_get_bus_number(libusb_device *dev)
 
 uint8_t libusb_get_device_address(libusb_device *dev)
 {
-    return 120;
+    return dev->addr;
 }
 
 int libusb_get_port_numbers(libusb_device *dev, uint8_t *ports, int len)
 {
-    ports[0] = 1;
+    ports[0] = dev->port;
     return 1;
 }
 
@@ -174,7 +233,22 @@ int libusb_get_device_descriptor(libusb_device *dev,
     memset(desc, 0, sizeof(*desc));
     desc->bDeviceClass = 0xff;
     desc->bNumConfigurations = 2;
+    if (dev != &device) {
+        desc->idVendor = 0x1234;
+        desc->idProduct = dev->product;
+        desc->iSerialNumber = strcmp(dev->serial, "-") ? 3 : 0;
+    }
     return 0;
+}
+
+int libusb_get_string_descriptor_ascii(libusb_device_handle *dh, uint8_t index,
+                                       unsigned char *data, int length)
+{
+    if (index != 3 || !strcmp(dh->dev->serial, "?")) {
+        return LIBUSB_ERROR_PIPE;
+    }
+    g_strlcpy((char *)data, dh->dev->serial, length);
+    return strlen((char *)data);
 }
 
 int libusb_get_active_config_descriptor(libusb_device *dev,
@@ -204,14 +278,25 @@ int libusb_get_ss_endpoint_companion_descriptor(libusb_context *ctx,
 
 int libusb_open(libusb_device *dev, libusb_device_handle **dh)
 {
-    *dh = &handle;
+    if (dev == &device) {
+        *dh = &handle;
+        return 0;
+    }
+    g_assert(!dev->open); /* QEMU has no use for a second */
+    *dh = dev->open = g_new0(libusb_device_handle, 1);
+    dev->open->dev = dev;
     return 0;
 }
 
 void libusb_close(libusb_device_handle *dh)
 {
     enter();
-    say("close\n");
+    if (dh == &handle) {
+        say("close\n");
+    } else {
+        dh->dev->open = NULL;
+        g_free(dh);
+    }
     leave();
 }
 

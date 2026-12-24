@@ -347,6 +347,7 @@ usb_host_iso_start(int bus, int addr, int ep) "dev %d:%d, ep %d"
 usb_host_iso_stop(int bus, int addr, int ep) "dev %d:%d, ep %d"
 usb_host_iso_out_of_bufs(int bus, int addr, int ep) "dev %d:%d, ep %d"
 usb_host_reset(int bus, int addr) "dev %d:%d"
+usb_host_twin(int bus, int addr, int had_bus, const char *had_port) "dev %d:%d is not the one that was at %d-%s"
 usb_host_auto_scan_enabled(void)
 usb_host_auto_scan_disabled(void)
 usb_host_parse_config(int bus, int addr, int value, int active) "dev %d:%d, value %d, active %d"

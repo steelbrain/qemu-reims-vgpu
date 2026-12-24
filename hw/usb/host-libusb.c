@@ -85,6 +85,27 @@ struct USBAutoFilter {
     uint32_t product_id;
 };
 
+/*
+ * A device of the host's, by where it is plugged in, that has the IDs a
+ * USBHostDevice looks for and is not the device it had.
+ */
+typedef struct USBHostTwin {
+    int      bus;
+    int      addr;     /* 0 where not known: any device in that port */
+    char     port[16];
+    int      errcount; /* USB_HOST_TRIES: it is another device for certain */
+    bool     seen;
+} USBHostTwin;
+
+#define USB_HOST_TRIES 3
+
+/* How a USBHostDevice came to be without its device, until it has looked */
+typedef enum USBHostLeft {
+    USB_HOST_LEFT_NO,
+    USB_HOST_LEFT_BEFORE, /* some time before this look */
+    USB_HOST_LEFT_NOW,    /* right before this look */
+} USBHostLeft;
+
 enum USBHostDeviceOptions {
     USB_HOST_OPT_PIPELINE,
 };
@@ -108,6 +129,7 @@ struct USBHostDevice {
     /* state */
     QTAILQ_ENTRY(USBHostDevice)      next;
     int                              seen, errcount;
+    bool                             gone;
     int                              bus_num;
     int                              addr;
     char                             port[16];
@@ -116,6 +138,17 @@ struct USBHostDevice {
     libusb_device                    *dev;
     libusb_device_handle             *dh;
     struct libusb_device_descriptor  ddesc;
+
+    /*
+     * Which device it had last, so that it takes no other one with its IDs:
+     * usb_host_pick
+     */
+    bool                             had;
+    USBHostLeft                      left;
+    int                              had_bus;
+    char                             had_port[16];
+    char                             *had_serial; /* NULL: it can't be read */
+    GArray                           *twins;      /* of USBHostTwin */
 
     struct {
         bool                         detached;
@@ -483,6 +516,35 @@ static int usb_host_get_port(libusb_device *dev, char *port, size_t len)
         off += snprintf(port+off, len-off, ".%d", path[i]);
     }
     return off;
+}
+
+/*
+ * The serial number of a device, open as dh or not open at all: "" where it
+ * has none, NULL where it can't be read.
+ */
+static char *usb_host_read_serial(libusb_device *dev, libusb_device_handle *dh,
+                                  const struct libusb_device_descriptor *ddesc)
+{
+    libusb_device_handle *own = NULL;
+    char serial[128];
+    int rc;
+
+    if (!ddesc->iSerialNumber) {
+        return g_strdup("");
+    }
+    if (!dh) {
+        if (libusb_open(dev, &own) != 0) {
+            return NULL;
+        }
+        dh = own;
+    }
+    rc = libusb_get_string_descriptor_ascii(dh, ddesc->iSerialNumber,
+                                            (unsigned char *)serial,
+                                            sizeof(serial));
+    if (own) {
+        libusb_close(own);
+    }
+    return rc < 0 ? NULL : g_strndup(serial, MIN(rc, sizeof(serial) - 1));
 }
 
 static void usb_host_libusb_error(const char *func, int rc)
@@ -1312,6 +1374,8 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
     int bus_num = 0;
     int addr = 0;
     int rc;
+    char port[16] = "-";
+    g_autofree char *serial = NULL;
     Error *local_err = NULL;
 
     if (s->bh_postld_pending) {
@@ -1409,11 +1473,21 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
                  "host:%d.%d", bus_num, addr);
     }
 
+    serial = usb_host_read_serial(dev, s->dh, &s->ddesc);
+    usb_host_get_port(dev, port, sizeof(port));
+
     usb_device_attach(udev, &local_err);
     if (local_err) {
         error_report_err(local_err);
         goto fail;
     }
+
+    s->had = true;
+    s->left = USB_HOST_LEFT_NO;
+    s->had_bus = bus_num;
+    pstrcpy(s->had_port, sizeof(s->had_port), port);
+    g_free(s->had_serial);
+    s->had_serial = g_steal_pointer(&serial);
 
     trace_usb_host_open_success(bus_num, addr);
     return 0;
@@ -1537,6 +1611,9 @@ static int usb_host_close(USBHostDevice *s)
         s->hostfd = -1;
     }
     s->closing = false;
+    if (s->left == USB_HOST_LEFT_NO) {
+        s->left = USB_HOST_LEFT_BEFORE;
+    }
 
     usb_host_auto_check(NULL);
     return 0;
@@ -1545,6 +1622,10 @@ static int usb_host_close(USBHostDevice *s)
 static void usb_host_nodev_bh(void *opaque)
 {
     USBHostDevice *s = opaque;
+
+    if (s->dh && runstate_is_running()) {
+        s->left = USB_HOST_LEFT_NOW;
+    }
     usb_host_close(s);
 }
 
@@ -1726,11 +1807,100 @@ static void usb_host_realize(USBDevice *udev, Error **errp)
     usb_host_auto_check(NULL);
 }
 
+/*
+ * The device it had last and those with its IDs that are others, as
+ * usb_host_set_last takes them: whether it has the device yet, the device's
+ * bus and port, the others', and the serial number, "=" before it, "?" where
+ * it can't be read.
+ */
+static char *usb_host_get_last(Object *obj, Error **errp)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+    g_autoptr(GString) last = g_string_new(NULL);
+    const char *sep = "";
+
+    if (!s->had) {
+        return g_strdup("");
+    }
+    g_string_printf(last, "%s;%d-%s;",
+                    s->dh || s->left != USB_HOST_LEFT_NO ? "in" : "out",
+                    s->had_bus, s->had_port);
+    for (guint i = 0; i < s->twins->len; i++) {
+        USBHostTwin *t = &g_array_index(s->twins, USBHostTwin, i);
+
+        if (t->errcount >= USB_HOST_TRIES) {
+            g_string_append_printf(last, "%s%d-%s", sep, t->bus, t->port);
+            sep = ",";
+        }
+    }
+    g_string_append_printf(last, ";%s%s", s->had_serial ? "=" : "?",
+                           s->had_serial ?: "");
+    return g_string_free(g_steal_pointer(&last), false);
+}
+
+static bool usb_host_parse_seat(const char *text, int *bus, char *port)
+{
+    int end = 0;
+
+    return sscanf(text, "%d-%15[-0-9.]%n", bus, port, &end) == 2 &&
+           text[end] == '\0';
+}
+
+/*
+ * For a device added in the place of one deleted, in this QEMU or another:
+ * what the last-device of that one was.
+ */
+static void usb_host_set_last(Object *obj, const char *value, Error **errp)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+    g_auto(GStrv) part = g_strsplit(value, ";", 4);
+    g_auto(GStrv) twins = NULL;
+    bool in;
+
+    if (DEVICE(obj)->realized) {
+        error_setg(errp, "last-device is set before the device is realized");
+        return;
+    }
+    if (!*value) {
+        return;
+    }
+    in = g_str_equal(part[0], "in");
+    if (g_strv_length(part) != 4 || (!in && !g_str_equal(part[0], "out")) ||
+        !usb_host_parse_seat(part[1], &s->had_bus, s->had_port) ||
+        (*part[3] != '=' && !g_str_equal(part[3], "?"))) {
+        error_setg(errp, "last-device is not one that usb-host gave");
+        return;
+    }
+    twins = g_strsplit(part[2], ",", -1);
+    for (int i = 0; twins[i]; i++) {
+        USBHostTwin t = { .errcount = USB_HOST_TRIES };
+
+        if (!usb_host_parse_seat(twins[i], &t.bus, t.port)) {
+            error_setg(errp, "last-device names a port that is none");
+            return;
+        }
+        g_array_append_val(s->twins, t);
+    }
+    g_free(s->had_serial);
+    s->had_serial = *part[3] == '=' ? g_strdup(part[3] + 1) : NULL;
+    s->had = true;
+    s->left = in ? USB_HOST_LEFT_BEFORE : USB_HOST_LEFT_NO;
+}
+
+static void usb_host_instance_finalize(Object *obj)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+
+    g_free(s->had_serial);
+    g_array_free(s->twins, true);
+}
+
 static void usb_host_instance_init(Object *obj)
 {
     USBDevice *udev = USB_DEVICE(obj);
     USBHostDevice *s = USB_HOST_DEVICE(udev);
 
+    s->twins = g_array_new(false, true, sizeof(USBHostTwin));
     device_add_bootindex_property(obj, &s->bootindex,
                                   "bootindex", NULL,
                                   &udev->qdev);
@@ -2513,6 +2683,10 @@ static void usb_host_class_initfn(ObjectClass *klass, const void *data)
     uc->free_streams   = usb_host_free_streams;
     dc->vmsd = &vmstate_usb_host;
     device_class_set_props(dc, usb_host_dev_properties);
+    object_class_property_add_str(klass, "last-device", usb_host_get_last,
+                                  usb_host_set_last);
+    object_class_property_set_description(klass, "last-device",
+        "The host device it had last, which it takes no other one for");
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
 }
 
@@ -2522,6 +2696,7 @@ static const TypeInfo usb_host_dev_info = {
     .instance_size = sizeof(USBHostDevice),
     .class_init    = usb_host_class_initfn,
     .instance_init = usb_host_instance_init,
+    .instance_finalize = usb_host_instance_finalize,
     .secure        = true,
 };
 module_obj(TYPE_USB_HOST_DEVICE);
@@ -2549,13 +2724,244 @@ static void usb_host_vm_state(void *unused, bool running, RunState state)
     }
 }
 
+/* Whether the filter of s takes a device, whatever device s had */
+static bool usb_host_match(USBHostDevice *s, libusb_device *dev,
+                           const struct libusb_device_descriptor *ddesc,
+                           const char *port)
+{
+    struct USBAutoFilter *f = &s->match;
+
+    return ddesc->bDeviceClass != LIBUSB_CLASS_HUB &&
+           (!f->bus_num || f->bus_num == libusb_get_bus_number(dev)) &&
+           (!f->addr || f->addr == libusb_get_device_address(dev)) &&
+           (!f->port || !strcmp(f->port, port)) &&
+           (!f->vendor_id || f->vendor_id == ddesc->idVendor) &&
+           (!f->product_id || f->product_id == ddesc->idProduct);
+}
+
+/* What s knows of the device as another than its own, or NULL */
+static USBHostTwin *usb_host_twin(USBHostDevice *s, libusb_device *dev,
+                                  const char *port)
+{
+    int addr = libusb_get_device_address(dev);
+
+    for (guint i = 0; i < s->twins->len; i++) {
+        USBHostTwin *t = &g_array_index(s->twins, USBHostTwin, i);
+
+        if (t->bus == libusb_get_bus_number(dev) && !strcmp(t->port, port) &&
+            (!t->addr || t->addr == addr)) {
+            t->addr = addr;
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The device is another than that of s; or, for fewer errors than
+ * USB_HOST_TRIES, that many more times it didn't tell.
+ */
+static void usb_host_add_twin(USBHostDevice *s, libusb_device *dev,
+                              const char *port, int errors)
+{
+    USBHostTwin *t = usb_host_twin(s, dev, port);
+
+    if (!t) {
+        USBHostTwin new = { .bus = libusb_get_bus_number(dev),
+                            .addr = libusb_get_device_address(dev) };
+
+        pstrcpy(new.port, sizeof(new.port), port);
+        g_array_append_val(s->twins, new);
+        t = &g_array_index(s->twins, USBHostTwin, s->twins->len - 1);
+    }
+    t->seen = true;
+    if (t->errcount < USB_HOST_TRIES) {
+        t->errcount += errors;
+        if (t->errcount >= USB_HOST_TRIES) {
+            trace_usb_host_twin(t->bus, t->addr, s->had_bus, s->had_port);
+        }
+    }
+}
+
+static bool usb_host_is_open(libusb_device *dev)
+{
+    USBHostDevice *s;
+
+    QTAILQ_FOREACH(s, &hostdevs, next) {
+        if (s->dh && s->dev == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Which of the host's devices s opens, for one that names its device by its
+ * vendor and product ID, or NULL. A host can have several with the same IDs.
+ * Without a device yet, s takes the first. From then on it is that device's,
+ * and takes no other one for it where the two can be told apart:
+ * - a device whose serial number is another's is another device;
+ * - in the port of s's own, one with its serial number, or like it without
+ *   any, is s's own;
+ * - in another port, one that was plugged in already as s's own left is
+ *   another device. One plugged in since is s's own, moved to that port,
+ *   unless there are two such.
+ *
+ * What was plugged in as its own left, s knows from its looks at the host's
+ * devices while it had its own (usb_host_look), and from the first look after,
+ * at once where the host said that the device left. Where that look comes
+ * later (USB_HOST_LEFT_BEFORE), a device in it that s didn't know may have
+ * come before its own left or since: its serial number tells, and without one
+ * it is another device, until it is plugged in anew.
+ */
+static libusb_device *usb_host_pick(USBHostDevice *s, libusb_device **devs,
+                                    int n)
+{
+    bool named = s->had_serial && *s->had_serial;
+    libusb_device *home = NULL, *moved = NULL;
+    int count = 0;
+
+    for (int i = 0; i < n; i++) {
+        struct libusb_device_descriptor ddesc;
+        g_autofree char *serial = NULL;
+        char port[16] = "-";
+        USBHostTwin *twin;
+        bool same_port;
+
+        if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+            continue;
+        }
+        usb_host_get_port(devs[i], port, sizeof(port));
+        if (!usb_host_match(s, devs[i], &ddesc, port) ||
+            usb_host_is_open(devs[i])) {
+            continue;
+        }
+        if (!s->had) {
+            s->seen++;
+            return devs[i];
+        }
+        twin = usb_host_twin(s, devs[i], port);
+        if (twin) {
+            twin->seen = true;
+            if (twin->errcount >= USB_HOST_TRIES) {
+                continue;
+            }
+        }
+        same_port = s->had_bus == libusb_get_bus_number(devs[i]) &&
+                    !strcmp(s->had_port, port);
+        if (!same_port && s->left != USB_HOST_LEFT_NO &&
+            (s->left == USB_HOST_LEFT_NOW || !named)) {
+            usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+            continue;
+        }
+        if (s->had_serial) {
+            serial = usb_host_read_serial(devs[i], NULL, &ddesc);
+            if (!serial) {
+                usb_host_add_twin(s, devs[i], port, 1);
+                continue;
+            }
+            if (strcmp(serial, s->had_serial) != 0) {
+                usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+                continue;
+            }
+        }
+        if (same_port) {
+            home = devs[i];
+        } else {
+            moved = devs[i];
+            count++;
+        }
+    }
+    s->left = USB_HOST_LEFT_NO;
+    if (!home && count != 1) {
+        return NULL;
+    }
+    s->seen++;
+    return home ?: moved;
+}
+
+/* Opens the device of s where it is there and not open, and sees it is there */
+static void usb_host_look(USBHostDevice *s, libusb_device **devs, int n)
+{
+    bool by_ids = s->match.vendor_id && s->match.product_id && !s->match.addr;
+    libusb_device *dev = NULL;
+
+    for (guint i = 0; i < s->twins->len; i++) {
+        g_array_index(s->twins, USBHostTwin, i).seen = false;
+    }
+
+    if (by_ids && !s->dh) {
+        dev = usb_host_pick(s, devs, n);
+        if (dev && s->errcount < USB_HOST_TRIES) {
+            if (usb_host_open(s, dev, 0) < 0) {
+                s->errcount++;
+            } else {
+                s->errcount = 0;
+            }
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            struct libusb_device_descriptor ddesc;
+            char port[16] = "-";
+
+            if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+                continue;
+            }
+            usb_host_get_port(devs[i], port, sizeof(port));
+            if (!usb_host_match(s, devs[i], &ddesc, port)) {
+                continue;
+            }
+            if (by_ids) {
+                s->seen += devs[i] == s->dev;
+                continue;
+            }
+            s->seen++;
+            if (s->errcount >= USB_HOST_TRIES || s->dh != NULL ||
+                usb_host_is_open(devs[i])) {
+                continue;
+            }
+            if (usb_host_open(s, devs[i], 0) < 0) {
+                s->errcount++;
+                continue;
+            }
+            s->errcount = 0;
+        }
+    }
+
+    /*
+     * While its own device is there, the others with its IDs are known for
+     * others. Where it isn't, usb_host_pick has to tell, as s is closed.
+     */
+    if (by_ids && s->dh && s->seen) {
+        for (int i = 0; i < n; i++) {
+            struct libusb_device_descriptor ddesc;
+            char port[16] = "-";
+
+            if (devs[i] == s->dev ||
+                libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+                continue;
+            }
+            usb_host_get_port(devs[i], port, sizeof(port));
+            if (usb_host_match(s, devs[i], &ddesc, port)) {
+                usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+            }
+        }
+    }
+
+    if (!s->dh || s->seen) {
+        for (guint i = s->twins->len; i-- > 0;) {
+            if (!g_array_index(s->twins, USBHostTwin, i).seen) {
+                g_array_remove_index_fast(s->twins, i);
+            }
+        }
+    }
+}
+
 static void usb_host_auto_check(void *unused)
 {
     struct USBHostDevice *s;
-    struct USBAutoFilter *f;
     libusb_device **devs = NULL;
-    struct libusb_device_descriptor ddesc;
-    int i, n;
+    int n;
 
     if (usb_host_init() != 0) {
         return;
@@ -2563,65 +2969,27 @@ static void usb_host_auto_check(void *unused)
 
     if (runstate_is_running()) {
         n = libusb_get_device_list(ctx, &devs);
-        for (i = 0; i < n; i++) {
-            if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
-                continue;
-            }
-            if (ddesc.bDeviceClass == LIBUSB_CLASS_HUB) {
-                continue;
-            }
-            QTAILQ_FOREACH(s, &hostdevs, next) {
-                f = &s->match;
-                if (f->bus_num > 0 &&
-                    f->bus_num != libusb_get_bus_number(devs[i])) {
-                    continue;
-                }
-                if (f->addr > 0 &&
-                    f->addr != libusb_get_device_address(devs[i])) {
-                    continue;
-                }
-                if (f->port != NULL) {
-                    char port[16] = "-";
-                    usb_host_get_port(devs[i], port, sizeof(port));
-                    if (strcmp(f->port, port) != 0) {
-                        continue;
-                    }
-                }
-                if (f->vendor_id > 0 &&
-                    f->vendor_id != ddesc.idVendor) {
-                    continue;
-                }
-                if (f->product_id > 0 &&
-                    f->product_id != ddesc.idProduct) {
-                    continue;
-                }
-
-                /* We got a match */
-                s->seen++;
-                if (s->errcount >= 3) {
-                    continue;
-                }
-                if (s->dh != NULL) {
-                    continue;
-                }
-                if (usb_host_open(s, devs[i], 0) < 0) {
-                    s->errcount++;
-                    continue;
-                }
-                s->errcount = 0;
-                break;
-            }
+        QTAILQ_FOREACH(s, &hostdevs, next) {
+            usb_host_look(s, devs, n);
         }
         libusb_free_device_list(devs, 1);
 
+        /*
+         * To close a device looks at them all again, within this: what this
+         * look saw of each is read before.
+         */
         QTAILQ_FOREACH(s, &hostdevs, next) {
-            if (s->seen == 0) {
+            s->gone = s->seen == 0;
+            s->seen = 0;
+        }
+        QTAILQ_FOREACH(s, &hostdevs, next) {
+            if (s->gone) {
+                s->gone = false;
+                s->errcount = 0;
                 if (s->dh) {
                     usb_host_close(s);
                 }
-                s->errcount = 0;
             }
-            s->seen = 0;
         }
     }
 
