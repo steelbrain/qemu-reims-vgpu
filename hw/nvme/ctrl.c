@@ -659,6 +659,77 @@ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
     return sq->head == sq->tail;
 }
 
+/*
+ * With MSI-X, two kinds of a guest's writes tell the controller nothing that
+ * it needs at once. The doorbell of an I/O completion queue says how far the
+ * guest has read, which matters only where the queue looks full, as an MSI-X
+ * interrupt does not fall with it; and the interrupt mask registers, which
+ * macOS writes at each interrupt all the same, are not to be used. So these
+ * writes are coalesced where the accelerator can (KVM): the kernel notes the
+ * write and the vCPU goes on without an exit. The noted writes come, in order,
+ * ahead of the next access to these registers that exits, as the next
+ * request's doorbell does, or when they are asked for: where a queue looks full
+ * (nvme_take_noted()), before a reset frees the queues, where MSI-X goes, and
+ * before the device's state is saved. A pin's interrupt is a level, which falls
+ * with the doorbell and the mask, so without MSI-X each write exits. With
+ * shadow doorbells the guest seldom writes the real ones, so each exits too.
+ */
+static void nvme_note_doorbells(NvmeCtrl *n)
+{
+    if (!msix_enabled(PCI_DEVICE(n)) || n->dbbuf_enabled) {
+        return;
+    }
+
+    for (uint32_t cqid = 1; cqid < n->num_queues; cqid++) {
+        if (!n->cq[cqid] || test_bit(cqid, n->noted_cqs)) {
+            continue;
+        }
+
+        if (bitmap_empty(n->noted_cqs, n->num_queues)) {
+            /* INTMS and INTMC, which are next to each other */
+            memory_region_add_coalescing(&n->iomem, NVME_REG_INTMS, 8);
+        }
+        set_bit(cqid, n->noted_cqs);
+        memory_region_add_coalescing(&n->iomem,
+                                     0x1000 + (cqid << 3) + (1 << 2), 4);
+        trace_pci_nvme_note_doorbell(cqid);
+    }
+}
+
+/* Every write exits again, and none is left noted. */
+static void nvme_unnote_doorbells(NvmeCtrl *n)
+{
+    if (bitmap_empty(n->noted_cqs, n->num_queues)) {
+        return;
+    }
+
+    bitmap_zero(n->noted_cqs, n->num_queues);
+    memory_region_clear_coalescing(&n->iomem);
+    /* A write may have been noted while the ranges went. */
+    qemu_flush_coalesced_mmio_buffer();
+    trace_pci_nvme_unnote_doorbells();
+}
+
+/*
+ * A completion queue looked full to nvme_post_cqes(), whose own bottom half
+ * keeps the device's registers from being written, so the noted doorbells are
+ * taken here. Each that makes room schedules its queue's posts. Where a queue
+ * is full still, the guest makes room with a doorbell that has to exit.
+ */
+static void nvme_take_noted(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+
+    qemu_flush_coalesced_mmio_buffer();
+
+    for (uint32_t cqid = 1; cqid < n->num_queues; cqid++) {
+        if (n->cq[cqid] && nvme_cq_full(n->cq[cqid])) {
+            nvme_unnote_doorbells(n);
+            return;
+        }
+    }
+}
+
 static void nvme_irq_check(NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
@@ -1542,6 +1613,9 @@ static void nvme_post_cqes(void *opaque)
         }
 
         if (nvme_cq_full(cq)) {
+            if (test_bit(cq->cqid, n->noted_cqs)) {
+                qemu_bh_schedule(n->noted_bh);
+            }
             break;
         }
 
@@ -6014,6 +6088,7 @@ static void __nvme_init_cq(NvmeCQueue *cq)
     n->cq[cqid] = cq;
     cq->bh = qemu_bh_new_guarded(nvme_post_cqes, cq,
                                  &DEVICE(cq->ctrl)->mem_reentrancy_guard);
+    nvme_note_doorbells(n);
 }
 
 static void nvme_init_cq(NvmeCQueue *cq, NvmeCtrl *n, uint64_t dma_addr,
@@ -7776,6 +7851,7 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
     n->dbbuf_dbs = dbs_addr;
     n->dbbuf_eis = eis_addr;
     n->dbbuf_enabled = true;
+    nvme_unnote_doorbells(n);
 
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
@@ -8404,6 +8480,8 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
     NvmeSecCtrlEntry *sctrl;
     NvmeNamespace *ns;
     int i;
+
+    nvme_unnote_doorbells(n);
 
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
         ns = nvme_ns(n, i);
@@ -9286,6 +9364,8 @@ static void nvme_init_state(NvmeCtrl *n)
 
     n->sq = g_new0(NvmeSQueue *, n->num_queues);
     n->cq = g_new0(NvmeCQueue *, n->num_queues);
+    n->noted_cqs = bitmap_new(n->num_queues);
+    n->noted_bh = qemu_bh_new(nvme_take_noted, n);
     n->temperature = NVME_TEMPERATURE;
     n->features.temp_thresh_hi = NVME_TEMPERATURE_WARNING;
     n->starttime_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
@@ -10102,6 +10182,8 @@ static void nvme_exit(PCIDevice *pci_dev)
         g_free(n->sec_ctrl_list);
     }
 
+    qemu_bh_delete(n->noted_bh);
+    g_free(n->noted_cqs);
     g_free(n->cq);
     g_free(n->sq);
     g_free(n->aer_reqs);
@@ -10255,6 +10337,11 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
         pcie_doe_write_config(&dev->doe_spdm, address, val, len);
     }
     pci_default_write_config(dev, address, val, len);
+    if (msix_enabled(dev)) {
+        nvme_note_doorbells(NVME(dev));
+    } else {
+        nvme_unnote_doorbells(NVME(dev));
+    }
     pcie_cap_flr_write_config(dev, address, val, len);
     nvme_sriov_post_write_config(dev, old_num_vfs);
 }
@@ -10635,6 +10722,9 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
      * What implicitly protects us from this is BQL.
      */
     assert(bql_locked());
+
+    /* The completion queues' heads, as far as the guest rang them */
+    qemu_flush_coalesced_mmio_buffer();
 
     /* cancel all SQ processing BHs */
     for (i = 0; i < n->num_queues; i++) {

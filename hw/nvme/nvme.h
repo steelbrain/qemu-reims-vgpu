@@ -622,6 +622,9 @@ typedef struct NvmeCtrl {
     NvmeBus      bus;
 
     uint16_t    cntlid;
+    /* The I/O completion queues whose doorbells are noted, not taken at once */
+    unsigned long *noted_cqs;
+    QEMUBH      *noted_bh;
     bool        qs_created;
     uint32_t    page_size;
     uint16_t    page_bits;

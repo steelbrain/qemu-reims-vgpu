@@ -1179,6 +1179,106 @@ static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
     flush_test_end(&t);
 }
 
+#ifdef CONFIG_TRACE_LOG
+/*
+ * How the controller takes a guest's doorbells and gives its answers shows in
+ * no register, only in the time it takes, so these tests read QEMU's trace.
+ */
+typedef struct Told {
+    FlushTest *t;
+    char *path;
+} Told;
+
+static void told_start(Told *told, FlushTest *t, const char *events)
+{
+    g_autofree char *file = NULL, *log = NULL, *out = NULL, *out2 = NULL;
+
+    told->t = t;
+    told->path = g_strdup_printf("%s/nvme-told-%d", g_get_tmp_dir(), getpid());
+    unlink(told->path);
+    file = g_strdup_printf("logfile %s", told->path);
+    log = g_strdup_printf("log trace:%s", events);
+    out = qtest_hmp(t->qts, "%s", file);
+    g_assert_cmpstr(out, ==, "");
+    out2 = qtest_hmp(t->qts, "%s", log);
+    g_assert_cmpstr(out2, ==, "");
+}
+
+/* How often the trace has told of @event */
+static int told_of(Told *told, const char *event)
+{
+    g_autofree char *text = NULL;
+    int n = 0;
+
+    g_assert(g_file_get_contents(told->path, &text, NULL, NULL));
+    for (char *at = text; (at = strstr(at, event)); at++) {
+        n++;
+    }
+    return n;
+}
+
+static void told_end(Told *told)
+{
+    g_autofree char *out = qtest_hmp(told->t->qts, "log none");
+
+    unlink(told->path);
+    g_free(told->path);
+}
+
+/* A read on each queue is answered. */
+static void io_both(FlushTest *t, uint16_t cid)
+{
+    for (int i = 0; i < IO_QUEUES; i++) {
+        io_send(t, &t->sq[i], NVME_CMD_READ, 1, cid + i);
+        io_done(&t->sq[i], cid + i, NVME_SUCCESS);
+    }
+}
+
+/*
+ * The completion queues' doorbells are noted, not taken at once, exactly while
+ * MSI-X is on: a pin's interrupt falls with them. A reset ends it too.
+ */
+static void nvmetest_doorbells_noted(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Told told;
+
+    flush_test_start(&t, obj, alloc);
+    told_start(&told, &t, "pci_nvme_*note_doorbell*");
+    io_both(&t, 1);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==, 0);
+
+    qpci_msix_enable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==, IO_QUEUES);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 0);
+    io_both(&t, 3);
+
+    qpci_msix_disable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 1);
+    io_both(&t, 5);
+
+    qpci_msix_enable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==,
+                    2 * IO_QUEUES);
+    io_both(&t, 7);
+
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, NVME_REG_CC, 0);
+    nvme_wait_ready(&t.ctrl, 0);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 2);
+
+    /* Queues that are made while MSI-X is on have theirs noted as well. */
+    flush_test_enable(&t);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==,
+                    3 * IO_QUEUES);
+    io_both(&t, 9);
+
+    qpci_msix_disable(t.ctrl.pdev);
+    told_end(&told);
+    flush_test_end(&t);
+}
+#endif
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1270,6 +1370,13 @@ static void nvme_register_nodes(void)
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=flush-saved",
     });
+
+#ifdef CONFIG_TRACE_LOG
+    qos_add_test("doorbells-noted", "nvme", nvmetest_doorbells_noted,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-noted",
+    });
+#endif
 }
 
 libqos_init(nvme_register_nodes);
