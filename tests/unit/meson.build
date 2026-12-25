@@ -119,6 +119,7 @@ if have_block
     'test-block-backend': [testblock],
     'test-block-accounting': [testblock],
     'test-block-iothread': [testblock],
+    'test-write-out': [testblock],
     'test-write-threshold': [testblock],
     'test-crypto-hash': [crypto],
     'test-crypto-hmac': [crypto],

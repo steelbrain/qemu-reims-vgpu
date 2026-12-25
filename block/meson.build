@@ -38,6 +38,7 @@ block_ss.add(files(
   'snapshot-access.c',
   'throttle.c',
   'throttle-groups.c',
+  'write-out.c',
   'write-threshold.c',
 ), zstd, zlib)
 

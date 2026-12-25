@@ -1437,6 +1437,9 @@ blk_co_do_pwritev_part(BlockBackend *blk, int64_t offset, int64_t bytes,
         throttle_group_co_io_limits_intercept(tgm, bytes, THROTTLE_WRITE);
     }
 
+    /* Here the write holds nothing that a read or a flush would wait for. */
+    bdrv_co_wait_write_out(bs);
+
     if (!blk->enable_write_cache) {
         flags |= BDRV_REQ_FUA;
     }

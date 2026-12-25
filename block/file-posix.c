@@ -28,6 +28,7 @@
 #include "qemu/error-report.h"
 #include "block/block-io.h"
 #include "block/block_int.h"
+#include "block/write-out.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
 #include "qemu/units.h"
@@ -193,6 +194,7 @@ typedef struct BDRVRawState {
     } stats;
 
     PRManager *pr_mgr;
+    WriteOut write_out;
 } BDRVRawState;
 
 typedef struct BDRVRawReopenState {
@@ -213,7 +215,7 @@ static int fd_open(BlockDriverState *bs)
 }
 
 static int64_t raw_getlength(BlockDriverState *bs);
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs);
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs);
 
 typedef struct RawPosixAIOData {
     BlockDriverState *bs;
@@ -895,6 +897,7 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
         /* When extending regular files, we get zeros from the OS */
         bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
     }
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
     ret = 0;
 fail:
     if (ret < 0 && s->fd != -1) {
@@ -2761,6 +2764,9 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
 
 out:
     ret = raw_quota_is_nospc(ret);
+    if (ret == 0 && (type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
+        write_out_wrote(&s->write_out, bytes);
+    }
 #if defined(CONFIG_BLKZONED)
     if ((type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&
         bs->bl.zoned != BLK_Z_NONE) {
@@ -2805,7 +2811,7 @@ raw_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
     return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_WRITE, flags);
 }
 
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
     RawPosixAIOData acb;
@@ -2835,9 +2841,25 @@ static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
     return raw_thread_pool_submit(handle_aiocb_flush, &acb);
 }
 
+static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return write_out_flush(&s->write_out);
+}
+
+static void coroutine_fn raw_co_wait_write_out(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    write_out_wait(&s->write_out);
+}
+
 static void raw_close(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
+
+    write_out_destroy(&s->write_out);
 
     if (s->fd >= 0) {
 #if defined(CONFIG_BLKZONED)
@@ -4126,6 +4148,7 @@ BlockDriver bdrv_file = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_co_pdiscard       = raw_co_pdiscard,
     .bdrv_co_copy_range_from = raw_co_copy_range_from,
     .bdrv_co_copy_range_to  = raw_co_copy_range_to,
@@ -4604,6 +4627,7 @@ static BlockDriver bdrv_host_device = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_co_pdiscard       = hdev_co_pdiscard,
     .bdrv_co_copy_range_from = raw_co_copy_range_from,
     .bdrv_co_copy_range_to  = raw_co_copy_range_to,
@@ -4742,6 +4766,7 @@ static BlockDriver bdrv_host_cdrom = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_refresh_limits    = cdrom_refresh_limits,
 
     .bdrv_co_truncate                   = raw_co_truncate,
@@ -4867,6 +4892,7 @@ static BlockDriver bdrv_host_cdrom = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_refresh_limits    = cdrom_refresh_limits,
 
     .bdrv_co_truncate                   = raw_co_truncate,

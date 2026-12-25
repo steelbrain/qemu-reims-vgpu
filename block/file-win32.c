@@ -30,6 +30,7 @@
 #include "qemu/memalign.h"
 #include "block/block-io.h"
 #include "block/block_int.h"
+#include "block/write-out.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
 #include "block/raw-aio.h"
@@ -63,7 +64,10 @@ typedef struct BDRVRawState {
     bool no_holes;  /* its file system refused to */
     uint32_t probed_req_align;
     uint32_t probed_mem_align;
+    WriteOut write_out;
 } BDRVRawState;
+
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs);
 
 typedef struct BDRVRawReopenState {
     HANDLE hfile;
@@ -853,6 +857,7 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
     bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP;
 
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
     qemu_opts_del(opts);
     return 0;
 
@@ -880,21 +885,41 @@ static int coroutine_fn raw_co_pwritev(BlockDriverState *bs,
                                         BdrvRequestFlags flags)
 {
     BDRVRawState *s = bs->opaque;
+    int ret;
 
-    return paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
+    ret = paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
+    if (ret == 0) {
+        write_out_wrote(&s->write_out, bytes);
+    }
+    return ret;
 }
 
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
 
     return paio_co_submit(bs, s->hfile, 0, NULL, 0, QEMU_AIO_FLUSH);
 }
 
+static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return write_out_flush(&s->write_out);
+}
+
+static void coroutine_fn raw_co_wait_write_out(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    write_out_wait(&s->write_out);
+}
+
 static void raw_close(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
 
+    write_out_destroy(&s->write_out);
     CloseHandle(s->hfile);
     if (bs->open_flags & BDRV_O_TEMPORARY) {
         unlink(bs->filename);
@@ -1163,6 +1188,7 @@ BlockDriver bdrv_file = {
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out  = raw_co_wait_write_out,
     .bdrv_co_pdiscard        = raw_co_pdiscard,
     .bdrv_co_pwrite_zeroes   = raw_co_pwrite_zeroes,
 
@@ -1306,6 +1332,7 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
         error_setg_win32(errp, err, "Could not open device");
         goto done;
     }
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
 
 done:
     qemu_opts_del(opts);
@@ -1326,6 +1353,7 @@ static BlockDriver bdrv_host_device = {
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out  = raw_co_wait_write_out,
 
     .bdrv_co_getlength                = raw_co_getlength,
     .bdrv_co_get_allocated_file_size  = raw_co_get_allocated_file_size,

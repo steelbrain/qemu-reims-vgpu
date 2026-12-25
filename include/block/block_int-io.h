@@ -206,4 +206,7 @@ bdrv_co_child_notify_resize(BdrvChild *c);
 void co_wrapper_bdrv_rdlock
 bdrv_child_notify_resize(BdrvChild *c);
 
+/* Waits while the file under @bs is too far behind its writes. */
+void coroutine_fn GRAPH_RDLOCK bdrv_co_wait_write_out(BlockDriverState *bs);
+
 #endif /* BLOCK_INT_IO_H */

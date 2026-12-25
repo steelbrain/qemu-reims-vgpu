@@ -3043,6 +3043,19 @@ void bdrv_aio_cancel_async(BlockAIOCB *acb)
 /**************************************************************/
 /* Coroutine block device emulation */
 
+void coroutine_fn bdrv_co_wait_write_out(BlockDriverState *bs)
+{
+    IO_CODE();
+    assert_bdrv_graph_readable();
+
+    for (; bs && bs->drv; bs = bdrv_primary_bs(bs)) {
+        if (bs->drv->bdrv_co_wait_write_out) {
+            bs->drv->bdrv_co_wait_write_out(bs);
+            return;
+        }
+    }
+}
+
 int coroutine_fn bdrv_co_flush(BlockDriverState *bs)
 {
     BdrvChild *primary_child = bdrv_primary_child(bs);

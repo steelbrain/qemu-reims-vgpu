@@ -701,6 +701,15 @@ struct BlockDriver {
         BlockDriverState *bs);
 
     /*
+     * Called before a write of a guest's or a job's enters the graph, for a
+     * protocol node whose writes a flush may have to wait long for: waits while
+     * too much of what was written has yet to reach the disk. See
+     * block/write-out.h.
+     */
+    void coroutine_fn GRAPH_RDLOCK_PTR (*bdrv_co_wait_write_out)(
+        BlockDriverState *bs);
+
+    /*
      * Flushes all internal caches to the OS. The data may still sit in a
      * writeback cache of the host OS, but it will survive a crash of the qemu
      * process.
