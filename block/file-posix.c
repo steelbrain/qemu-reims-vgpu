@@ -2765,7 +2765,7 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
 out:
     ret = raw_quota_is_nospc(ret);
     if (ret == 0 && (type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
-        write_out_wrote(&s->write_out, bytes);
+        write_out_wrote(&s->write_out, offset, bytes);
     }
 #if defined(CONFIG_BLKZONED)
     if ((type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&

@@ -17,27 +17,40 @@
 #include "trace.h"
 
 /*
- * A round is to take the drive between ROUND_SHORT and ROUND_LONG, so a flush
- * of the guest's waits a few seconds at most: for the round that runs, and for
- * what was written since.
+ * A guest gives a flush some time: macOS panics 43 seconds after it sent one.
+ * A round that takes the drive between ROUND_SHORT and ROUND_LONG has a flush
+ * wait a few seconds at most, for the round that runs and for what was written
+ * since. Shorter rounds are more of them, and each slows what goes on beside.
  */
-#define ROUND_SHORT (NANOSECONDS_PER_SECOND / 4)
-#define ROUND_LONG  NANOSECONDS_PER_SECOND
+#define ROUND_SHORT (NANOSECONDS_PER_SECOND / 2)
+#define ROUND_LONG  (NANOSECONDS_PER_SECOND * 3 / 2)
+
+/* No limit grows more than this by one round, which may be unlike the next. */
+#define GROWTH_MOST 8
+
+/*
+ * A hard disk passes over less than this about as fast as it writes. Writes of
+ * a guest's that follow each other can end in another order, but not further
+ * apart. They are not to be taken for a drive that is quick with writes all
+ * over the file.
+ */
+#define FAR (4 * MiB)
 
 /*
  * A drive can slow down at once, as an SSD whose cache is full does. All that
  * a fast drive let wait then goes out at the new speed before the limits
- * follow: 256 MiB take 9 seconds at 30 MB/s.
+ * follow: 256 MiB take 9 seconds at 30 MB/s, and 16,384 writes 16 seconds at
+ * 1,000 a second.
  *
- * A hard disk does 100 to 200 writes a second where each is at a place of its
- * own, so the first limit of writes is of about 2 seconds there. An SSD does
- * tens of thousands, and its limit grows to the bytes' own in 4 KiB writes.
+ * A hard disk does 100 to 200 writes a second that are far from each other, so
+ * the first limit of these is about 2 seconds there. It grows on an SSD, which
+ * does tens of thousands.
  */
 static const struct {
     uint64_t first, least, most;
 } limits[WRITE_OUT__MAX] = {
     [WRITE_OUT_BYTES] = { 64 * MiB, 4 * MiB, 256 * MiB },
-    [WRITE_OUT_WRITES] = { 256, 16, 64 * KiB },
+    [WRITE_OUT_SEEKS] = { 256, 16, 16 * KiB },
 };
 
 void write_out_init(WriteOut *w, BlockDriverState *bs,
@@ -116,20 +129,24 @@ static int coroutine_fn write_out_flush_file(WriteOut *w)
 }
 
 /*
- * After a long round no limit is more than the drive did in a second of it.
- * After a short one only a limit that had the round start grows: the round
- * tells nothing of the other.
+ * A round that was too short or too long moves the limit that had it start to
+ * what the drive does in ROUND_LONG at its pace. It tells little of the other:
+ * a few large writes that take long say nothing of many small ones.
  */
 static void write_out_adapt(WriteOut *w, const uint64_t *behind, int64_t took)
 {
+    if (took >= ROUND_SHORT && took <= ROUND_LONG) {
+        return;
+    }
     for (int i = 0; i < WRITE_OUT__MAX; i++) {
         uint64_t *limit = &w->count[i].limit;
 
-        if (took > ROUND_LONG) {
-            *limit = MIN(*limit, behind[i] * 1000 / (took / SCALE_MS));
-            *limit = MAX(*limit, limits[i].least);
-        } else if (took < ROUND_SHORT && behind[i] >= *limit / 2) {
-            *limit = MIN(*limit * 2, limits[i].most);
+        if (behind[i] >= *limit / 2) {
+            uint64_t pace = behind[i] * (ROUND_LONG / SCALE_US) /
+                            MAX(took / SCALE_US, 1);
+
+            *limit = MIN(pace, *limit * GROWTH_MOST);
+            *limit = MIN(MAX(*limit, limits[i].least), limits[i].most);
         }
     }
 }
@@ -160,9 +177,9 @@ static void coroutine_fn write_out_rounds(void *opaque)
             write_out_adapt(w, behind, took);
         }
         trace_write_out_round(bs, behind[WRITE_OUT_BYTES],
-                              behind[WRITE_OUT_WRITES], took / SCALE_US, ret,
+                              behind[WRITE_OUT_SEEKS], took / SCALE_US, ret,
                               w->count[WRITE_OUT_BYTES].limit,
-                              w->count[WRITE_OUT_WRITES].limit);
+                              w->count[WRITE_OUT_SEEKS].limit);
 
         /* A drained node's requests end: only a write still held goes on. */
     } while (!w->error && write_out_is_due(w) &&
@@ -185,7 +202,7 @@ static void write_out_start(WriteOut *w)
     }
 }
 
-void coroutine_fn write_out_wrote(WriteOut *w, uint64_t bytes)
+void coroutine_fn write_out_wrote(WriteOut *w, uint64_t offset, uint64_t bytes)
 {
     if (write_out_is_off(w)) {
         return;
@@ -193,7 +210,10 @@ void coroutine_fn write_out_wrote(WriteOut *w, uint64_t bytes)
 
     QEMU_LOCK_GUARD(&w->lock);
     w->count[WRITE_OUT_BYTES].written += bytes;
-    w->count[WRITE_OUT_WRITES].written++;
+    if (MAX(offset, w->last) - MIN(offset, w->last) >= FAR) {
+        w->count[WRITE_OUT_SEEKS].written++;
+    }
+    w->last = offset;
     if (!w->error && write_out_is_due(w) &&
         !qatomic_read(&w->bs->quiesce_counter)) {
         write_out_start(w);

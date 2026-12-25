@@ -113,6 +113,8 @@ static BlockBackend *test_open(int flags, int64_t flush_ns, BDRVTestState **s)
 typedef struct Writer {
     BlockBackend *blk;
     size_t size;
+    int64_t step;   /* from where a write is to where the next is */
+    int64_t offset; /* of the next write */
     int count;      /* writes left to send, shared by the writers */
     int writers;    /* that have not ended */
 } Writer;
@@ -123,8 +125,11 @@ static void coroutine_fn writer_entry(void *opaque)
     g_autofree void *buf = g_malloc0(w->size);
 
     while (w->count > 0) {
+        int64_t offset = w->offset;
+
         w->count--;
-        g_assert_cmpint(blk_co_pwrite(w->blk, 0, w->size, buf, 0), ==, 0);
+        w->offset += w->step;
+        g_assert_cmpint(blk_co_pwrite(w->blk, offset, w->size, buf, 0), ==, 0);
     }
     w->writers--;
 }
@@ -144,9 +149,11 @@ static void writers_wait(Writer *w)
     }
 }
 
-static void write_all(BlockBackend *blk, size_t size, int count)
+static void write_all(BlockBackend *blk, size_t size, int64_t step, int count)
 {
-    Writer w = { .blk = blk, .size = size, .count = count, .writers = 8 };
+    Writer w = {
+        .blk = blk, .size = size, .step = step, .count = count, .writers = 8,
+    };
 
     writers_start(&w);
     writers_wait(&w);
@@ -156,24 +163,54 @@ static void write_all(BlockBackend *blk, size_t size, int count)
 static void test_bounded(void)
 {
     BDRVTestState *s;
-    BlockBackend *blk = test_open(0, 300 * MS, &s);
+    BlockBackend *blk = test_open(0, 600 * MS, &s);
 
-    write_all(blk, 1 * MiB, 256);
+    write_all(blk, 1 * MiB, 1 * MiB, 256);
     g_assert_cmpuint(s->flushes, >=, 2);
     g_assert_cmpuint(s->behind_most, >=, 64 * MiB);
     g_assert_cmpuint(s->behind_most, <=, 64 * MiB + 8 * MiB);
     blk_unref(blk);
 }
 
-/* A hard disk moves its head for each write, however small: few may wait. */
+/*
+ * A hard disk moves its head for each write that is far from the one before,
+ * however small: few may wait. Small writes in a row are no such.
+ */
 static void test_small(void)
 {
     BDRVTestState *s;
-    BlockBackend *blk = test_open(0, 300 * MS, &s);
+    BlockBackend *blk = test_open(0, 600 * MS, &s);
 
-    write_all(blk, 4 * KiB, 1024);
+    write_all(blk, 4 * KiB, 16 * MiB, 1024);
     g_assert_cmpuint(s->behind_most, >=, 256 * 4 * KiB);
     g_assert_cmpuint(s->behind_most, <=, (256 + 8) * 4 * KiB);
+    blk_unref(blk);
+
+    blk = test_open(0, 0, &s);
+    write_all(blk, 4 * KiB, 4 * KiB, 4096);
+    g_assert_cmpint(s->flushes, ==, 0);
+    blk_unref(blk);
+}
+
+/*
+ * A hard disk is quick with small writes in a row. That does not let more wait
+ * of those all over the file, each of which takes it some 8 ms.
+ */
+static void test_row_then_far(void)
+{
+    BDRVTestState *s;
+    BlockBackend *blk = test_open(0, 10 * MS, &s);
+
+    write_all(blk, 4 * KiB, 4 * KiB, 128 * KiB);
+    blk_drain(blk);
+    g_assert_cmpint(blk_flush(blk), ==, 0);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 256 * MiB);
+
+    s->flush_ns = 1024 * MS;
+    s->behind_most = 0;
+    write_all(blk, 4 * KiB, 16 * MiB, 1024);
+    g_assert_cmpuint(s->behind_most, <=, (256 + 8) * 4 * KiB);
+    s->flush_ns = 0;
     blk_unref(blk);
 }
 
@@ -183,10 +220,11 @@ static void test_slow(void)
     BDRVTestState *s;
     BlockBackend *blk = test_open(0, 2100 * MS, &s);
 
-    write_all(blk, 1 * MiB, 32);
+    write_all(blk, 1 * MiB, 1 * MiB, 32);
     blk_drain(blk);
     g_assert_cmpint(s->flushes, ==, 1);
-    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, <=, 16 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, <=, 24 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_SEEKS].limit, ==, 256);
 
     s->flush_ns = 0;
     blk_unref(blk);
@@ -198,7 +236,7 @@ static void test_fast(void)
     BDRVTestState *s;
     BlockBackend *blk = test_open(0, 0, &s);
 
-    write_all(blk, 1 * MiB, 2048);
+    write_all(blk, 1 * MiB, 1 * MiB, 2048);
     blk_drain(blk);
     g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 256 * MiB);
     blk_unref(blk);
@@ -213,17 +251,17 @@ static void test_fast_one(void)
     BDRVTestState *s;
     BlockBackend *blk = test_open(0, 0, &s);
 
-    write_all(blk, 4 * KiB, 4096);
+    write_all(blk, 4 * KiB, 16 * MiB, 4096);
     blk_drain(blk);
     g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 64 * MiB);
-    g_assert_cmpuint(s->write_out.count[WRITE_OUT_WRITES].limit, >=, 4096);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_SEEKS].limit, ==, 16 * KiB);
     blk_unref(blk);
 
     blk = test_open(0, 0, &s);
-    write_all(blk, 1 * MiB, 1024);
+    write_all(blk, 1 * MiB, 1 * MiB, 1024);
     blk_drain(blk);
     g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 256 * MiB);
-    g_assert_cmpuint(s->write_out.count[WRITE_OUT_WRITES].limit, <=, 1024);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_SEEKS].limit, ==, 256);
     blk_unref(blk);
 }
 
@@ -234,7 +272,7 @@ static void test_error(void)
     BlockBackend *blk = test_open(0, 10 * MS, &s);
 
     s->flush_ret = -EIO;
-    write_all(blk, 1 * MiB, 200);
+    write_all(blk, 1 * MiB, 1 * MiB, 200);
     blk_drain(blk);
     g_assert_cmpint(s->flushes, ==, 1);
     g_assert_cmpint(blk_flush(blk), ==, -EIO);
@@ -248,8 +286,11 @@ static void test_error(void)
 static void test_drain(void)
 {
     BDRVTestState *s;
-    BlockBackend *blk = test_open(0, 300 * MS, &s);
-    Writer w = { .blk = blk, .size = 1 * MiB, .count = 1000, .writers = 8 };
+    BlockBackend *blk = test_open(0, 600 * MS, &s);
+    Writer w = {
+        .blk = blk, .size = 1 * MiB, .step = 1 * MiB, .count = 1000,
+        .writers = 8,
+    };
     int64_t start;
 
     writers_start(&w);
@@ -281,7 +322,7 @@ static void test_off(const void *opaque)
     BDRVTestState *s;
     BlockBackend *blk = test_open(GPOINTER_TO_INT(opaque), 0, &s);
 
-    write_all(blk, 1 * MiB, 256);
+    write_all(blk, 1 * MiB, 1 * MiB, 256);
     g_assert_cmpint(s->flushes, ==, 0);
     blk_unref(blk);
 }
@@ -294,6 +335,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/write-out/bounded", test_bounded);
     g_test_add_func("/write-out/small", test_small);
+    g_test_add_func("/write-out/row-then-far", test_row_then_far);
     g_test_add_func("/write-out/slow", test_slow);
     g_test_add_func("/write-out/fast", test_fast);
     g_test_add_func("/write-out/fast-one", test_fast_one);

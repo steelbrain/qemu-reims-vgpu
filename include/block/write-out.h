@@ -9,8 +9,8 @@
  * So the drivers of the host's files flush the file themselves as the guest
  * writes, a round of WriteOut's each time half of a limit was written, and a
  * guest's write waits while the whole of it was. One limit is of bytes and one
- * of writes, as a hard disk moves its head for each of them. Both follow how
- * long the rounds take. This changes when data reaches the drive, and never what a
+ * of writes far from the one before, as a hard disk moves its head for each.
+ * Both follow how long the rounds take. This changes when data reaches the drive, and never what a
  * flush of the guest's promises: each still flushes the file itself.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
@@ -25,7 +25,7 @@
 #include "qemu/coroutine.h"
 #include "qemu/thread.h"
 
-enum { WRITE_OUT_BYTES, WRITE_OUT_WRITES, WRITE_OUT__MAX };
+enum { WRITE_OUT_BYTES, WRITE_OUT_SEEKS, WRITE_OUT__MAX };
 
 typedef struct WriteOutCount {
     uint64_t written;   /* of the writes that ended */
@@ -41,6 +41,7 @@ typedef struct WriteOut {
     QemuMutex lock;     /* for all that follows */
     CoQueue held;       /* the guest's writes that wait for a round */
     WriteOutCount count[WRITE_OUT__MAX];
+    uint64_t last;      /* where the last write that ended was */
     int error;          /* a round's -errno that no flush has told of */
     bool running;       /* the rounds' coroutine is there */
 } WriteOut;
@@ -49,8 +50,8 @@ void write_out_init(WriteOut *w, BlockDriverState *bs,
                     int coroutine_fn (*flush)(BlockDriverState *bs));
 void write_out_destroy(WriteOut *w);
 
-/* A write of @bytes to the file ended. */
-void coroutine_fn write_out_wrote(WriteOut *w, uint64_t bytes);
+/* A write of @bytes to the file at @offset ended. */
+void coroutine_fn write_out_wrote(WriteOut *w, uint64_t offset, uint64_t bytes);
 
 /*
  * Waits while the file is too far behind. To be called before a guest's write

@@ -889,7 +889,7 @@ static int coroutine_fn raw_co_pwritev(BlockDriverState *bs,
 
     ret = paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
     if (ret == 0) {
-        write_out_wrote(&s->write_out, bytes);
+        write_out_wrote(&s->write_out, offset, bytes);
     }
     return ret;
 }
