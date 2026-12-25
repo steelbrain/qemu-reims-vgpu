@@ -165,7 +165,7 @@ static void test_bounded(void)
     blk_unref(blk);
 }
 
-/* Small writes, each of which a hard disk has to seek for, count as more. */
+/* A hard disk moves its head for each write, however small: few may wait. */
 static void test_small(void)
 {
     BDRVTestState *s;
@@ -186,7 +186,7 @@ static void test_slow(void)
     write_all(blk, 1 * MiB, 32);
     blk_drain(blk);
     g_assert_cmpint(s->flushes, ==, 1);
-    g_assert_cmpuint(s->write_out.limit, <=, 16 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, <=, 16 * MiB);
 
     s->flush_ns = 0;
     blk_unref(blk);
@@ -200,7 +200,30 @@ static void test_fast(void)
 
     write_all(blk, 1 * MiB, 2048);
     blk_drain(blk);
-    g_assert_cmpuint(s->write_out.limit, ==, 256 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 256 * MiB);
+    blk_unref(blk);
+}
+
+/*
+ * The two limits grow apart: a drive that is quick with a few small writes has
+ * said nothing of many bytes, nor the other way round.
+ */
+static void test_fast_one(void)
+{
+    BDRVTestState *s;
+    BlockBackend *blk = test_open(0, 0, &s);
+
+    write_all(blk, 4 * KiB, 4096);
+    blk_drain(blk);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 64 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_WRITES].limit, >=, 4096);
+    blk_unref(blk);
+
+    blk = test_open(0, 0, &s);
+    write_all(blk, 1 * MiB, 1024);
+    blk_drain(blk);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_BYTES].limit, ==, 256 * MiB);
+    g_assert_cmpuint(s->write_out.count[WRITE_OUT_WRITES].limit, <=, 1024);
     blk_unref(blk);
 }
 
@@ -273,6 +296,7 @@ int main(int argc, char **argv)
     g_test_add_func("/write-out/small", test_small);
     g_test_add_func("/write-out/slow", test_slow);
     g_test_add_func("/write-out/fast", test_fast);
+    g_test_add_func("/write-out/fast-one", test_fast_one);
     g_test_add_func("/write-out/error", test_error);
     g_test_add_func("/write-out/drain", test_drain);
     g_test_add_data_func("/write-out/unsafe", GINT_TO_POINTER(BDRV_O_NO_FLUSH),

@@ -7,9 +7,10 @@
  * drive. macOS gives a drive less time than that for a command, and panics.
  *
  * So the drivers of the host's files flush the file themselves as the guest
- * writes, a round of WriteOut's each time half of its limit was written, and a
- * guest's write waits while the whole of it was. The limit follows how long
- * the rounds take. This changes when data reaches the drive, and never what a
+ * writes, a round of WriteOut's each time half of a limit was written, and a
+ * guest's write waits while the whole of it was. One limit is of bytes and one
+ * of writes, as a hard disk moves its head for each of them. Both follow how
+ * long the rounds take. This changes when data reaches the drive, and never what a
  * flush of the guest's promises: each still flushes the file itself.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
@@ -24,6 +25,14 @@
 #include "qemu/coroutine.h"
 #include "qemu/thread.h"
 
+enum { WRITE_OUT_BYTES, WRITE_OUT_WRITES, WRITE_OUT__MAX };
+
+typedef struct WriteOutCount {
+    uint64_t written;   /* of the writes that ended */
+    uint64_t saved;     /* as much of it is on the drive */
+    uint64_t limit;     /* the most that may be written and not saved */
+} WriteOutCount;
+
 typedef struct WriteOut {
     BlockDriverState *bs;
     /* Has the drive take all that was written to the file: 0 or -errno */
@@ -31,9 +40,7 @@ typedef struct WriteOut {
 
     QemuMutex lock;     /* for all that follows */
     CoQueue held;       /* the guest's writes that wait for a round */
-    uint64_t written;   /* what the writes that ended cost the drive */
-    uint64_t saved;     /* as much of it is on the drive */
-    uint64_t limit;     /* the most that may be written and not saved */
+    WriteOutCount count[WRITE_OUT__MAX];
     int error;          /* a round's -errno that no flush has told of */
     bool running;       /* the rounds' coroutine is there */
 } WriteOut;

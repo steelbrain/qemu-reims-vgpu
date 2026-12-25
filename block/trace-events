@@ -215,4 +215,4 @@ zbd_zone_append_complete(void *bs, int64_t sector) "bs %p returns append sector 
 sftp_error(const char *op, const char *ssh_err, int ssh_err_code, int sftp_err_code) "%s failed: %s (libssh error code: %d, sftp error code: %d)"
 
 # write-out.c
-write_out_round(void *bs, uint64_t behind, int64_t us, int ret, uint64_t limit) "bs %p behind %" PRIu64 " us %" PRId64 " ret %d limit %" PRIu64
+write_out_round(void *bs, uint64_t bytes, uint64_t writes, int64_t us, int ret, uint64_t limit_bytes, uint64_t limit_writes) "bs %p behind %" PRIu64 " in %" PRIu64 " writes us %" PRId64 " ret %d limit %" PRIu64 " and %" PRIu64 " writes"

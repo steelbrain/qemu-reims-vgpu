@@ -26,19 +26,19 @@
 
 /*
  * A drive can slow down at once, as an SSD whose cache is full does. All that
- * a fast drive let wait then goes out at the new speed before the limit
- * follows: LIMIT_MOST takes 9 seconds at 30 MB/s.
+ * a fast drive let wait then goes out at the new speed before the limits
+ * follow: 256 MiB take 9 seconds at 30 MB/s.
+ *
+ * A hard disk does 100 to 200 writes a second where each is at a place of its
+ * own, so the first limit of writes is of about 2 seconds there. An SSD does
+ * tens of thousands, and its limit grows to the bytes' own in 4 KiB writes.
  */
-#define LIMIT_FIRST (64 * MiB)
-#define LIMIT_LEAST (4 * MiB)
-#define LIMIT_MOST  (256 * MiB)
-
-/*
- * A small write costs a hard disk the way to its place, in which it could have
- * written much more. Counted by its bytes alone, 32 MiB of 4 KiB writes would
- * be one round, of a minute.
- */
-#define COST_LEAST  (256 * KiB)
+static const struct {
+    uint64_t first, least, most;
+} limits[WRITE_OUT__MAX] = {
+    [WRITE_OUT_BYTES] = { 64 * MiB, 4 * MiB, 256 * MiB },
+    [WRITE_OUT_WRITES] = { 256, 16, 64 * KiB },
+};
 
 void write_out_init(WriteOut *w, BlockDriverState *bs,
                     int coroutine_fn (*flush)(BlockDriverState *bs))
@@ -46,8 +46,10 @@ void write_out_init(WriteOut *w, BlockDriverState *bs,
     *w = (WriteOut) {
         .bs = bs,
         .flush = flush,
-        .limit = LIMIT_FIRST,
     };
+    for (int i = 0; i < WRITE_OUT__MAX; i++) {
+        w->count[i].limit = limits[i].first;
+    }
     qemu_mutex_init(&w->lock);
     qemu_co_queue_init(&w->held);
 }
@@ -64,41 +66,87 @@ static bool write_out_is_off(WriteOut *w)
     return w->bs->open_flags & (BDRV_O_NOCACHE | BDRV_O_NO_FLUSH);
 }
 
-/* Called with w->lock held. */
-static uint64_t write_out_behind(WriteOut *w)
+static uint64_t write_out_behind(const WriteOutCount *c)
 {
-    return w->written - w->saved;
+    return c->written - c->saved;
+}
+
+/* Called with w->lock held. */
+static bool write_out_is_due(WriteOut *w)
+{
+    for (int i = 0; i < WRITE_OUT__MAX; i++) {
+        if (write_out_behind(&w->count[i]) >= w->count[i].limit / 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Called with w->lock held. */
+static bool write_out_is_full(WriteOut *w)
+{
+    for (int i = 0; i < WRITE_OUT__MAX; i++) {
+        if (write_out_behind(&w->count[i]) >= w->count[i].limit) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int coroutine_fn write_out_flush_file(WriteOut *w)
 {
-    uint64_t written = 0;
+    uint64_t written[WRITE_OUT__MAX];
     int ret;
 
     WITH_QEMU_LOCK_GUARD(&w->lock) {
-        written = w->written;
+        for (int i = 0; i < WRITE_OUT__MAX; i++) {
+            written[i] = w->count[i].written;
+        }
     }
     ret = w->flush(w->bs);
     WITH_QEMU_LOCK_GUARD(&w->lock) {
         if (ret == 0) {
-            w->saved = MAX(w->saved, written);
+            for (int i = 0; i < WRITE_OUT__MAX; i++) {
+                w->count[i].saved = MAX(w->count[i].saved, written[i]);
+            }
             qemu_co_queue_restart_all(&w->held);
         }
     }
     return ret;
 }
 
+/*
+ * After a long round no limit is more than the drive did in a second of it.
+ * After a short one only a limit that had the round start grows: the round
+ * tells nothing of the other.
+ */
+static void write_out_adapt(WriteOut *w, const uint64_t *behind, int64_t took)
+{
+    for (int i = 0; i < WRITE_OUT__MAX; i++) {
+        uint64_t *limit = &w->count[i].limit;
+
+        if (took > ROUND_LONG) {
+            *limit = MIN(*limit, behind[i] * 1000 / (took / SCALE_MS));
+            *limit = MAX(*limit, limits[i].least);
+        } else if (took < ROUND_SHORT && behind[i] >= *limit / 2) {
+            *limit = MIN(*limit * 2, limits[i].most);
+        }
+    }
+}
+
 static void coroutine_fn write_out_rounds(void *opaque)
 {
     WriteOut *w = opaque;
     BlockDriverState *bs = w->bs;
-    uint64_t behind;
+    uint64_t behind[WRITE_OUT__MAX];
     int64_t took;
     int ret;
 
     qemu_mutex_lock(&w->lock);
     do {
-        behind = write_out_behind(w);
+        for (int i = 0; i < WRITE_OUT__MAX; i++) {
+            behind[i] = write_out_behind(&w->count[i]);
+        }
         qemu_mutex_unlock(&w->lock);
 
         took = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -108,15 +156,16 @@ static void coroutine_fn write_out_rounds(void *opaque)
         qemu_mutex_lock(&w->lock);
         if (ret < 0) {
             w->error = ret;
-        } else if (took > ROUND_LONG) {
-            w->limit = MAX(w->limit / (2 * took / ROUND_LONG), LIMIT_LEAST);
-        } else if (took < ROUND_SHORT) {
-            w->limit = MIN(w->limit * 2, LIMIT_MOST);
+        } else {
+            write_out_adapt(w, behind, took);
         }
-        trace_write_out_round(bs, behind, took / SCALE_US, ret, w->limit);
+        trace_write_out_round(bs, behind[WRITE_OUT_BYTES],
+                              behind[WRITE_OUT_WRITES], took / SCALE_US, ret,
+                              w->count[WRITE_OUT_BYTES].limit,
+                              w->count[WRITE_OUT_WRITES].limit);
 
         /* A drained node's requests end: only a write still held goes on. */
-    } while (!w->error && write_out_behind(w) >= w->limit / 2 &&
+    } while (!w->error && write_out_is_due(w) &&
              !qatomic_read(&bs->quiesce_counter));
     w->running = false;
     qemu_co_queue_restart_all(&w->held);
@@ -143,8 +192,9 @@ void coroutine_fn write_out_wrote(WriteOut *w, uint64_t bytes)
     }
 
     QEMU_LOCK_GUARD(&w->lock);
-    w->written += MAX(bytes, COST_LEAST);
-    if (!w->error && write_out_behind(w) >= w->limit / 2 &&
+    w->count[WRITE_OUT_BYTES].written += bytes;
+    w->count[WRITE_OUT_WRITES].written++;
+    if (!w->error && write_out_is_due(w) &&
         !qatomic_read(&w->bs->quiesce_counter)) {
         write_out_start(w);
     }
@@ -157,7 +207,7 @@ void coroutine_fn write_out_wait(WriteOut *w)
     }
 
     QEMU_LOCK_GUARD(&w->lock);
-    while (!w->error && write_out_behind(w) >= w->limit) {
+    while (!w->error && write_out_is_full(w)) {
         write_out_start(w);
         qemu_co_queue_wait(&w->held, &w->lock);
     }
