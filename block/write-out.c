@@ -24,9 +24,14 @@
 #define ROUND_SHORT (NANOSECONDS_PER_SECOND / 4)
 #define ROUND_LONG  NANOSECONDS_PER_SECOND
 
+/*
+ * A drive can slow down at once, as an SSD whose cache is full does. All that
+ * a fast drive let wait then goes out at the new speed before the limit
+ * follows: LIMIT_MOST takes 9 seconds at 30 MB/s.
+ */
 #define LIMIT_FIRST (64 * MiB)
 #define LIMIT_LEAST (4 * MiB)
-#define LIMIT_MOST  (512 * MiB)
+#define LIMIT_MOST  (256 * MiB)
 
 /*
  * A small write costs a hard disk the way to its place, in which it could have

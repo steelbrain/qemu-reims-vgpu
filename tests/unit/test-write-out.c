@@ -200,7 +200,7 @@ static void test_fast(void)
 
     write_all(blk, 1 * MiB, 2048);
     blk_drain(blk);
-    g_assert_cmpuint(s->write_out.limit, ==, 512 * MiB);
+    g_assert_cmpuint(s->write_out.limit, ==, 256 * MiB);
     blk_unref(blk);
 }
 
