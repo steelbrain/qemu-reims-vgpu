@@ -755,7 +755,10 @@ static bool reims_wlan_let_frames_in(ReimsWlanState *s)
 /*
  * AWDL's three steps: its records both ways, and the frames both ways. None
  * waits for a netdev. What the library has for the guest stays there while the
- * ring is full, and the guest's doorbell has it taken on.
+ * ring is full, and the guest's doorbell has it taken on. What the guest sends
+ * stays in its ring while the library has no room, and the library's wake has
+ * it taken on: a full ring holds the guest back, where a lost frame would slow
+ * its TCP down.
  */
 static bool reims_wlan_awdl_take(ReimsWlanState *s, uint32_t which, bool *more)
 {
@@ -789,7 +792,9 @@ static bool reims_wlan_awdl_take(ReimsWlanState *s, uint32_t which, bool *more)
                 return false;
             }
             if (frames) {
-                rvg_awdl_send(s->awdl_air, bytes, len);
+                if (!rvg_awdl_send(s->awdl_air, bytes, len)) {
+                    break; /* It stays in its slot until the library's wake. */
+                }
             } else {
                 rvg_awdl_request(s->awdl_air, bytes, len);
             }
