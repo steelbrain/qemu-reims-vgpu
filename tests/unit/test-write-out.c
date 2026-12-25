@@ -54,7 +54,7 @@ static int coroutine_fn test_co_pwritev(BlockDriverState *bs, int64_t offset,
 
     s->written += bytes;
     s->behind_most = MAX(s->behind_most, s->written - s->saved);
-    write_out_wrote(&s->write_out, bytes);
+    write_out_wrote(&s->write_out, offset, bytes);
     return 0;
 }
 
@@ -181,7 +181,7 @@ static void test_small(void)
     BDRVTestState *s;
     BlockBackend *blk = test_open(0, 600 * MS, &s);
 
-    write_all(blk, 4 * KiB, 16 * MiB, 1024);
+    write_all(blk, 4 * KiB, 16 * MiB, 512);
     g_assert_cmpuint(s->behind_most, >=, 256 * 4 * KiB);
     g_assert_cmpuint(s->behind_most, <=, (256 + 8) * 4 * KiB);
     blk_unref(blk);
@@ -208,7 +208,7 @@ static void test_row_then_far(void)
 
     s->flush_ns = 1024 * MS;
     s->behind_most = 0;
-    write_all(blk, 4 * KiB, 16 * MiB, 1024);
+    write_all(blk, 4 * KiB, 16 * MiB, 512);
     g_assert_cmpuint(s->behind_most, <=, (256 + 8) * 4 * KiB);
     s->flush_ns = 0;
     blk_unref(blk);

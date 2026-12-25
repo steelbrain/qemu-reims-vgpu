@@ -10,8 +10,9 @@
  * writes, a round of WriteOut's each time half of a limit was written, and a
  * guest's write waits while the whole of it was. One limit is of bytes and one
  * of writes far from the one before, as a hard disk moves its head for each.
- * Both follow how long the rounds take. This changes when data reaches the drive, and never what a
- * flush of the guest's promises: each still flushes the file itself.
+ * Both follow how long the rounds take. This changes when data reaches the
+ * drive, and never what a flush of the guest's promises: each still flushes the
+ * file itself.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -51,7 +52,8 @@ void write_out_init(WriteOut *w, BlockDriverState *bs,
 void write_out_destroy(WriteOut *w);
 
 /* A write of @bytes to the file at @offset ended. */
-void coroutine_fn write_out_wrote(WriteOut *w, uint64_t offset, uint64_t bytes);
+void coroutine_fn write_out_wrote(WriteOut *w, uint64_t offset,
+                                  uint64_t bytes);
 
 /*
  * Waits while the file is too far behind. To be called before a guest's write
