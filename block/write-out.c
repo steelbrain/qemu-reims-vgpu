@@ -8,9 +8,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
-#include "block/aio.h"
 #include "block/block_int.h"
 #include "block/write-out.h"
 #include "trace.h"
@@ -66,7 +66,7 @@ static uint64_t write_out_behind(WriteOut *w)
 
 static int coroutine_fn write_out_flush_file(WriteOut *w)
 {
-    uint64_t written;
+    uint64_t written = 0;
     int ret;
 
     WITH_QEMU_LOCK_GUARD(&w->lock) {
@@ -159,7 +159,7 @@ void coroutine_fn write_out_wait(WriteOut *w)
 
 int coroutine_fn write_out_flush(WriteOut *w)
 {
-    int ret;
+    int ret = 0;
 
     WITH_QEMU_LOCK_GUARD(&w->lock) {
         ret = w->error;
