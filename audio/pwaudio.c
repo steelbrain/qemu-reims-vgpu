@@ -95,9 +95,10 @@ struct AudioPw {
      * The registry callbacks only record what the registry says, under the
      * thread loop; the capture stream is made and dropped against it by
      * qpw_pin_sync, called on the voice's own calls (qpw_streaming,
-     * qpw_voice_set_enabled), never from the callback -- so no callback walks
-     * the voices, and a source seen before a voice exists is picked up by that
-     * voice's first call.
+     * qpw_voice_set_enabled) and from a main-loop timer the callbacks arm
+     * (pin_timer) -- the callbacks still walk no voices, and the timer picks up
+     * a source that returns while nobody reads. A source seen before a voice
+     * exists is picked up by that voice's first call.
      *   pin_in_name   the input target (in.name), or NULL for no pin
      *   pin_registry  the registry whose globals it watches, kept for life
      *   pin_in_present / pin_in_id  whether the source is here, and its global
@@ -190,6 +191,16 @@ typedef struct PWVoice {
      * pin do not wait on each other.
      */
     int64_t pin_tried;
+    /*
+     * When an enabled pinned capture's stream was first seen not streaming,
+     * or 0 when it is streaming, disabled, or just (re)made. qpw_pin_sync
+     * counts the two-second unlinked grace from here, not from pin_tried: a
+     * stream made long ago and paused because nobody recorded is healthy, and
+     * the start of a new recording (hw->enabled set before enable_in, then
+     * qpw_pin_sync before the stream is made active) must not take it for a
+     * stale one and tear it down, losing the recording's first moments.
+     */
+    int64_t pin_idle;
     /*
      * The voice's enables, those in which it dropped, and the bytes it
      * dropped or recorded as silence.
@@ -1260,7 +1271,11 @@ qpw_voice_set_enabled(AudioPw *c, PWVoice *v, bool enable)
         qpw_reconnect(c);
     }
     /* Make or drop a pinned capture's stream against the present source, so
-     * enabling one whose source is here starts it at once. */
+     * enabling one whose source is here starts it at once. A change of enabled
+     * restarts the not-streaming grace: a recording that begins (hw->enabled is
+     * already set here) must not find a long-paused stream "stale" and remake
+     * it, and one that ends must not leave a stale count behind. */
+    v->pin_idle = 0;
     qpw_pin_sync(c, v);
     qpw_voice_unrun_enable(v, enable);
     if (v->stream) {
@@ -1438,14 +1453,16 @@ qpw_pin_is_source(const char *class)
 
 /*
  * The pinned capture's stream against the source the registry last reported,
- * on the thread loop and under its lock, driven by the voice's own calls
- * (qpw_streaming, qpw_voice_set_enabled) -- never from a registry callback,
- * which would walk the voices without serialising with QEMU's thread. It makes
- * the stream when the source is present and there is none (or it has died),
- * drops it when the source is gone, and leaves the voice recording silence
- * (qpw_voice_unrun) meanwhile. A remake is throttled to once a second, as the
- * reconnect is. A voice not reading (a paused VM) does not call in, so a source
- * that returns while paused is taken up at the next read, not before.
+ * on the thread loop and under its lock. Called by the voice's own calls
+ * (qpw_streaming, qpw_voice_set_enabled) and by the main-loop timer the
+ * registry callbacks arm -- never from a registry callback itself, which would
+ * walk the voices without serialising with QEMU's thread. It makes the stream
+ * when the source is present and there is none (or it has died, or it sat
+ * unlinked past the grace), drops it when the source is gone, and leaves the
+ * voice recording silence (qpw_voice_unrun) meanwhile. A remake is throttled to
+ * once a second, as the reconnect is. The timer, armed when a source comes or
+ * goes, drives this even for a voice that is not reading, so a source that
+ * returns while the guest is quiet is taken up within about a second.
  */
 static void
 qpw_pin_sync(AudioPw *c, PWVoice *v)
@@ -1473,21 +1490,37 @@ qpw_pin_sync(AudioPw *c, PWVoice *v)
         bool enabled = container_of(v, PWVoiceIn, v)->hw.enabled;
         st = pw_stream_get_state(v->stream, NULL);
         if (st == PW_STREAM_STATE_STREAMING) {
+            v->pin_idle = 0;
             return;
         }
         if (st != PW_STREAM_STATE_ERROR && st != PW_STREAM_STATE_UNCONNECTED) {
             /*
-             * PAUSED or CONNECTING: the stream is alive but has no link. A
-             * disabled voice's stream is PAUSED by right, so leave it. An
-             * enabled voice's stream that has sat unlinked for two seconds
-             * since it was made never got its link -- WirePlumber could not
-             * link the target when the source's global came (the replug race
-             * named below), and dont-reconnect keeps the stream from homing
-             * elsewhere, so it waits here forever. Drop it and make another,
-             * no more often than the once-a-second rate limit at the end.
+             * PAUSED or CONNECTING: the stream is alive but not streaming. A
+             * disabled voice's stream is PAUSED by right, so leave it (and stop
+             * counting). An enabled voice's stream that has stayed so for two
+             * seconds since it was FIRST SEEN this way never got its link --
+             * WirePlumber could not link the target when the source's global
+             * came (the replug race named below), and dont-reconnect keeps the
+             * stream from homing elsewhere, so it waits forever. Count from the
+             * first sight, not from when the stream was made: a stream made
+             * long ago and paused because nobody recorded is healthy, and a new
+             * recording must not take it for a stale one. Re-arm the timer so a
+             * guest that never reads is still looked at again a second on.
              */
-            if (!enabled ||
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - v->pin_tried <
+            if (!enabled) {
+                v->pin_idle = 0;
+                return;
+            }
+            if (v->pin_idle == 0) {
+                v->pin_idle = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                if (c->pin_timer) {
+                    timer_mod(c->pin_timer,
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                              NANOSECONDS_PER_SECOND);
+                }
+                return;
+            }
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - v->pin_idle <
                 2 * NANOSECONDS_PER_SECOND) {
                 return;
             }
@@ -1506,14 +1539,16 @@ qpw_pin_sync(AudioPw *c, PWVoice *v)
         NANOSECONDS_PER_SECOND) {
         return;
     }
+    v->pin_idle = 0;
     v->pin_tried = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     qpw_voice_reopen(c, v, container_of(v, PWVoiceIn, v)->hw.enabled);
 }
 
 /*
  * The pinned microphone's source appeared, or went, on the thread loop. These
- * only record what the registry says; qpw_pin_sync makes or drops the stream
- * on the voice's next call. A global of the pin's node.name that is a source
+ * only record what the registry says and arm the main-loop timer (timer_mod,
+ * safe from this thread); qpw_pin_sync, from the timer or the voice's next
+ * call, makes or drops the stream. A global of the pin's node.name that is a source
  * (not a sink or a monitor) holds the pin; a node of the pin's name whose class
  * is not a source is not a microphone and is passed over. While one source is
  * held, a second of the same name is passed over; it is not announced again, so
