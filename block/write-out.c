@@ -11,6 +11,7 @@
 #include "qemu/aio.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
+#include "block/block-io.h"
 #include "block/block_int.h"
 #include "block/write-out.h"
 #include "trace.h"
