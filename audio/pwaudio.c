@@ -1548,12 +1548,12 @@ qpw_pin_sync(AudioPw *c, PWVoice *v)
  * The pinned microphone's source appeared, or went, on the thread loop. These
  * only record what the registry says and arm the main-loop timer (timer_mod,
  * safe from this thread); qpw_pin_sync, from the timer or the voice's next
- * call, makes or drops the stream. A global of the pin's node.name that is a source
- * (not a sink or a monitor) holds the pin; a node of the pin's name whose class
- * is not a source is not a microphone and is passed over. While one source is
- * held, a second of the same name is passed over; it is not announced again, so
- * if the held one then goes the capture stays silent until a source of the name
- * is announced afresh -- silence, never the wrong device.
+ * call, makes or drops the stream. A global of the pin's node.name that is a
+ * source (not a sink or a monitor) holds the pin; a node of the pin's name
+ * whose class is not a source is not a microphone and is passed over. While one
+ * source is held, a second of the same name is passed over; it is not announced
+ * again, so if the held one then goes the capture stays silent until a source
+ * of the name is announced afresh -- silence, never the wrong device.
  */
 static void
 pin_on_global(void *data, uint32_t id, uint32_t permissions, const char *type,
