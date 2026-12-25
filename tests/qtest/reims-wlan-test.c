@@ -125,6 +125,17 @@ static void guest_close(Guest *g)
 #endif
 }
 
+/* The machine starts again; the device's registers are mapped anew. */
+static void guest_reset(Guest *g)
+{
+    qtest_system_reset(g->qts);
+    g_free(g->dev);
+    g->dev = qpci_device_find(g->bus, QPCI_DEVFN(0x1c, 0));
+    g_assert(g->dev);
+    qpci_device_enable(g->dev);
+    g->bar = qpci_iomap(g->dev, 0, NULL);
+}
+
 static bool running(Guest *g)
 {
     return qtest_qom_get_bool(g->qts, "/machine/peripheral/wlan", "running");
@@ -293,14 +304,10 @@ static void test_driver(void)
     set_reg(&g, RWL_REG_CONTROL, RWL_CONTROL_STOP);
     g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, RWL_DRIVER_SAME_TYPES);
 
-    qtest_system_reset(g.qts);
-    qpci_device_enable(g.dev);
-    g.bar = qpci_iomap(g.dev, 0, NULL);
+    guest_reset(&g);
     g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
     /* A second reset with no word between, and a word the host does not know. */
-    qtest_system_reset(g.qts);
-    qpci_device_enable(g.dev);
-    g.bar = qpci_iomap(g.dev, 0, NULL);
+    guest_reset(&g);
     g_assert_cmpint(reg(&g, RWL_REG_DRIVER), ==, 0);
     set_reg(&g, RWL_REG_DRIVER, 0xffffffff);
     g_assert_cmphex(reg(&g, RWL_REG_DRIVER), ==, 0xffffffff);
