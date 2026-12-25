@@ -132,10 +132,15 @@ static int coroutine_fn write_out_flush_file(WriteOut *w)
  * A round that was too short or too long moves the limit that had it start to
  * what the drive does in ROUND_LONG at its pace. It tells little of the other:
  * a few large writes that take long say nothing of many small ones.
+ *
+ * A round that was not alone may have been short because a flush of the
+ * guest's did its work: it raises no limit. It may still lower one, as a guest
+ * can flush all the time.
  */
-static void write_out_adapt(WriteOut *w, const uint64_t *behind, int64_t took)
+static void write_out_adapt(WriteOut *w, const uint64_t *behind, int64_t took,
+                            bool alone)
 {
-    if (took >= ROUND_SHORT && took <= ROUND_LONG) {
+    if ((took >= ROUND_SHORT || !alone) && took <= ROUND_LONG) {
         return;
     }
     for (int i = 0; i < WRITE_OUT__MAX; i++) {
@@ -156,6 +161,8 @@ static void coroutine_fn write_out_rounds(void *opaque)
     WriteOut *w = opaque;
     BlockDriverState *bs = w->bs;
     uint64_t behind[WRITE_OUT__MAX];
+    uint64_t flushed;
+    bool alone;
     int64_t took;
     int ret;
 
@@ -164,6 +171,8 @@ static void coroutine_fn write_out_rounds(void *opaque)
         for (int i = 0; i < WRITE_OUT__MAX; i++) {
             behind[i] = write_out_behind(&w->count[i]);
         }
+        alone = !w->flushing;
+        flushed = w->flushed;
         qemu_mutex_unlock(&w->lock);
 
         took = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -174,7 +183,8 @@ static void coroutine_fn write_out_rounds(void *opaque)
         if (ret < 0) {
             w->error = ret;
         } else {
-            write_out_adapt(w, behind, took);
+            alone = alone && !w->flushing && flushed == w->flushed;
+            write_out_adapt(w, behind, took, alone);
         }
         trace_write_out_round(bs, behind[WRITE_OUT_BYTES],
                               behind[WRITE_OUT_SEEKS], took / SCALE_US, ret,
@@ -240,6 +250,14 @@ int coroutine_fn write_out_flush(WriteOut *w)
     WITH_QEMU_LOCK_GUARD(&w->lock) {
         ret = w->error;
         w->error = 0;
+        w->flushing++;
     }
-    return ret < 0 ? ret : write_out_flush_file(w);
+    if (ret == 0) {
+        ret = write_out_flush_file(w);
+    }
+    WITH_QEMU_LOCK_GUARD(&w->lock) {
+        w->flushing--;
+        w->flushed++;
+    }
+    return ret;
 }

@@ -265,6 +265,56 @@ static void test_fast_one(void)
     blk_unref(blk);
 }
 
+static void coroutine_fn flush_entry(void *opaque)
+{
+    Writer *w = opaque;
+
+    g_assert_cmpint(blk_co_flush(w->blk), ==, 0);
+    w->writers--;
+}
+
+/*
+ * A round beside a flush of the guest's can end at once as that does its work.
+ * This says nothing of the drive: the limit does not grow. One that takes long
+ * lowers it all the same, or a guest that flushes all the time would have the
+ * limit stay too high.
+ */
+static void test_beside_flush(void)
+{
+    static const struct {
+        int64_t round_ns;
+        uint64_t least, most;
+    } cases[] = {
+        { 0, 64 * MiB, 64 * MiB },
+        { 2100 * MS, 4 * MiB, 24 * MiB },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        BDRVTestState *s;
+        BlockBackend *blk = test_open(0, cases[i].round_ns + 600 * MS, &s);
+        WriteOutCount *bytes = &s->write_out.count[WRITE_OUT_BYTES];
+        Writer w = { .blk = blk, .writers = 1 };
+
+        write_all(blk, 1 * MiB, 1 * MiB, 16);
+        aio_co_enter(qemu_get_aio_context(),
+                     qemu_coroutine_create(flush_entry, &w));
+        g_assert_cmpint(s->write_out.flushing, ==, 1);
+
+        s->flush_ns = cases[i].round_ns;
+        write_all(blk, 1 * MiB, 1 * MiB, 16);
+        while (s->write_out.running) {
+            aio_poll(qemu_get_aio_context(), true);
+        }
+        g_assert_cmpint(s->flushes, ==, 1);
+        g_assert_cmpint(s->write_out.flushing, ==, 1);
+        g_assert_cmpuint(bytes->limit, >=, cases[i].least);
+        g_assert_cmpuint(bytes->limit, <=, cases[i].most);
+
+        writers_wait(&w);
+        blk_unref(blk);
+    }
+}
+
 /* The host tells of a failed write once, to a round: the next flush has it. */
 static void test_error(void)
 {
@@ -339,6 +389,7 @@ int main(int argc, char **argv)
     g_test_add_func("/write-out/slow", test_slow);
     g_test_add_func("/write-out/fast", test_fast);
     g_test_add_func("/write-out/fast-one", test_fast_one);
+    g_test_add_func("/write-out/beside-flush", test_beside_flush);
     g_test_add_func("/write-out/error", test_error);
     g_test_add_func("/write-out/drain", test_drain);
     g_test_add_data_func("/write-out/unsafe", GINT_TO_POINTER(BDRV_O_NO_FLUSH),

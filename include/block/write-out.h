@@ -43,6 +43,8 @@ typedef struct WriteOut {
     CoQueue held;       /* the guest's writes that wait for a round */
     WriteOutCount count[WRITE_OUT__MAX];
     uint64_t last;      /* where the last write that ended was */
+    unsigned flushing;  /* flushes of the guest's that run */
+    uint64_t flushed;   /* those that ended */
     int error;          /* a round's -errno that no flush has told of */
     bool running;       /* the rounds' coroutine is there */
 } WriteOut;
