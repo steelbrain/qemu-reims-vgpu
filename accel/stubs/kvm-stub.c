@@ -139,6 +139,15 @@ bool kvm_hwpoisoned_mem(void)
     return false;
 }
 
+bool kvm_map_ahead(void *host, uint64_t gpa, uint64_t size)
+{
+    return false;
+}
+
+void kvm_unmap_ahead(uint64_t gpa, uint64_t size)
+{
+}
+
 bool kvm_unmap_before_del(uint64_t gpa, uint64_t size)
 {
     return false;

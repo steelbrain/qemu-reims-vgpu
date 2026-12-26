@@ -1533,10 +1533,10 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  * maps, TCG's and a device's DMA (memory_access_is_direct) take it as any.
  *
  * The library asks on its threads (pool_add, pool_remove); the asks are queued
- * and carried out on the main loop, under the BQL, in order. Under WHPX the
- * add's hypervisor map runs on the asking thread first, outside the BQL
- * (whpx_map_ahead), and so does a removal's unmap (whpx_unmap_before_del);
- * under KVM, a removal's slot delete (kvm_unmap_before_del). The order is
+ * and carried out on the main loop, under the BQL, in order. The hypervisor's
+ * part runs on the asking thread first, outside the BQL: an add's map
+ * (whpx_map_ahead, or KVM's slot, kvm_map_ahead) and a removal's unmap
+ * (whpx_unmap_before_del, kvm_unmap_before_del). The order is
  * reims-pool-asks.h's.
  *
  * A piece leaves the guest's address space at its removal, under the BQL, but
@@ -1547,9 +1547,8 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  *
  * Under KVM and WHPX, each piece is populated once its add is answered
  * (reims-graphics-pci-prefault.h), so the guest's first touch of it takes
- * no fault; the piece's removal stops its populate, and under KVM each run
- * of adds or removals, and each removal's slot delete ahead, pauses the
- * populate for its slot change.
+ * no fault; the piece's removal stops its populate, and under KVM each slot
+ * change pauses the populate, on the thread that makes the change.
  */
 
 #define TYPE_REIMS_GRAPHICS_POOL_PIECE "reims-graphics-pool-piece"
@@ -1645,7 +1644,11 @@ static bool reims_graphics_pool_free(ReimsGraphicsPCIState *s, hwaddr gpa,
 /* Undoes reims_graphics_pool_map_ahead of a piece that was never added. */
 static void reims_graphics_pool_undo_map(void *opaque, const ReimsPoolAsk *ask)
 {
-    whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+    if (whpx_enabled()) {
+        whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+    } else if (kvm_enabled()) {
+        kvm_unmap_ahead(ask->gpa, ask->size);
+    }
 }
 
 /*
@@ -1722,13 +1725,17 @@ static bool reims_graphics_pool_remove(ReimsGraphicsPCIState *s,
 }
 
 /*
- * The hypervisor's map of an add's piece, on the library's thread: WHPX
- * takes it there, KVM and the rest leave it to the transaction.
+ * The hypervisor's map of an add's piece, on the library's thread: the map
+ * under WHPX, or KVM's slot. KVM's change of a slot waits for each vCPU in a
+ * fault, and a fault on the GPU's memory for as long as its driver allocates.
  */
 static bool reims_graphics_pool_map_ahead(void *opaque,
                                           const ReimsPoolAsk *ask)
 {
-    return whpx_enabled() && whpx_map_ahead(ask->host, ask->gpa, ask->size);
+    if (whpx_enabled()) {
+        return whpx_map_ahead(ask->host, ask->gpa, ask->size);
+    }
+    return kvm_enabled() && kvm_map_ahead(ask->host, ask->gpa, ask->size);
 }
 
 /*

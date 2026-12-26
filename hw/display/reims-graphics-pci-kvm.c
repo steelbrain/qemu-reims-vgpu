@@ -85,11 +85,12 @@ bool reims_graphics_kvm_disable_slot_zap_all(void)
 
 /*
  * The time a call runs before the thread is signalled, which ends it with
- * its progress (-EINTR where it made none). A call retries a page with no
+ * its progress (-EINTR where it made none), once the page fault it is in ends,
+ * which no signal cuts short. A call retries a page with no
  * reload of its vCPU's MMU for as long as the VM's TDP root is obsolete,
  * until a signal (arch/x86/kvm/mmu/mmu.c:5063-5072, 4817-4843 in Linux
- * 7.3.3), holding KVM's SRCU, which every slot change then waits for under
- * the BQL. Roots go obsolete at a slot's delete where KVM zaps every slot
+ * 7.3.3), holding KVM's SRCU, which every slot change then waits for. Roots
+ * go obsolete at a slot's delete where KVM zaps every slot
  * (KVM_X86_QUIRK_SLOT_ZAP_ALL on, KVM's default, which the device turns off
  * where KVM has it; mmu.c:7629-7650), at an MMIO generation wrap after many
  * slot changes (mmu.c:7653-7678), or when nx_huge_pages is switched

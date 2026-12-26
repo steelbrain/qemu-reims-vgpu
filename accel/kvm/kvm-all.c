@@ -286,7 +286,7 @@ static KVMSlot *kvm_get_free_slot(KVMMemoryListener *kml)
     int i;
 
     for (i = 0; i < kml->nr_slots_allocated; i++) {
-        if (kml->slots[i].memory_size == 0) {
+        if (kml->slots[i].memory_size == 0 && !kml->slots[i].changing) {
             return &kml->slots[i];
         }
     }
@@ -1734,6 +1734,20 @@ static void kvm_set_phys_mem(KVMMemoryListener *kml,
     /* register the new slot */
     do {
         slot_size = MIN(kvm_max_slot_size, size);
+        mem = kvm_lookup_matching_slot(kml, start_addr, slot_size);
+        if (mem && mem->ahead) {
+            /* KVM has it (kvm_map_ahead), but for a dirty log asked since. */
+            assert(mem->ram == ram);
+            mem->ahead = false;
+            mem->ram_start_offset = ram_start_offset;
+            err = kvm_slot_update_flags(kml, mem, mr);
+            if (err) {
+                fprintf(stderr, "%s: error updating slot: %s\n", __func__,
+                        strerror(-err));
+                abort();
+            }
+            goto next;
+        }
         mem = kvm_alloc_slot(kml);
         mem->as_id = kml->as_id;
         mem->memory_size = slot_size;
@@ -1762,11 +1776,12 @@ static void kvm_set_phys_mem(KVMMemoryListener *kml,
             }
         }
 
+        kml->nr_slots_used++;
+next:
         start_addr += slot_size;
         ram_start_offset += slot_size;
         ram += slot_size;
         size -= slot_size;
-        kml->nr_slots_used++;
     } while (size);
 }
 
@@ -1972,13 +1987,125 @@ static void kvm_region_commit(MemoryListener *listener)
     kvm_slots_unlock();
 }
 
+/*
+ * Has KVM take @slot, a copy of the slot of @kml that is marked as changing, on
+ * any thread. A change waits for each vCPU in a fault (KVM's SRCU), as long as
+ * that fault takes, so slots_lock, which a memory transaction under the BQL
+ * takes, is not held over it.
+ */
+static int kvm_change_slot_unlocked(KVMMemoryListener *kml, KVMSlot *slot,
+                                    bool new)
+{
+    int err;
+
+    kvm_slots_unlock();
+    err = kvm_set_user_memory_region(kml, slot, new);
+    kvm_slots_lock();
+    return err;
+}
+
+/* Called with slots_lock held, which it lets go for the change */
+static void kvm_delete_slot_unlocked(KVMMemoryListener *kml, KVMSlot *mem)
+{
+    int i = mem->slot, err;
+    KVMSlot slot;
+
+    g_free(mem->dirty_bmap);
+    mem->dirty_bmap = NULL;
+    mem->memory_size = 0;
+    mem->flags = 0;
+    mem->ahead = false;
+    mem->changing = true;
+    slot = *mem;
+    err = kvm_change_slot_unlocked(kml, &slot, false);
+    if (err) {
+        fprintf(stderr, "%s: error unregistering slot: %s\n",
+                __func__, strerror(-err));
+        abort();
+    }
+    /* The slots may have moved meanwhile (kvm_slots_grow). */
+    kml->slots[i].old_flags = slot.old_flags;
+    kml->slots[i].changing = false;
+    kml->nr_slots_used--;
+}
+
+bool kvm_map_ahead(void *host, uint64_t gpa, uint64_t size)
+{
+    KVMState *s = kvm_state;
+    KVMMemoryListener *kml;
+    KVMSlot *mem, slot;
+    bool done = false;
+    int i, err = 0;
+
+    if (!s || !size || size > kvm_max_slot_size ||
+        !QEMU_IS_ALIGNED(gpa | size | (uintptr_t)host,
+                         qemu_real_host_page_size())) {
+        return false;
+    }
+    kvm_slots_lock();
+    for (i = 0; i < s->nr_as && !err; i++) {
+        kml = s->as[i].ml;
+        if (!kml) {
+            continue;
+        }
+        mem = kvm_get_free_slot(kml);
+        if (!mem) {
+            err = -ENOSPC;
+            break;
+        }
+        slot = (KVMSlot) {
+            .start_addr = gpa,
+            .memory_size = size,
+            .ram = host,
+            .slot = mem->slot,
+            .as_id = kml->as_id,
+            .guest_memfd = -1,
+            .ahead = true,
+        };
+        mem->changing = true;
+        kml->nr_slots_used++;
+        err = kvm_change_slot_unlocked(kml, &slot, true);
+        if (err) {
+            kml->slots[slot.slot].changing = false;
+            kml->nr_slots_used--;
+        } else {
+            kml->slots[slot.slot] = slot;
+            done = true;
+        }
+    }
+    kvm_slots_unlock();
+    if (err) {
+        kvm_unmap_ahead(gpa, size);
+        return false;
+    }
+    return done;
+}
+
+void kvm_unmap_ahead(uint64_t gpa, uint64_t size)
+{
+    KVMState *s = kvm_state;
+    KVMMemoryListener *kml;
+    KVMSlot *mem;
+    int i;
+
+    kvm_slots_lock();
+    for (i = 0; i < s->nr_as; i++) {
+        kml = s->as[i].ml;
+        mem = kml ? kvm_lookup_matching_slot(kml, gpa, size) : NULL;
+        if (mem && mem->ahead) {
+            kvm_delete_slot_unlocked(kml, mem);
+        }
+    }
+    kvm_slots_unlock();
+}
+
 bool kvm_unmap_before_del(uint64_t gpa, uint64_t size)
 {
     KVMState *s = kvm_state;
     KVMMemoryListener *kml;
     KVMSlot *mem;
     bool done = false;
-    int i, err;
+    int i;
 
     if (!s || size > kvm_max_slot_size) {
         return false;
@@ -1987,22 +2114,15 @@ bool kvm_unmap_before_del(uint64_t gpa, uint64_t size)
     for (i = 0; i < s->nr_as; i++) {
         kml = s->as[i].ml;
         mem = kml ? kvm_lookup_matching_slot(kml, gpa, size) : NULL;
-        /* A dirty log, which the removal syncs first, stays the removal's. */
-        if (!mem || (mem->flags & KVM_MEM_LOG_DIRTY_PAGES) ||
+        /*
+         * Left to the removal: a slot whose add is still to come, and one
+         * with a dirty log, which the removal syncs first.
+         */
+        if (!mem || mem->ahead || (mem->flags & KVM_MEM_LOG_DIRTY_PAGES) ||
             mem->guest_memfd >= 0) {
             continue;
         }
-        g_free(mem->dirty_bmap);
-        mem->dirty_bmap = NULL;
-        mem->memory_size = 0;
-        mem->flags = 0;
-        err = kvm_set_user_memory_region(kml, mem, false);
-        if (err) {
-            fprintf(stderr, "%s: error unregistering slot: %s\n",
-                    __func__, strerror(-err));
-            abort();
-        }
-        kml->nr_slots_used--;
+        kvm_delete_slot_unlocked(kml, mem);
         done = true;
     }
     kvm_slots_unlock();

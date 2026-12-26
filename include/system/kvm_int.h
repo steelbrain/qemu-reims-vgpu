@@ -36,6 +36,14 @@ typedef struct KVMSlot
     ram_addr_t ram_start_offset;
     int guest_memfd;
     hwaddr guest_memfd_offset;
+    /*
+     * A thread without the BQL changes the slot in KVM, with slots_lock let go
+     * (kvm_map_ahead, kvm_unmap_before_del). Meanwhile memory_size is 0, so
+     * nobody finds the slot, and nobody else takes it.
+     */
+    bool changing;
+    /* Made by kvm_map_ahead: the add of its RAM region is still to come. */
+    bool ahead;
 } KVMSlot;
 
 typedef struct KVMMemoryUpdate {

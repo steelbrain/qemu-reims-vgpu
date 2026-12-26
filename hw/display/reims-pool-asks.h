@@ -13,7 +13,11 @@
  * run is answered once that transaction has committed.
  *
  * A hypervisor's change to its map waits for the pre-fault's call in flight
- * (reims-graphics-pci-prefault.h), so the pre-fault stands still over each.
+ * (reims-graphics-pci-prefault.h), so the pre-fault stands still over each. The
+ * call can wait long for the host's memory, in a fault that no signal ends
+ * (measured: 119 ms), so the library's thread waits for it, not the main loop:
+ * a run whose asks are all done ahead changes nothing in the hypervisor, and
+ * pauses nothing.
  */
 
 #ifndef HW_DISPLAY_REIMS_POOL_ASKS_H
@@ -152,16 +156,18 @@ static inline void reims_pool_asks_run(ReimsPoolAsks *asks)
     ReimsPoolAsk *ask;
     int64_t t0, held;
     unsigned n;
-    bool add, paused;
+    bool add, paused, ahead;
 
     for (;;) {
         n = 0;
+        ahead = true;
         WITH_QEMU_LOCK_GUARD(&asks->lock) {
             ask = QSIMPLEQ_FIRST(&asks->queue);
             add = ask && ask->add;
             while (ask && ask->add == add) {
                 QSIMPLEQ_REMOVE_HEAD(&asks->queue, next);
                 QSIMPLEQ_INSERT_TAIL(&run, ask, next);
+                ahead &= ask->ahead;
                 n++;
                 ask = QSIMPLEQ_FIRST(&asks->queue);
             }
@@ -170,7 +176,7 @@ static inline void reims_pool_asks_run(ReimsPoolAsks *asks)
             return;
         }
         t0 = get_clock();
-        paused = ops->pause(asks->opaque);
+        paused = !ahead && ops->pause(asks->opaque);
         ops->begin(asks->opaque);
         QSIMPLEQ_FOREACH(ask, &run, next) {
             ask->done = ops->carry_out(asks->opaque, ask);

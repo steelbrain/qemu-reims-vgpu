@@ -13,19 +13,20 @@
  * The thread takes the pieces lowest address first, each in 2 MiB slices,
  * one call a slice, and stops a piece between slices at its removal. Each
  * call holds what a slot change waits for (KVM's SRCU, WHPX's partition
- * map), so a slice bounds that wait. The accelerator's part, the call, is a
- * ReimsGraphicsPrefaultOps: KVM's KVM_PRE_FAULT_MEMORY on a vCPU of the
+ * map), so a slice bounds that wait, but for a fault that waits: a fault on
+ * the GPU's memory waits while its driver allocates, which held a call for
+ * 119 ms as the host compacted its memory. The accelerator's part, the call,
+ * is a ReimsGraphicsPrefaultOps: KVM's KVM_PRE_FAULT_MEMORY on a vCPU of the
  * thread's own that never runs (reims-graphics-pci-kvm.c), or WHPX's
  * WHvAdviseGpaRange populate (whpx_populate).
  *
- * On KVM a pool piece's add changes a slot under the BQL, and its removal
- * deletes its slot on the library's thread first (kvm_unmap_before_del),
- * neither of which must wait for a call: each pauses the populate first,
- * which signals the call in flight to end it at once, and resumes it once
- * its slot change is done. On WHPX the device maps and unmaps its pieces
- * outside the BQL (whpx_map_ahead, whpx_unmap_before_del), and a map or
- * unmap under the BQL waits for at most the slice in flight: the populate
- * takes no pause there.
+ * A pool piece's map and unmap run on the library's thread, outside the BQL:
+ * on KVM its slot's making and delete (kvm_map_ahead, kvm_unmap_before_del),
+ * on WHPX its map and unmap (whpx_map_ahead, whpx_unmap_before_del). On KVM
+ * each pauses the populate first, so that no further call starts: the pause
+ * signals the call in flight, which ends once the fault it is in does, and the
+ * slot change waits for no more than that. On WHPX a map or unmap waits for the
+ * slice in flight, and the populate takes no pause.
  *
  * On WHPX the thread also takes the guest's own RAM, slice by slice, while no
  * piece of the pool is queued (reims-ram-prefault.h says how much, and what
@@ -57,9 +58,9 @@ typedef struct ReimsGraphicsPrefaultOps {
     int64_t (*populate)(hwaddr gpa, uint64_t size, bool *cut);
     /*
      * Any thread: signals the populate thread, so that the call it is in
-     * ends with what it has done (-EINTR where it did nothing). NULL where
-     * a slot change under the BQL waits for at most the slice in flight: a
-     * pause and its resume then do nothing.
+     * ends after the page it is at, with what it has done (-EINTR where it did
+     * nothing). NULL where a slot change waits for at most the slice in
+     * flight: a pause and its resume then do nothing.
      */
     void (*kick)(void);
     /*
@@ -95,8 +96,9 @@ void reims_graphics_prefault_stop(ReimsGraphicsPrefault *pf, hwaddr gpa,
 
 /*
  * Any thread, before a slot change: no call starts until the matching
- * resume, and the call in flight is ended; returns once none is. Pauses
- * nest.
+ * resume, and the call in flight is signalled; returns once none is. A call
+ * in a fault that waits ends no sooner than the fault, so the BQL's holder
+ * avoids it (reims-pool-asks.h). Pauses nest.
  */
 void reims_graphics_prefault_pause(ReimsGraphicsPrefault *pf);
 void reims_graphics_prefault_resume(ReimsGraphicsPrefault *pf);

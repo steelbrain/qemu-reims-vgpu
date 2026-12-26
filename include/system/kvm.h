@@ -228,6 +228,26 @@ void kvm_irqchip_change_notify(void);
 void kvm_tsc_put_add_notifier(Notifier *n);
 
 /*
+ * Makes the KVM slots of @size bytes of host memory at @host in the guest at
+ * @gpa, in each address space, on any thread, without the BQL, ahead of the
+ * add of the RAM region that holds exactly that memory there: the listener's
+ * add of that section then finds the slot and makes none. The change waits for
+ * each vCPU in a fault, which can take as long as the host takes for the page
+ * (measured: 107 ms, behind a GPU driver's allocation), and that wait is then
+ * not spent under the BQL, nor under the lock of the slots. The range must
+ * hold nothing in the guest's address space until that add, and the memory is
+ * read and written, with no dirty log. False, with nothing made, where KVM
+ * refused it or has no slot left; the add then makes it as usual.
+ */
+bool kvm_map_ahead(void *host, uint64_t gpa, uint64_t size);
+
+/*
+ * Undoes a kvm_map_ahead of exactly @gpa and @size whose region was never
+ * added; nothing where the add took it.
+ */
+void kvm_unmap_ahead(uint64_t gpa, uint64_t size);
+
+/*
  * Deletes the KVM slots of exactly [@gpa, @gpa + @size), in each address
  * space that holds one, on any thread, without the BQL, ahead of the removal
  * of the RAM region that made them: the listener's removal of that section
@@ -236,9 +256,9 @@ void kvm_tsc_put_add_notifier(Notifier *n);
  * against about 1 ms for the whole removal of an untouched one), is not
  * spent under the BQL. Until the removal a guest access there exits, and
  * QEMU carries it out on the region's memory. False, with nothing deleted,
- * where no address space holds such a slot (the region's add is still to
- * come, or was never made); a slot with a dirty log or guest_memfd is left
- * to the removal.
+ * where no address space holds such a slot, or the region's add is still to
+ * come (kvm_map_ahead); a slot with a dirty log or guest_memfd is left to the
+ * removal. The lock of the slots is not held over the delete either.
  */
 bool kvm_unmap_before_del(uint64_t gpa, uint64_t size);
 

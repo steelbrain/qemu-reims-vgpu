@@ -168,6 +168,45 @@ static void test_left_to_the_run(void)
     pool_end(&pool);
 }
 
+/*
+ * What the hypervisor took on the library's thread leaves the main loop
+ * nothing to wait for: it pauses no pre-fault, whose call in flight can take
+ * a tenth of a second to end, with the BQL held. Before the main loop's turn,
+ * no ask is answered: the guest has no word of a piece until its address space
+ * has it.
+ */
+static void test_ahead(void)
+{
+    Pool pool;
+
+    pool_init(&pool);
+    ask(&pool, true, 1);
+    ask(&pool, true, 2);
+    ask(&pool, false, 1);
+    assert_steps(&pool, "pause map1 resume pause map2 resume "
+                 "pause unmap1 resume");
+    run(&pool);
+    assert_steps(&pool, "BEGIN ADD1 ADD2 COMMIT ANSWER1 ANSWER2 "
+                 "BEGIN REMOVE1 COMMIT ANSWER1");
+    pool_end(&pool);
+}
+
+/* One ask the hypervisor refused ahead: its run changes it, and pauses. */
+static void test_one_left(void)
+{
+    Pool pool;
+
+    pool_init(&pool);
+    ask(&pool, true, 1);
+    pool.refuse = true;
+    ask(&pool, true, 2);
+    g_string_truncate(pool.steps, 0);
+    run(&pool);
+    assert_steps(&pool, "PAUSE BEGIN ADD1 ADD2 COMMIT RESUME "
+                 "ANSWER1 ANSWER2");
+    pool_end(&pool);
+}
+
 /* With no pre-fault, as under TCG, nothing is resumed. */
 static void test_no_prefault(void)
 {
@@ -208,6 +247,8 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/reims-pool-asks/left-to-the-run", test_left_to_the_run);
+    g_test_add_func("/reims-pool-asks/ahead", test_ahead);
+    g_test_add_func("/reims-pool-asks/one-left", test_one_left);
     g_test_add_func("/reims-pool-asks/no-prefault", test_no_prefault);
     g_test_add_func("/reims-pool-asks/close", test_close);
     return g_test_run();
