@@ -95,6 +95,7 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['virtio-pci-caps-test'] : []) +       \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
+  (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \
