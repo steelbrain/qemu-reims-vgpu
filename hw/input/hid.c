@@ -79,10 +79,21 @@ bool hid_has_events(HIDState *hs)
            (hs->kind == HID_KEYBOARD && hs->kbd.lost);
 }
 
+/*
+ * The guest set an idle rate, and nothing changed for that long: the report
+ * is due once more.
+ *
+ * A keyboard's repeats at that rate while a key is down.  With none down it
+ * repeats once, and is then silent until something changes: macOS sets a rate,
+ * and a guest left alone took 40 reports a second that nothing is pressed.
+ */
 static void hid_idle_timer(void *opaque)
 {
     HIDState *hs = opaque;
 
+    if (hs->kind == HID_KEYBOARD && hs->kbd.quiet) {
+        return;
+    }
     hs->idle_pending = true;
     hs->event(hs);
 }
@@ -97,6 +108,9 @@ static void hid_del_idle_timer(HIDState *hs)
 
 void hid_set_next_idle(HIDState *hs)
 {
+    if (hs->kind == HID_KEYBOARD) {
+        hs->kbd.quiet = false;
+    }
     if (hs->idle) {
         uint64_t expire_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                NANOSECONDS_PER_SECOND * hs->idle * 4 / 1000;
@@ -513,6 +527,8 @@ static void hid_keyboard_catch_up(HIDState *hs)
 
 int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
 {
+    bool repeat = hs->idle_pending && !hs->n && !hs->kbd.lost;
+
     hs->idle_pending = false;
 
     if (len < 2) {
@@ -527,6 +543,7 @@ int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
 
     buf[0] = hs->kbd.modifiers & 0xff;
     buf[1] = 0;
+    hs->kbd.quiet = repeat && !buf[0] && !hs->kbd.keys;
     if (hs->kbd.keys > 6) {
         memset(buf + 2, HID_USAGE_ERROR_ROLLOVER, MIN(8, len) - 2);
     } else {
@@ -570,6 +587,7 @@ void hid_reset(HIDState *hs)
         hs->kbd.keys = 0;
         hs->kbd.modifiers = 0;
         hs->kbd.lost = false;
+        hs->kbd.quiet = false;
         break;
     case HID_MOUSE:
     case HID_TABLET:

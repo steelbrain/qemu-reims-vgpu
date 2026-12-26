@@ -7,8 +7,23 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "qemu/timer.h"
 #include "hw/input/hid.h"
 #include "migration/vmstate.h"
+#include "system/cpu-timers.h"
+
+/* The guest's clock, which a test moves on. */
+static int64_t now;
+
+int64_t cpus_get_virtual_clock(void)
+{
+    return now;
+}
+
+void cpus_set_virtual_clock(int64_t new_time)
+{
+    now = new_time;
+}
 
 static const QemuInputHandler *handler;
 
@@ -172,13 +187,146 @@ static void test_a_load_lifts_the_keys_of_the_save(void)
     assert_nothing_down(report);
 }
 
+/* The guest reads one report, as usb-kbd gives it. */
+static void read_one(HIDState *hs, uint8_t report[8])
+{
+    g_assert_true(hid_has_events(hs));
+    hid_set_next_idle(hs);
+    g_assert_cmpint(hid_keyboard_poll(hs, report, 8), ==, 8);
+}
+
+/* Nothing changes for longer than the idle rate. */
+static void idle(HIDState *hs)
+{
+    now += (hs->idle * 4 + 1) * SCALE_MS;
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+}
+
+/* The guest is told once that no key is down, and then no more. */
+static void assert_told_once(HIDState *hs)
+{
+    uint8_t report[8];
+
+    idle(hs);
+    read_one(hs, report);
+    assert_nothing_down(report);
+    for (int i = 0; i < 3; i++) {
+        idle(hs);
+        g_assert_false(hid_has_events(hs));
+    }
+}
+
+/* A keyboard whose guest sets an idle rate of 24 ms, as macOS does. */
+static HIDState *idle_keyboard(void)
+{
+    HIDState *hs = keyboard();
+
+    hs->idle = 6;
+    hid_set_next_idle(hs);
+    return hs;
+}
+
+static void test_an_idle_keyboard_falls_silent(void)
+{
+    HIDState *hs = idle_keyboard();
+    uint8_t report[8];
+
+    assert_told_once(hs);
+    /* The guest sets a rate again, and resets the keyboard. */
+    hid_set_next_idle(hs);
+    assert_told_once(hs);
+    hid_reset(hs);
+    g_assert_cmpuint(hs->idle, ==, 0);
+    idle(hs);
+    g_assert_false(hid_has_events(hs));
+    hs->idle = 6;
+    hid_set_next_idle(hs);
+    assert_told_once(hs);
+    /* Its VM is loaded. */
+    g_assert_cmpint(vmstate_hid_keyboard_device.post_load(hs, 1), ==, 0);
+    read_one(hs, report);
+    assert_nothing_down(report);
+    assert_told_once(hs);
+    hid_free(hs);
+    g_free(hs);
+}
+
+/* A report comes again and again while a key or a modifier is down. */
+static void test_a_held_key_repeats(void)
+{
+    static const uint8_t keys[] = { 0x04, 0xe1 };
+    static const uint8_t held[][8] = { { 0, 0, 0x04 }, { 0x02 } };
+    HIDState *hs = idle_keyboard();
+    uint8_t report[8];
+
+    assert_told_once(hs);
+    for (int k = 0; k < ARRAY_SIZE(keys); k++) {
+        key(hs, keys[k], true);
+        for (int i = 0; i < 4; i++) {
+            read_one(hs, report);
+            g_assert_cmpmem(report, 8, held[k], 8);
+            g_assert_false(hid_has_events(hs));
+            idle(hs);
+        }
+        read_one(hs, report);
+        /* Let go between two repeats, it is told at once. */
+        key(hs, keys[k], false);
+        read_one(hs, report);
+        assert_nothing_down(report);
+        assert_told_once(hs);
+    }
+    hid_free(hs);
+    g_free(hs);
+}
+
+/* What happens while the guest doesn't read is there when it does. */
+static void test_a_silent_keyboard_forgets_nothing(void)
+{
+    static const uint8_t a[8] = { 0, 0, 0x04 };
+    HIDState *hs = idle_keyboard();
+    uint8_t report[8];
+
+    assert_told_once(hs);
+    /* Down and up between two reads, and then a long time without one. */
+    key(hs, 0x04, true);
+    key(hs, 0x04, false);
+    idle(hs);
+    idle(hs);
+    read_one(hs, report);
+    g_assert_cmpmem(report, 8, a, 8);
+    read_one(hs, report);
+    assert_nothing_down(report);
+    assert_told_once(hs);
+    /* Let go with the queue full. */
+    key(hs, 0x04, true);
+    read_one(hs, report);
+    fill(hs);
+    key(hs, 0x04, false);
+    g_assert_true(hs->kbd.lost);
+    idle(hs);
+    while (hs->n || hs->kbd.lost) {
+        read_one(hs, report);
+    }
+    assert_nothing_down(report);
+    assert_told_once(hs);
+    hid_free(hs);
+    g_free(hs);
+}
+
 int main(int argc, char **argv)
 {
+    qemu_init_clocks(NULL);
+    /* It runs while a VM does. */
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/hid-keyboard/keys", test_each_key_arrives_as_itself);
     g_test_add_func("/hid-keyboard/full-queue",
                     test_a_full_queue_leaves_no_key_down);
     g_test_add_func("/hid-keyboard/load",
                     test_a_load_lifts_the_keys_of_the_save);
+    g_test_add_func("/hid-keyboard/idle", test_an_idle_keyboard_falls_silent);
+    g_test_add_func("/hid-keyboard/held", test_a_held_key_repeats);
+    g_test_add_func("/hid-keyboard/idle-unread",
+                    test_a_silent_keyboard_forgets_nothing);
     return g_test_run();
 }

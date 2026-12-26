@@ -35,6 +35,11 @@ typedef struct HIDKeyboardState {
     DECLARE_BITMAP(down, 256);
     /* The guest is owed them: keys went up or down that it was not told of */
     bool lost;
+    /*
+     * The guest was told twice that no key is down.  Not migrated: a loaded VM
+     * is told once more.
+     */
+    bool quiet;
 } HIDKeyboardState;
 
 struct HIDState {
