@@ -1154,6 +1154,22 @@ int qemu_main_loop(void)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     }
 #endif
+#ifdef CONFIG_WIN32
+    /*
+     * reims-vgpu: Windows leaves a thread that woke behind the running ones
+     * of its priority for as long as their turn lasts, up to 50 ms beside
+     * threads that work in bursts on every processor, and the audio timer,
+     * due every 10 ms, and the devices' callbacks run here. One step up, the
+     * main loop runs as it wakes. It asks once the machine is made; the
+     * threads QEMU makes start at the normal priority whatever their
+     * creator's.
+     */
+    if (GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_ABOVE_NORMAL &&
+        !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        warn_report("Windows refused the main loop a higher priority "
+                    "(error %lu)", (unsigned long)GetLastError());
+    }
+#endif
 
     while (!main_loop_should_exit(&status)) {
         main_loop_wait(false);
