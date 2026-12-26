@@ -633,9 +633,11 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
     if (!buf) {
         return dsound_discard_out(ds, len);
     }
-    if (ds->fade_left && (hw->info.is_float || hw->info.bits == 16)) {
+    if (ds->fade_left && (hw->info.af == AUDIO_FORMAT_F32 ||
+                          hw->info.af == AUDIO_FORMAT_S16)) {
         ds->fade_left = dsound_fade_in(buf, len / hw->info.bytes_per_frame,
-                                       hw->info.nchannels, hw->info.is_float,
+                                       hw->info.nchannels,
+                                       hw->info.af == AUDIO_FORMAT_F32,
                                        ds->fade_left, dsound_fade_frames(hw));
     }
     hr = IDirectSoundBuffer_Unlock(ds->dsound_buffer, buf, len, NULL, 0);
