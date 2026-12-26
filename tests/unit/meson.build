@@ -214,6 +214,17 @@ if have_system
   if pulse.found()
     tests += {'test-audio-volume': [pulse, libm]}
   endif
+  # The backends' voices, each against a server of its test's own, which stands
+  # in for the client library's calls: where the backends are linked in, and
+  # the client libraries are shared ones.
+  if host_os == 'linux' and not enable_modules and \
+     not get_option('prefer_static')
+    test_audio = [meson.project_source_root() / 'tests/audio/audio-stubs.c',
+                  dbus_display1, audio, gio, spice, sdl]
+    if pulse.found()
+      tests += {'test-paaudio': [test_audio, pulse]}
+    endif
+  endif
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,
   # are not runnable under TSan due to a known issue.
