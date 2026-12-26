@@ -94,6 +94,8 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['virtio-pci-caps-test'] : []) +       \
+  (host_os == 'linux' and config_all_devices.has_key('CONFIG_REIMS_GRAPHICS_PCI') ?         \
+   ['reims-graphics-load-test'] : []) +                                                     \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
   (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \

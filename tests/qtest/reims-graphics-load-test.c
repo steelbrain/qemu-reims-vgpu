@@ -1,0 +1,123 @@
+/*
+ * The reims-graphics device as a saved VM loads and first runs.
+ *
+ * The device needs a GPU, and Linux 7.2: where it does not start, the test is
+ * skipped.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "libqtest.h"
+#include "libqos/pci.h"
+#include "libqos/pci-pc.h"
+#include "hw/pci/pci_regs.h"
+#include "qobject/qdict.h"
+
+#define SLOT QPCI_DEVFN(4, 0)
+#define DEVICE "-nodefaults -display none -m 64 -device reims-graphics-pci,addr=4"
+
+/* Whether vector 0 is pending, which it stays while it is masked. */
+static bool pending(QTestState *s, QPCIDevice *dev)
+{
+    uint32_t bar = qpci_config_readl(dev, PCI_BASE_ADDRESS_0) &
+                   PCI_BASE_ADDRESS_MEM_MASK;
+    uint8_t cap = qpci_find_capability(dev, PCI_CAP_ID_MSIX, 0);
+    uint32_t pba = qpci_config_readl(dev, cap + PCI_MSIX_PBA);
+
+    g_assert_cmpuint(bar, !=, 0);
+    g_assert_cmpuint(pba & PCI_MSIX_PBA_BIR, ==, 0);
+    return qtest_readl(s, bar + pba) & 1;
+}
+
+static void await_save(QTestState *s)
+{
+    for (;;) {
+        QDict *rsp = qtest_qmp_assert_success_ref(
+            s, "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(rsp, "status");
+        bool done = !g_strcmp0(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+}
+
+/* Whether the device starts on this host */
+static bool device_starts(void)
+{
+    g_autofree char *run = g_strdup_printf(
+        "echo quit | '%s' -accel qtest -S " DEVICE
+        " -monitor stdio > /dev/null 2>&1", qtest_qemu_binary(NULL));
+
+    return system(run) == 0;
+}
+
+/*
+ * An interrupt the device raises while a load goes on can be lost, and it
+ * raises no other until the guest has read what the first told of. So the
+ * VM's first run after a load raises it once: here for a guest that has the
+ * vector masked, where it shows as pending.
+ */
+static void test_first_run(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("reims-graphics-load-XXXXXX", NULL);
+    g_autofree char *state = g_build_filename(dir, "state", NULL);
+    g_autofree char *uri = g_strdup_printf("file:%s", state);
+    QTestState *s;
+    QPCIBus *bus;
+    QPCIDevice *dev;
+
+    if (!device_starts()) {
+        g_test_skip("the reims-graphics device does not start here");
+        return;
+    }
+    s = qtest_init(DEVICE);
+    bus = qpci_new_pc(s, NULL);
+    dev = qpci_device_find(bus, SLOT);
+    g_assert_nonnull(dev);
+    qpci_device_enable(dev);
+    qpci_iomap(dev, 0, NULL);
+    qpci_msix_enable(dev);
+    g_assert_true(qpci_msix_masked(dev, 0));
+    g_assert_false(pending(s, dev));
+    qtest_qmp_assert_success(s, "{ 'execute': 'migrate',"
+                             "  'arguments': { 'uri': %s } }", uri);
+    await_save(s);
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(s);
+
+    s = qtest_init(DEVICE " -S -incoming defer");
+    bus = qpci_new_pc(s, NULL);
+    qtest_qmp_assert_success(s, "{ 'execute': 'migrate-incoming',"
+                             "  'arguments': { 'uri': %s } }", uri);
+    await_save(s);
+    dev = qpci_device_find(bus, SLOT);
+    g_assert_nonnull(dev);
+    g_assert_false(pending(s, dev));
+    qtest_qmp_assert_success(s, "{ 'execute': 'cont' }");
+    for (int i = 0; i < 50 && !pending(s, dev); i++) {
+        g_usleep(100 * 1000);
+    }
+    g_assert_true(pending(s, dev));
+    g_free(dev);
+    qpci_free_pc(bus);
+    qtest_quit(s);
+
+    unlink(state);
+    rmdir(dir);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    /* No window of the library's at the host */
+    g_setenv("REIMS_VGPU_WINDOW", "0", true);
+    qtest_add_func("/reims-graphics/load/first-run", test_first_run);
+    return g_test_run();
+}
