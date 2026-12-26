@@ -214,6 +214,13 @@ if have_system
   if pulse.found()
     tests += {'test-audio-volume': [pulse, libm]}
   endif
+  if vnc.found() and pixman.found() and host_os != 'windows'
+    vnc_test_ss = vnc_ss.apply({}, strict: false)
+    tests += {'test-vnc-display': ['test-vnc-display-stubs.c',
+                                   vnc_test_ss.sources(),
+                                   vnc_test_ss.dependencies(),
+                                   qom, io, crypto, ui]}
+  endif
   # The backends' voices, each against a server of its test's own, which stands
   # in for the client library's calls: where the backends are linked in, and
   # the client libraries are shared ones.
