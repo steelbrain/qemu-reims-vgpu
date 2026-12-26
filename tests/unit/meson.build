@@ -48,6 +48,9 @@ tests = {
   # all code tested by test-reims-ram-prefault is inside
   # hw/display/reims-ram-prefault.h
   'test-reims-ram-prefault': [],
+  # all code tested by test-reims-pool-asks is inside
+  # hw/display/reims-pool-asks.h
+  'test-reims-pool-asks': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
   # all code tested by test-whpx-dirty is inside system/whpx-dirty.h

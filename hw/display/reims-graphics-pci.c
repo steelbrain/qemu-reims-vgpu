@@ -170,6 +170,7 @@
 #include "reims-graphics-pci-prefault.h"
 #include "reims-keys.h"
 #include "reims-pointer.h"
+#include "reims-pool-asks.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -210,7 +211,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsGraphicsPCIState, REIMS_GRAPHICS_PCI)
 #define REIMS_GRAPHICS_PCI_READ_LATE_MS 3000
 
 typedef struct ReimsGraphicsEvent ReimsGraphicsEvent;
-typedef struct ReimsGraphicsPoolAsk ReimsGraphicsPoolAsk;
 
 /*
  * A route applied: the ioeventfd matching `ring_id` at `addr` in `mr`, the
@@ -372,13 +372,11 @@ struct ReimsGraphicsPCIState {
     /*
      * The guest's Shared pool: the range reserved for it at realize, and the
      * library's asks to map and unmap its pieces, queued on its threads and
-     * carried out under the BQL (reims_graphics_pool_bh).
+     * carried out on the main loop (reims-pool-asks.h).
      */
     hwaddr pool_base;    /* where the range starts, once reserved */
     uint64_t pool_length; /* its length: 0 where the device has no pool */
-    QemuMutex pool_lock;
-    QSIMPLEQ_HEAD(, ReimsGraphicsPoolAsk) pool_asks; /* pool_lock protected */
-    bool pool_closed;   /* pool_lock protected: the teardown took the pieces */
+    ReimsPoolAsks pool_asks;
     QEMUBH *pool_bh;
     GPtrArray *pool_pieces; /* BQL protected: the pieces in the guest, */
                             /* sorted by address */
@@ -1538,7 +1536,8 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  * and carried out on the main loop, under the BQL, in order. Under WHPX the
  * add's hypervisor map runs on the asking thread first, outside the BQL
  * (whpx_map_ahead), and so does a removal's unmap (whpx_unmap_before_del);
- * under KVM, a removal's slot delete (kvm_unmap_before_del).
+ * under KVM, a removal's slot delete (kvm_unmap_before_del). The order is
+ * reims-pool-asks.h's.
  *
  * A piece leaves the guest's address space at its removal, under the BQL, but
  * a flat view of an older generation or a device's DMA map
@@ -1561,19 +1560,6 @@ struct ReimsGraphicsPoolPiece {
     MemoryRegion mr;
     ReimsGraphicsPCIState *s;
     hwaddr gpa;
-};
-
-struct ReimsGraphicsPoolAsk {
-    bool add;
-    hwaddr gpa;
-    uint64_t size;
-    void *host;
-    bool mapped_ahead; /* whpx_map_ahead took it, or for a removal */
-                       /* whpx_unmap_before_del or kvm_unmap_before_del */
-    int64_t asked;     /* QEMU_CLOCK_REALTIME ns, at the ask */
-    int64_t map_ns;    /* the map or unmap ahead's time */
-    bool done;         /* its run added or took out its piece */
-    QSIMPLEQ_ENTRY(ReimsGraphicsPoolAsk) next;
 };
 
 static void reims_graphics_pool_piece_finalize(Object *obj)
@@ -1656,13 +1642,19 @@ static bool reims_graphics_pool_free(ReimsGraphicsPCIState *s, hwaddr gpa,
     return true;
 }
 
+/* Undoes reims_graphics_pool_map_ahead of a piece that was never added. */
+static void reims_graphics_pool_undo_map(void *opaque, const ReimsPoolAsk *ask)
+{
+    whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+}
+
 /*
  * Adds @ask's piece to the guest's address space, inside the run's memory
- * transaction (reims_graphics_pool_bh); false, with nothing added, where it
+ * transaction (reims_pool_asks_run); false, with nothing added, where it
  * lies outside the pool's free range.
  */
 static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
-                                    ReimsGraphicsPoolAsk *ask)
+                                    const ReimsPoolAsk *ask)
 {
     ReimsGraphicsPoolPiece *piece;
 
@@ -1671,8 +1663,8 @@ static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
                           " bytes at 0x%" PRIx64 ", outside the pool's free "
                           "range: not mapped", TYPE_REIMS_GRAPHICS_PCI,
                           ask->size, ask->gpa);
-        if (ask->mapped_ahead) {
-            whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+        if (ask->ahead) {
+            reims_graphics_pool_undo_map(s, ask);
         }
         return false;
     }
@@ -1713,10 +1705,10 @@ static void reims_graphics_pool_take(ReimsGraphicsPCIState *s, guint i)
 
 /*
  * Takes @ask's piece out of the guest's address space, inside the run's
- * memory transaction (reims_graphics_pool_bh); false where there was none.
+ * memory transaction (reims_pool_asks_run); false where there was none.
  */
 static bool reims_graphics_pool_remove(ReimsGraphicsPCIState *s,
-                                       ReimsGraphicsPoolAsk *ask)
+                                       const ReimsPoolAsk *ask)
 {
     int i = reims_graphics_pool_find(s, ask->gpa);
 
@@ -1730,171 +1722,141 @@ static bool reims_graphics_pool_remove(ReimsGraphicsPCIState *s,
 }
 
 /*
- * The library's asks, carried out in order under the BQL. The asks queued
- * at the head of the queue that are of one kind, adds or removals, are a
- * run, carried out in one memory transaction, so the flat views are
- * rendered once for the run, not once an ask. Each add of a run is answered
- * once that transaction has committed and the guest's address space has
- * its piece; a removal's answer comes at its piece's end, as before. An ask
- * of the other kind starts the next run, once this one has committed.
+ * The hypervisor's map of an add's piece, on the library's thread: WHPX
+ * takes it there, KVM and the rest leave it to the transaction.
  */
-static void reims_graphics_pool_bh(void *opaque)
+static bool reims_graphics_pool_map_ahead(void *opaque,
+                                          const ReimsPoolAsk *ask)
 {
-    ReimsGraphicsPCIState *s = opaque;
-    QSIMPLEQ_HEAD(, ReimsGraphicsPoolAsk) run =
-        QSIMPLEQ_HEAD_INITIALIZER(run);
-    ReimsGraphicsPoolAsk *ask;
-    unsigned n;
-    bool add;
-    int64_t t0, held;
-
-    for (;;) {
-        n = 0;
-        WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-            ask = QSIMPLEQ_FIRST(&s->pool_asks);
-            add = ask && ask->add;
-            while (ask && ask->add == add) {
-                QSIMPLEQ_REMOVE_HEAD(&s->pool_asks, next);
-                QSIMPLEQ_INSERT_TAIL(&run, ask, next);
-                n++;
-                ask = QSIMPLEQ_FIRST(&s->pool_asks);
-            }
-        }
-        if (!n) {
-            return;
-        }
-        t0 = get_clock();
-        /* The slot changes wait for no populate call. */
-        if (s->prefault) {
-            reims_graphics_prefault_pause(s->prefault);
-        }
-        memory_region_transaction_begin();
-        QSIMPLEQ_FOREACH(ask, &run, next) {
-            ask->done = add ? reims_graphics_pool_add(s, ask)
-                            : reims_graphics_pool_remove(s, ask);
-        }
-        memory_region_transaction_commit();
-        if (s->prefault) {
-            reims_graphics_prefault_resume(s->prefault);
-        }
-        held = get_clock() - t0;
-        while ((ask = QSIMPLEQ_FIRST(&run)) != NULL) {
-            QSIMPLEQ_REMOVE_HEAD(&run, next);
-            if (ask->done && add) {
-                trace_reims_graphics_pool_add(ask->gpa, ask->size,
-                                              ask->mapped_ahead,
-                                              qemu_clock_get_ns(
-                                                  QEMU_CLOCK_REALTIME) -
-                                              ask->asked, ask->map_ns, n,
-                                              held);
-                rvg_graphics_device_pool_added(s->device, ask->gpa);
-                /* Answered first: the populate runs behind the guest. */
-                if (s->prefault) {
-                    reims_graphics_prefault_add(s->prefault, ask->gpa,
-                                                ask->size);
-                }
-            } else if (ask->done) {
-                trace_reims_graphics_pool_remove(ask->gpa, ask->size,
-                                                 ask->mapped_ahead,
-                                                 ask->map_ns, n, held);
-            }
-            g_free(ask);
-        }
-    }
-}
-
-/* Queues @ask for the main loop; false where the teardown took the pool. */
-static bool reims_graphics_pool_queue(ReimsGraphicsPCIState *s,
-                                      ReimsGraphicsPoolAsk *ask)
-{
-    WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-        if (s->pool_closed) {
-            return false;
-        }
-        QSIMPLEQ_INSERT_TAIL(&s->pool_asks, ask, next);
-    }
-    qemu_bh_schedule(s->pool_bh);
-    return true;
+    return whpx_enabled() && whpx_map_ahead(ask->host, ask->gpa, ask->size);
 }
 
 /*
- * The library's pool_add, on its pool thread, the BQL not held: under WHPX
- * the hypervisor's map runs here, then the add is queued for the main loop.
+ * The hypervisor's unmap of a removal's piece, on the library's thread: the
+ * unmap under WHPX, or KVM's slot delete, which zaps what the populate mapped
+ * (3-8 ms a 256 MiB piece). The guest holds no mapping of the piece by now.
  */
+static bool reims_graphics_pool_unmap_ahead(void *opaque,
+                                            const ReimsPoolAsk *ask)
+{
+    if (whpx_enabled()) {
+        return whpx_unmap_before_del(ask->gpa, ask->size);
+    }
+    return kvm_enabled() && kvm_unmap_before_del(ask->gpa, ask->size);
+}
+
+static bool reims_graphics_pool_pause(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+    ReimsGraphicsPrefault *prefault = qatomic_read(&s->prefault);
+
+    if (prefault) {
+        reims_graphics_prefault_pause(prefault);
+    }
+    return prefault != NULL;
+}
+
+static void reims_graphics_pool_resume(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    reims_graphics_prefault_resume(s->prefault);
+}
+
+static void reims_graphics_pool_schedule(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    qemu_bh_schedule(s->pool_bh);
+}
+
+static void reims_graphics_pool_begin(void *opaque)
+{
+    memory_region_transaction_begin();
+}
+
+static bool reims_graphics_pool_carry_out(void *opaque,
+                                          const ReimsPoolAsk *ask)
+{
+    return ask->add ? reims_graphics_pool_add(opaque, ask)
+                    : reims_graphics_pool_remove(opaque, ask);
+}
+
+static void reims_graphics_pool_commit(void *opaque)
+{
+    memory_region_transaction_commit();
+}
+
+/*
+ * An add is answered here, once the guest's address space has its piece; a
+ * removal's answer comes at its piece's end.
+ */
+static void reims_graphics_pool_answer(void *opaque, const ReimsPoolAsk *ask,
+                                       unsigned n, int64_t held)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    if (!ask->add) {
+        trace_reims_graphics_pool_remove(ask->gpa, ask->size, ask->ahead,
+                                         ask->ahead_ns, n, held);
+        return;
+    }
+    trace_reims_graphics_pool_add(ask->gpa, ask->size, ask->ahead,
+                                  get_clock() - ask->asked, ask->ahead_ns, n,
+                                  held);
+    rvg_graphics_device_pool_added(s->device, ask->gpa);
+    /* Answered first: the populate runs behind the guest. */
+    if (s->prefault) {
+        reims_graphics_prefault_add(s->prefault, ask->gpa, ask->size);
+    }
+}
+
+static const ReimsPoolOps reims_graphics_pool_ops = {
+    .map_ahead = reims_graphics_pool_map_ahead,
+    .unmap_ahead = reims_graphics_pool_unmap_ahead,
+    .undo_map = reims_graphics_pool_undo_map,
+    .pause = reims_graphics_pool_pause,
+    .resume = reims_graphics_pool_resume,
+    .schedule = reims_graphics_pool_schedule,
+    .begin = reims_graphics_pool_begin,
+    .carry_out = reims_graphics_pool_carry_out,
+    .commit = reims_graphics_pool_commit,
+    .answer = reims_graphics_pool_answer,
+};
+
+static void reims_graphics_pool_bh(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    reims_pool_asks_run(&s->pool_asks);
+}
+
+/* The library's pool_add, on its pool thread, the BQL not held. */
 static void reims_graphics_pool_add_cb(void *ctx, uint64_t physical_address,
                                        void *host_address, uint64_t length)
 {
     ReimsGraphicsPCIState *s = ctx;
-    ReimsGraphicsPoolAsk *ask = g_new0(ReimsGraphicsPoolAsk, 1);
-    int64_t t0;
 
-    ask->add = true;
-    ask->gpa = physical_address;
-    ask->size = length;
-    ask->host = host_address;
-    ask->asked = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (whpx_enabled()) {
-        t0 = get_clock();
-        ask->mapped_ahead = whpx_map_ahead(host_address, physical_address,
-                                           length);
-        ask->map_ns = get_clock() - t0;
-    }
-    if (!reims_graphics_pool_queue(s, ask)) {
-        if (ask->mapped_ahead) {
-            whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
-        }
-        g_free(ask);
-    }
+    reims_pool_ask(&s->pool_asks, true, physical_address, length,
+                   host_address);
 }
 
 /*
  * The library's pool_remove, on its pool thread before it gives the block
- * back, the BQL not held: the hypervisor's unmap under WHPX, or KVM's slot
- * delete, which zaps what the populate mapped (3-8 ms a 256 MiB piece), runs
- * here, then the removal is queued for the main loop. The guest holds no
- * mapping of the piece by now.
+ * back, the BQL not held. Once the asks are closed, the teardown takes the
+ * piece out, and its end tells the library.
  */
 static void reims_graphics_pool_remove_cb(void *ctx, uint64_t physical_address,
                                           uint64_t length)
 {
     ReimsGraphicsPCIState *s = ctx;
-    ReimsGraphicsPoolAsk *ask = g_new0(ReimsGraphicsPoolAsk, 1);
     ReimsGraphicsPrefault *prefault = qatomic_read(&s->prefault);
-    bool closed = false;
-    int64_t t0;
 
     /* Its populate stops now, not at its turn in the queue. */
     if (prefault) {
         reims_graphics_prefault_stop(prefault, physical_address, length);
     }
-    ask->gpa = physical_address;
-    ask->size = length;
-    if (whpx_enabled() || kvm_enabled()) {
-        WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-            closed = s->pool_closed;
-        }
-    }
-    /* Once closed, the teardown takes the piece out itself. */
-    if (whpx_enabled() && !closed) {
-        t0 = get_clock();
-        ask->mapped_ahead = whpx_unmap_before_del(physical_address, length);
-        ask->map_ns = get_clock() - t0;
-    } else if (kvm_enabled() && !closed) {
-        t0 = get_clock();
-        /* The delete waits for no populate call. */
-        if (prefault) {
-            reims_graphics_prefault_pause(prefault);
-        }
-        ask->mapped_ahead = kvm_unmap_before_del(physical_address, length);
-        if (prefault) {
-            reims_graphics_prefault_resume(prefault);
-        }
-        ask->map_ns = get_clock() - t0;
-    }
-    if (!reims_graphics_pool_queue(s, ask)) {
-        /* The teardown takes the piece, and its end says so. */
-        g_free(ask);
-    }
+    reims_pool_ask(&s->pool_asks, false, physical_address, length, NULL);
 }
 
 /*
@@ -1906,21 +1868,10 @@ static void reims_graphics_pool_remove_cb(void *ctx, uint64_t physical_address,
  */
 static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
 {
-    ReimsGraphicsPoolAsk *ask;
-
     if (!s->pool_bh) {
         return;
     }
-    WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-        s->pool_closed = true;
-        while ((ask = QSIMPLEQ_FIRST(&s->pool_asks)) != NULL) {
-            QSIMPLEQ_REMOVE_HEAD(&s->pool_asks, next);
-            if (ask->add && ask->mapped_ahead) {
-                whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
-            }
-            g_free(ask);
-        }
-    }
+    reims_pool_asks_close(&s->pool_asks);
     if (s->pool_pieces->len > 0) {
         if (s->prefault) {
             reims_graphics_prefault_pause(s->prefault);
@@ -2721,8 +2672,7 @@ static void reims_graphics_pci_init(Object *obj)
     s->routes = g_hash_table_new(g_int64_hash, g_int64_equal);
     qemu_mutex_init(&s->read_lock);
     qemu_cond_init(&s->read_ended);
-    qemu_mutex_init(&s->pool_lock);
-    QSIMPLEQ_INIT(&s->pool_asks);
+    reims_pool_asks_init(&s->pool_asks, &reims_graphics_pool_ops, s);
     qemu_mutex_init(&s->watch_lock);
     s->watch_logs[0].addr = PCI_BAR_UNMAPPED;
     s->watch_logs[1].addr = PCI_BAR_UNMAPPED;
@@ -3977,7 +3927,7 @@ static void reims_graphics_pci_finalize(Object *obj)
         qemu_bh_delete(s->pool_bh);
     }
     g_ptr_array_free(s->pool_pieces, true);
-    qemu_mutex_destroy(&s->pool_lock);
+    reims_pool_asks_destroy(&s->pool_asks);
     if (s->watch_bh) {
         qemu_bh_delete(s->watch_bh);
     }
