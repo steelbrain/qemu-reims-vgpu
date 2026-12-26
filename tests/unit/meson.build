@@ -227,6 +227,9 @@ if have_system
     if pipewire.found()
       tests += {'test-pwaudio': [test_audio, pipewire]}
     endif
+    if alsa.found()
+      tests += {'test-audio-silent': [test_audio]}
+    endif
   endif
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,
