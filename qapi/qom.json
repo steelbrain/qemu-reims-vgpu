@@ -1297,6 +1297,7 @@
     { 'name': 'pr-manager-helper',
       'if': 'CONFIG_LINUX' },
     'qtest',
+    'reims-gpu-check',
     'rng-builtin',
     'rng-egd',
     { 'name': 'rng-random',
