@@ -976,9 +976,14 @@ int qemu_win32_raise_low_threads(void)
         if (!thread) {
             continue;
         }
-        /* THREAD_PRIORITY_ERROR_RETURN is above every priority */
+        /*
+         * A thread that ended since the snapshot can have left its number to
+         * another process's. THREAD_PRIORITY_ERROR_RETURN is above every
+         * priority.
+         */
         priority = GetThreadPriority(thread);
-        if (priority < THREAD_PRIORITY_NORMAL &&
+        if (GetProcessIdOfThread(thread) == GetCurrentProcessId() &&
+            priority < THREAD_PRIORITY_NORMAL &&
             SetThreadPriority(thread, THREAD_PRIORITY_NORMAL)) {
             raised++;
         }
