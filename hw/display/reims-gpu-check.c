@@ -16,6 +16,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qapi/error.h"
+#include "hw/core/qdev.h"
 #include "qom/object.h"
 #include "qom/object_interfaces.h"
 #include <reims_vgpu.h>
@@ -38,6 +40,12 @@ static void reims_gpu_check_complete(UserCreatable *uc, Error **errp)
 {
     int status;
 
+    /* QEMU exits below, and would take a guest with it. */
+    if (phase_check(PHASE_MACHINE_CREATED)) {
+        error_setg(errp, "the GPU check runs before any machine is made: give "
+                   "it on the command line");
+        return;
+    }
     /* The library's own threads do the work, and none of them needs the BQL. */
     bql_unlock();
     status = rvg_check_gpu() ? EXIT_SUCCESS : EXIT_FAILURE;

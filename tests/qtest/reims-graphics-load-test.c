@@ -1,7 +1,8 @@
 /*
- * The reims-graphics device as a saved VM loads and first runs.
+ * The reims-graphics device as a saved VM loads and first runs, and the GPU
+ * check's object beside a machine.
  *
- * The device needs a GPU, and Linux 7.2: where it does not start, the test is
+ * The device needs a GPU, and Linux 7.2: where it does not start, its test is
  * skipped.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -113,11 +114,28 @@ static void test_first_run(void)
     rmdir(dir);
 }
 
+/*
+ * The GPU check ends QEMU, so one asked for once a machine is made, as over a
+ * running VM's QMP, is refused, and the machine goes on.
+ */
+static void test_check_beside_machine(void)
+{
+    QTestState *s = qtest_init("-nodefaults -display none -M none");
+    QDict *rsp = qtest_qmp(s, "{ 'execute': 'object-add', 'arguments':"
+                           "  { 'qom-type': 'reims-gpu-check', 'id': 'c' } }");
+
+    qmp_expect_error_and_unref(rsp, "GenericError");
+    qtest_qmp_assert_success(s, "{ 'execute': 'query-status' }");
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     /* No window of the library's at the host */
     g_setenv("REIMS_VGPU_WINDOW", "0", true);
     qtest_add_func("/reims-graphics/load/first-run", test_first_run);
+    qtest_add_func("/reims-graphics/check/beside-machine",
+                   test_check_beside_machine);
     return g_test_run();
 }
