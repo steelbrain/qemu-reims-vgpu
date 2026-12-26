@@ -28,6 +28,7 @@
 
 #include "qemu/osdep.h"
 #include <windows.h>
+#include <tlhelp32.h>
 #include "qapi/error.h"
 #include "qemu/main-loop.h"
 #include "trace.h"
@@ -949,4 +950,40 @@ int qemu_ftruncate64(int fd, int64_t length)
     /* back to old position */
     SetFilePointer(h, li.LowPart, &li.HighPart, FILE_BEGIN);
     return res ? 0 : -1;
+}
+
+int qemu_win32_raise_low_threads(void)
+{
+    THREADENTRY32 entry = { .dwSize = sizeof(entry) };
+    HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    int raised = 0;
+    BOOL more;
+
+    if (threads == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    for (more = Thread32First(threads, &entry); more;
+         more = Thread32Next(threads, &entry)) {
+        HANDLE thread;
+        int priority;
+
+        if (entry.th32OwnerProcessID != GetCurrentProcessId()) {
+            continue;
+        }
+        thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION |
+                            THREAD_SET_LIMITED_INFORMATION,
+                            FALSE, entry.th32ThreadID);
+        if (!thread) {
+            continue;
+        }
+        /* THREAD_PRIORITY_ERROR_RETURN is above every priority */
+        priority = GetThreadPriority(thread);
+        if (priority < THREAD_PRIORITY_NORMAL &&
+            SetThreadPriority(thread, THREAD_PRIORITY_NORMAL)) {
+            raised++;
+        }
+        CloseHandle(thread);
+    }
+    CloseHandle(threads);
+    return raised;
 }

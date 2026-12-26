@@ -106,6 +106,13 @@ static inline void os_set_proc_name(const char *dummy) {}
 void os_set_line_buffering(void);
 void os_setup_early_signal_handling(void);
 
+/*
+ * reims-vgpu: gives this process's threads of a priority below the normal one
+ * the normal one, and returns how many. For its exit, whose last thread
+ * returns the process's memory at that thread's priority.
+ */
+int qemu_win32_raise_low_threads(void);
+
 int getpagesize(void);
 
 #if !defined(EPROTONOSUPPORT)

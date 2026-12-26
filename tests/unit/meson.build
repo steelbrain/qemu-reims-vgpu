@@ -162,6 +162,7 @@ if have_block
   # block/file-win32.c builds on Windows alone
   if host_os == 'windows'
     tests += {'test-file-win32': [testblock]}
+    tests += {'test-oslib-win32': []}
   endif
   # block/file-posix.c's flush asks a Mac's drive for a barrier
   if host_os == 'darwin'

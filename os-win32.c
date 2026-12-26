@@ -48,6 +48,17 @@ static void os_undo_timer_resolution(void)
     timeEndPeriod(mm_tc.wPeriodMin);
 }
 
+/*
+ * reims-vgpu: a process ends as its last thread does, and that thread gives
+ * its memory back, the VM's RAM with it. Direct3D keeps threads of the idle
+ * priority here, and one of them was that last thread: beside builds that kept
+ * every processor busy, QEMU took 180 s to go after the guest's shutdown.
+ */
+static void os_raise_low_threads(void)
+{
+    qemu_win32_raise_low_threads();
+}
+
 static void win32_disable_power_throttling(void)
 {
     typedef struct {
@@ -108,6 +119,7 @@ void os_setup_early_signal_handling(void)
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
     atexit(os_undo_timer_resolution);
+    atexit(os_raise_low_threads);
     win32_disable_power_throttling();
 }
 
