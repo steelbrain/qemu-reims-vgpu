@@ -93,7 +93,6 @@
 #define CR_NOOP                 23
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
-#define ER_PORT_STATUS_CHANGE   34
 #define ER_NEC_REPLY            48
 #define CR_NEC_FIRMWARE_REVISION 49
 #define CR_NEC_CHALLENGE_RESPONSE 50
@@ -2583,11 +2582,7 @@ static void test_xhci_host_long_transfer_reset(void)
     fake_await(TWO_PIECES);
     xhci_writel(&h.x, h.x.oper + XHCI_PORTSC(h.x.port),
                 PORTSC_PP | PORTSC_PR);
-    xhci_wait_event(&h.x);
-    g_assert_cmpuint(qtest_readl(h.x.qts, h.x.event_ring +
-                                 16 * h.x.event_idx + 12) >> 10 & 0x3f, ==,
-                     ER_PORT_STATUS_CHANGE);
-    g_assert_true(xhci_next_event(&h.x, NULL, NULL));
+    /* the port's change bit stands since its first reset: no event tells */
     g_assert_cmpuint(host_bulk_event(&h, &moved), ==,
                      CC_USB_TRANSACTION_ERROR);
     g_assert_cmpuint(moved, ==, 8 * MiB);

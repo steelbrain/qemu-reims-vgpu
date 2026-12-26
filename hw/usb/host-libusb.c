@@ -913,15 +913,16 @@ static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
     r->p->actual_length = r->done;
     if (status == LIBUSB_TRANSFER_COMPLETED &&
         xfer->actual_length == xfer->length && r->done < r->total) {
-        rc = LIBUSB_ERROR_IO;
-        if (!r->cut) {
+        if (r->cut) {
+            rc = LIBUSB_ERROR_IO;
+        } else {
             usb_host_next_piece(r);
             rc = usb_host_submit(s, xfer);
+            if (rc == 0) {
+                return;
+            }
+            usb_host_libusb_error("libusb_submit_transfer [piece]", rc);
         }
-        if (rc == 0) {
-            return;
-        }
-        usb_host_libusb_error("libusb_submit_transfer [piece]", rc);
         status = rc == LIBUSB_ERROR_NO_DEVICE ? LIBUSB_TRANSFER_NO_DEVICE :
                                                 LIBUSB_TRANSFER_ERROR;
     }
