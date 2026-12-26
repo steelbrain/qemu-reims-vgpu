@@ -868,6 +868,16 @@ void qemu_system_guest_pvshutdown(void)
 
 void qemu_system_reset_request(ShutdownCause reason)
 {
+    /*
+     * A guest that restarts by itself, as macOS does after its kernel panics,
+     * leaves no other sign of it in the log, nor of who asked. One line for
+     * each reset, whichever vCPU asks for it again before it is done.
+     */
+    if (reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET &&
+        !qatomic_read(&reset_requested) && !qatomic_read(&shutdown_requested)) {
+        info_report("VM reset asked for: %s", ShutdownCause_str(reason));
+    }
+
     if (reboot_action == REBOOT_ACTION_SHUTDOWN &&
         reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
         shutdown_requested = reason;

@@ -3712,6 +3712,12 @@ int kvm_cpu_exec(CPUState *cpu)
             ret = EXCP_INTERRUPT;
             break;
         case KVM_EXIT_SHUTDOWN:
+            /*
+             * Without its registers: on AMD the CPU leaves them undefined, and
+             * KVM has put the vCPU back to its state at power-on.
+             */
+            warn_report("KVM: vCPU %d shut down, as at a triple fault",
+                        cpu->cpu_index);
             qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
             ret = EXCP_INTERRUPT;
             break;
