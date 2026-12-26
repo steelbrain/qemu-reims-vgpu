@@ -2209,7 +2209,7 @@ static bool trans_WFET(DisasContext *s, arg_WFET *a)
 
 static bool trans_XPACLRI(DisasContext *s, arg_XPACLRI *a)
 {
-    if (s->pauth_active) {
+    if (s->pauth_active || s->pauth_null) {
         gen_helper_xpaci(cpu_X[30], tcg_env, cpu_X[30]);
     }
     return true;
@@ -9123,7 +9123,7 @@ TRANS_FEAT(AUTDB, aa64_pauth, gen_pacaut, a, gen_helper_autdb)
 
 static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
 {
-    if (s->pauth_active) {
+    if (s->pauth_active || s->pauth_null) {
         TCGv_i64 tcg_rd = cpu_reg(s, rd);
         fn(tcg_rd, tcg_env, tcg_rd);
     }
@@ -11062,6 +11062,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->max_svl = arm_cpu->sme_max_vq * 16;
     dc->max_any_vl = MAX(dc->max_svl, arm_cpu->sve_max_vq * 16);
     dc->pauth_active = EX_TBFLAG_A64(tb_flags, PAUTH_ACTIVE);
+    dc->pauth_null = EX_TBFLAG_A64(tb_flags, PAUTH_NULL);
     dc->bt = EX_TBFLAG_A64(tb_flags, BT);
     dc->btype = EX_TBFLAG_A64(tb_flags, BTYPE);
     dc->unpriv = EX_TBFLAG_A64(tb_flags, UNPRIV);

@@ -420,6 +420,7 @@ static void pauth_tests_default(QTestState *qts, const char *cpu_type)
     assert_has_feature_disabled(qts, cpu_type, "pauth-impdef");
     assert_has_feature_disabled(qts, cpu_type, "pauth-qarma3");
     assert_has_feature_disabled(qts, cpu_type, "pauth-qarma5");
+    assert_has_feature_disabled(qts, cpu_type, "pauth-null");
     assert_set_feature(qts, cpu_type, "pauth", false);
     assert_set_feature(qts, cpu_type, "pauth", true);
     assert_set_feature(qts, cpu_type, "pauth-impdef", true);
@@ -428,6 +429,10 @@ static void pauth_tests_default(QTestState *qts, const char *cpu_type)
     assert_set_feature(qts, cpu_type, "pauth-qarma3", false);
     assert_set_feature(qts, cpu_type, "pauth-qarma5", true);
     assert_set_feature(qts, cpu_type, "pauth-qarma5", false);
+    assert_set_feature(qts, cpu_type, "pauth-null", true);
+    assert_set_feature(qts, cpu_type, "pauth-null", false);
+    assert_error(qts, cpu_type, "cannot enable pauth-null without pauth",
+                 "{ 'pauth': false, 'pauth-null': true }");
     assert_error(qts, cpu_type,
                  "cannot enable pauth-impdef, pauth-qarma3 or pauth-qarma5 without pauth",
                  "{ 'pauth': false, 'pauth-impdef': true }");
@@ -441,6 +446,54 @@ static void pauth_tests_default(QTestState *qts, const char *cpu_type)
                  "cannot enable pauth-impdef, pauth-qarma3 and pauth-qarma5 at the same time",
                  "{ 'pauth': true, 'pauth-impdef': true, 'pauth-qarma3': true,"
                  "  'pauth-qarma5': true }");
+}
+
+static void wait_for_migration(QTestState *qts)
+{
+    for (;;) {
+        QDict *resp = qtest_qmp_assert_success_ref(
+            qts, "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(resp, "status");
+        bool done = !g_strcmp0(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(resp);
+        if (done) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+}
+
+/*
+ * The guest's memory comes with the pointers the source signed, so the
+ * destination goes on as the source did, whatever its own CPU was given.
+ */
+static void test_pauth_null_migration(const void *data)
+{
+    bool null = data != NULL;
+    g_autofree char *file = NULL, *uri = NULL;
+    QTestState *from, *to;
+    int fd = g_file_open_tmp("pauth-null-XXXXXX", &file, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", file);
+
+    from = qtest_initf("-machine virt -accel tcg -m 16 -S -cpu max%s",
+                       null ? ",pauth-null=on" : "");
+    qtest_qmp_assert_success(from, "{ 'execute': 'migrate',"
+                             "  'arguments': { 'uri': %s } }", uri);
+    wait_for_migration(from);
+    qtest_quit(from);
+
+    to = qtest_initf("-machine virt -accel tcg -m 16 -S -cpu max%s"
+                     " -incoming file:%s", null ? "" : ",pauth-null=on", file);
+    wait_for_migration(to);
+    g_assert_cmpint(qtest_qom_get_bool(to, "/machine/unattached/device[0]",
+                                       "pauth-null"), ==, null);
+    qtest_quit(to);
+    unlink(file);
 }
 
 static void test_query_cpu_model_expansion(const void *data)
@@ -679,6 +732,10 @@ int main(int argc, char **argv)
                             NULL, sve_tests_sve_max_vq_8);
         qtest_add_data_func("/arm/max/query-cpu-model-expansion/sve-off",
                             NULL, sve_tests_sve_off);
+        qtest_add_data_func("/arm/max/pauth-null/to-codes",
+                            "null", test_pauth_null_migration);
+        qtest_add_data_func("/arm/max/pauth-null/from-codes",
+                            NULL, test_pauth_null_migration);
     }
 
 out:

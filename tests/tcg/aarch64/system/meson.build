@@ -92,7 +92,12 @@ tests += {
     'cc_feat': 'v8.3',
     'cflags': cflags,
     'qemu_args': ['-M', 'virt', '-cpu', 'max,pauth-qarma5=on', qemu_base_args],
-  }
+  },
+  'pauth-null.c': {
+    'cc_feat': 'v8.3',
+    'cflags': [cflags, '-mgeneral-regs-only'],
+    'qemu_args': ['-M', 'virt', '-cpu', 'max,pauth-null=on', qemu_base_args],
+  },
 }
 
 tests += {

@@ -235,6 +235,16 @@ Below is the list of TCG VCPU features and their descriptions.
 ``pauth-qarma5``
   When ``pauth`` is enabled, select the architected QARMA5 algorithm.
 
+``pauth-null``
+  When ``pauth`` is enabled, sign pointers with nothing: an instruction that
+  signs a pointer or checks one gives it back as it is, at the cost of a move,
+  so a guest has no protection from pointer authentication. The ID registers
+  stay the same, ``XPAC`` clears the bits a code would be in, and ``PACGA``
+  computes a code. The CPU must have neither EL2 nor EL3. After an inbound
+  migration the CPU signs as the source did, whatever this property says,
+  because the guest's memory holds pointers signed there; a QEMU without the
+  property refuses the state of a CPU that has it on.
+
 Without ``pauth-impdef``, ``pauth-qarma3`` or ``pauth-qarma5`` enabled,
 the QEMU impdef algorithm is used.  The architected QARMA5
 and QARMA3 algorithms have good cryptographic properties, but can

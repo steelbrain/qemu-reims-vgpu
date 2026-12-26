@@ -635,6 +635,9 @@ void aarch64_cpu_pauth_finalize(ARMCPU *cpu, Error **errp)
             } else {
                 g_assert_not_reached();
             }
+        } else if (cpu->pauth_null) {
+            error_setg(errp, "cannot enable pauth-null without pauth");
+            error_append_hint(errp, "Add pauth=on to the CPU property list.\n");
         } else if (cpu->prop_pauth_impdef ||
                    cpu->prop_pauth_qarma3 ||
                    cpu->prop_pauth_qarma5) {
@@ -656,6 +659,8 @@ static const Property arm_cpu_pauth_qarma3_property =
     DEFINE_PROP_BOOL("pauth-qarma3", ARMCPU, prop_pauth_qarma3, false);
 static Property arm_cpu_pauth_qarma5_property =
     DEFINE_PROP_BOOL("pauth-qarma5", ARMCPU, prop_pauth_qarma5, false);
+static const Property arm_cpu_pauth_null_property =
+    DEFINE_PROP_BOOL("pauth-null", ARMCPU, pauth_null, false);
 
 void aarch64_add_pauth_properties(Object *obj)
 {
@@ -677,6 +682,7 @@ void aarch64_add_pauth_properties(Object *obj)
         qdev_property_add_static(DEVICE(obj), &arm_cpu_pauth_impdef_property);
         qdev_property_add_static(DEVICE(obj), &arm_cpu_pauth_qarma3_property);
         qdev_property_add_static(DEVICE(obj), &arm_cpu_pauth_qarma5_property);
+        qdev_property_add_static(DEVICE(obj), &arm_cpu_pauth_null_property);
     }
 }
 

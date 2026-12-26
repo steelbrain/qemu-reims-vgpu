@@ -488,9 +488,15 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
          * pauth is "inactive", meaning all insns are implemented as
          * a nop, or "active" when some action must be performed.
          * The decision of which action to take is left to a helper.
+         * With the pauth-null property it is "inactive" too, and only XPAC
+         * acts.
          */
         if (sctlr & (SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA | SCTLR_EnDB)) {
-            DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
+            if (env_archcpu(env)->pauth_null) {
+                DP_TBFLAG_A64(flags, PAUTH_NULL, 1);
+            } else {
+                DP_TBFLAG_A64(flags, PAUTH_ACTIVE, 1);
+            }
         }
     }
 

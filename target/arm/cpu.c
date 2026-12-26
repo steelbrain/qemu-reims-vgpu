@@ -2246,6 +2246,13 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         unset_feature(env, ARM_FEATURE_EL2);
     }
 
+    /* The calls pauth-null leaves out also make PAuth's traps to EL2 and EL3 */
+    if (cpu->pauth_null && (arm_feature(env, ARM_FEATURE_EL2) ||
+                            arm_feature(env, ARM_FEATURE_EL3))) {
+        error_setg(errp, "cannot enable pauth-null on a CPU with EL2 or EL3");
+        return;
+    }
+
     if (!cpu->has_pmu) {
         unset_feature(env, ARM_FEATURE_PMU);
     }

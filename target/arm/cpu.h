@@ -1058,6 +1058,13 @@ struct ArchCPU {
      */
     bool cpu_on_copies_pauth_keys;
 
+    /*
+     * Pointers are signed with nothing, and a check of one is a move.  The
+     * "pauth-null" property, but after an inbound migration what the source
+     * did: the guest's memory holds the pointers that were signed there.
+     */
+    bool pauth_null;
+
     /* For v8M, initial value of the Secure VTOR */
     uint32_t init_svtor;
     /* For v8M, initial value of the Non-secure VTOR */
@@ -2619,6 +2626,7 @@ FIELD(TBFLAG_A64, FPMR_EL, 45, 2)
 FIELD(TBFLAG_A64, MTE_STORE_ONLY, 47, 1)
 FIELD(TBFLAG_A64, MTE0_STORE_ONLY, 48, 1)
 FIELD(TBFLAG_A64, MTX, 49, 2)
+FIELD(TBFLAG_A64, PAUTH_NULL, 51, 1)
 
 /*
  * Helpers for using the above. Note that only the A64 accessors use

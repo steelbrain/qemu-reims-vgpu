@@ -146,6 +146,11 @@ which starts each CPU with the keys of the CPU that powers it on. Under KVM
 the machine always sets it, and has KVM pass the guest's ``CPU_ON`` calls to
 QEMU for it.
 
+Under TCG each signing and each check of a pointer is a call and a hash, and
+macOS makes both at almost every function call. ``-cpu max,pauth-null=on``
+makes them a move instead, and leaves the guest without that protection (see
+:doc:`cpu-features`).
+
 Clock
 -----
 
