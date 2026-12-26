@@ -79,6 +79,10 @@ tests += {
                   '-semihosting-config', 'enable=on,arg=2',
                   qemu_base_args]
   },
+  'wfe-watch.c': {
+    'cflags': [cflags, '-mgeneral-regs-only'],
+    'qemu_args': qemu_def_args,
+  },
   'ttbr-baddr.c': {
     'cflags': cflags,
     'qemu_args': ['-M', 'virt,virtualization=on', '-cpu', 'max',

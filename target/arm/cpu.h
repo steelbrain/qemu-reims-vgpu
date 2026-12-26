@@ -714,6 +714,11 @@ typedef struct CPUArchState {
      * semantics of these fields are baked into the migration format.
      */
     uint64_t exclusive_high;
+    /*
+     * The bytes AArch64's last load-exclusive read into exclusive_val, for a
+     * WFE that watches them; 0 where there are none, as after a migration.
+     */
+    uint8_t exclusive_size;
 
     struct {
         ARMPACKey apia;

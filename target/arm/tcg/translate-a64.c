@@ -3420,6 +3420,8 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2, int rn,
         tcg_gen_qemu_ld_i64(cpu_exclusive_val, clean_addr, idx, memop);
         tcg_gen_mov_i64(cpu_reg(s, rt), cpu_exclusive_val);
     }
+    tcg_gen_st8_i32(tcg_constant_i32(MIN(8, 1 << (size + is_pair))), tcg_env,
+                    offsetof(CPUARMState, exclusive_size));
     tcg_gen_mov_i64(cpu_exclusive_addr, clean_addr);
 }
 
