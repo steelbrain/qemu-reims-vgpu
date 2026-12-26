@@ -224,6 +224,9 @@ if have_system
     if pulse.found()
       tests += {'test-paaudio': [test_audio, pulse]}
     endif
+    if pipewire.found()
+      tests += {'test-pwaudio': [test_audio, pipewire]}
+    endif
   endif
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,
