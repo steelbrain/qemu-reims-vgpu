@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -40,7 +41,10 @@
 #define DPRINTF(...) do {} while (0)
 #endif
 
+/* Link TRBs followed with no other TRB between them */
 #define TRB_LINK_LIMIT  32
+/* TRBs of a TD, Link TRBs aside */
+#define TD_TRB_LIMIT    (128 * KiB)
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
 
@@ -817,6 +821,15 @@ static TRBType xhci_ring_fetch(XHCIState *xhci, XHCIRing *ring, XHCITRB *trb,
     }
 }
 
+/*
+ * The number of TRBs of the TD at the ring's dequeue pointer, Link TRBs aside:
+ * 0 or less where the guest has not queued all of it, or never ends it.
+ *
+ * A TD may span any number of ring segments, each left by a Link TRB: macOS
+ * was seen to read a phone's video with one TD over 441 of them. So only Link
+ * TRBs in a row are counted, which lead to no TRB of the TD; a chain that
+ * comes back to its own TRBs ends at TD_TRB_LIMIT.
+ */
 static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
 {
     XHCITRB trb;
@@ -856,6 +869,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
             continue;
         }
 
+        link_cnt = 0;
         length += 1;
         dequeue += TRB_SIZE;
 
@@ -869,11 +883,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
             return length;
         }
 
-        /*
-         * According to the xHCI spec, Transfer Ring segments should have
-         * a maximum size of 64 kB (see chapter "6 Data Structures")
-         */
-    } while (length < TRB_LINK_LIMIT * 65536 / TRB_SIZE);
+    } while (length < TD_TRB_LIMIT);
 
     qemu_log_mask(LOG_GUEST_ERROR, "%s: exceeded maximum transfer ring size!\n",
                           __func__);

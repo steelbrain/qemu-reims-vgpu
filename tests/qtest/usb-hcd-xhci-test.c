@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/units.h"
 #include "libqtest-single.h"
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
@@ -1996,6 +1997,275 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
 }
 #endif
 
+/* Wait for an event that the host's I/O brings, not the guest's clock. */
+static void xhci_wait_event(XHCITest *x)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (!(qtest_readl(x->qts, x->event_ring + 16 * x->event_idx + 12) &
+             TRB_C)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        g_usleep(1000);
+    }
+}
+
+/* qtest reads its commands by the line: long ones take it long */
+#define QTEST_CHUNK (32 * KiB)
+
+static void xhci_write_mem(XHCITest *x, uint64_t addr, const uint8_t *data,
+                           size_t size)
+{
+    size_t at;
+
+    for (at = 0; at < size; at += QTEST_CHUNK) {
+        qtest_bufwrite(x->qts, addr + at, data + at,
+                       MIN(QTEST_CHUNK, size - at));
+    }
+}
+
+static void xhci_read_mem(XHCITest *x, uint64_t addr, uint8_t *data,
+                          size_t size)
+{
+    size_t at;
+
+    for (at = 0; at < size; at += QTEST_CHUNK) {
+        qtest_bufread(x->qts, addr + at, data + at,
+                      MIN(QTEST_CHUNK, size - at));
+    }
+}
+
+typedef struct XHCIRingEnd {
+    uint64_t ring;
+    unsigned int trb; /* the next to write */
+} XHCIRingEnd;
+
+/*
+ * Queue a TD of size bytes at data, each TRB of it, of up to trb_bytes, in a
+ * ring segment of its own that a Link TRB leads on from. Returns the address
+ * of its first TRB: each other is 32 bytes below the one before.
+ */
+static uint64_t xhci_queue_long_td(XHCITest *x, XHCIRingEnd *r, uint64_t data,
+                                   uint32_t size, uint32_t trb_bytes)
+{
+    unsigned int i, nr = DIV_ROUND_UP(size, trb_bytes);
+    g_autofree uint8_t *segs = g_new0(uint8_t, 32 * nr);
+    uint64_t table = guest_alloc(&x->alloc, 32 * nr);
+    uint64_t first = table + 32 * (nr - 1);
+
+    for (i = 0; i < nr; i++) {
+        uint8_t *seg = segs + 32 * (nr - 1 - i);
+        bool last = i == nr - 1;
+
+        stq_le_p(seg, data + (uint64_t)i * trb_bytes);
+        stl_le_p(seg + 8, MIN(trb_bytes, size - i * trb_bytes));
+        stl_le_p(seg + 12, TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_C |
+                           (last ? TRB_TR_IOC : TRB_TR_CH));
+        stq_le_p(seg + 16, last ? r->ring + 16 * (r->trb + 1) :
+                                  first - 32 * (i + 1));
+        stl_le_p(seg + 28, TRB_TYPE(TR_LINK) | TRB_C |
+                           (last ? 0 : TRB_TR_CH));
+    }
+    xhci_write_mem(x, table, segs, 32 * nr);
+    xhci_write_trb(x, r->ring + 16 * r->trb++, first, 0,
+                   TRB_TYPE(TR_LINK) | TRB_C);
+    return first;
+}
+
+/* Bulk-Only Transport, on usb-storage's two bulk endpoints */
+#define BOT_EPID_IN     3
+#define BOT_EPID_OUT    4
+#define BOT_CBW_BYTES   31
+#define BOT_CSW_BYTES   13
+
+typedef struct Bot {
+    XHCIRingEnd in, out;
+    uint64_t block; /* the CBW's and the CSW's */
+} Bot;
+
+static void bot_start(XHCITest *x, Bot *b, const char *disk)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    g_autofree char *args =
+        g_strdup_printf("-drive if=none,id=disk,format=raw,file=%s "
+                        "-device usb-storage,drive=disk", disk);
+    BtControl control = { 0 };
+
+    xhci_test_start(x, args);
+    control.ring = qtest_readq(x->qts, x->input_ctx + 0x48) & ~0xfULL;
+    bt_control(x, &control, set_configuration, NULL, 0);
+    *b = (Bot) {
+        .in.ring = xhci_configure_ep(x, BOT_EPID_IN, EP_TYPE_BULK_IN, 0, 1024),
+        .out.ring = xhci_configure_ep(x, BOT_EPID_OUT, EP_TYPE_BULK_OUT, 0,
+                                      1024),
+        .block = xhci_alloc_page(x),
+    };
+}
+
+/* A TD of size bytes, in ring segments of trb_bytes, that has to succeed */
+static void bot_move(XHCITest *x, Bot *b, bool in, uint64_t data,
+                     uint32_t size, uint32_t trb_bytes)
+{
+    uint32_t status;
+
+    xhci_queue_long_td(x, in ? &b->in : &b->out, data, size, trb_bytes);
+    xhci_writel(x, x->doorbell + 4 * x->slot,
+                in ? BOT_EPID_IN : BOT_EPID_OUT);
+    xhci_wait_event(x);
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    g_assert_cmpuint(TRB_GET_PARAM(status), ==, 0);
+}
+
+static void bot_fill_cbw(uint8_t cbw[BOT_CBW_BYTES], const uint8_t cdb[10],
+                         uint32_t size, bool in)
+{
+    memset(cbw, 0, BOT_CBW_BYTES);
+    memcpy(cbw, "USBC", 4);
+    stl_le_p(cbw + 8, size);
+    cbw[12] = in ? 0x80 : 0;
+    cbw[14] = 10;
+    memcpy(cbw + 15, cdb, 10);
+}
+
+/* A SCSI command, its data in one TD. Returns the CSW's status. */
+static unsigned int bot_command(XHCITest *x, Bot *b, const uint8_t cdb[10],
+                                bool in, uint64_t data, uint32_t size,
+                                uint32_t trb_bytes)
+{
+    uint8_t cbw[BOT_CBW_BYTES], csw[BOT_CSW_BYTES];
+
+    bot_fill_cbw(cbw, cdb, size, in);
+    qtest_memwrite(x->qts, b->block, cbw, sizeof(cbw));
+    bot_move(x, b, false, b->block, sizeof(cbw), sizeof(cbw));
+    if (size) {
+        bot_move(x, b, in, data, size, trb_bytes);
+    }
+    bot_move(x, b, true, b->block, sizeof(csw), sizeof(csw));
+    qtest_memread(x->qts, b->block, csw, sizeof(csw));
+    g_assert_cmpint(memcmp(csw, "USBS", 4), ==, 0);
+    g_assert_cmpuint(ldl_le_p(csw + 8), ==, 0);
+    return csw[12];
+}
+
+/*
+ * One TD over hundreds of ring segments, as macOS reads a phone's video with:
+ * a disk is written with one and read back with another. Past the 32nd Link
+ * TRB the TD used to stand on its ring for good, with no event.
+ */
+static void test_xhci_long_td(void)
+{
+    enum { SEGMENTS = 441, BYTES = 4096, SIZE = SEGMENTS * BYTES };
+    static const uint8_t test_unit_ready[10] = { 0x00 };
+    uint8_t cdb[10] = { 0 };
+    g_autofree uint8_t *sent = g_malloc(SIZE);
+    g_autofree uint8_t *got = g_malloc0(SIZE);
+    g_autofree char *disk = NULL;
+    uint64_t data;
+    XHCITest x;
+    Bot b;
+    int fd, i;
+
+    if (!xhci_test_supported("usb-storage")) {
+        return;
+    }
+
+    fd = g_file_open_tmp("usb-hcd-xhci-test-XXXXXX", &disk, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, SIZE), ==, 0);
+    close(fd);
+    for (i = 0; i < SIZE; i++) {
+        sent[i] = i ^ i >> 8 ^ i >> 16;
+    }
+
+    bot_start(&x, &b, disk);
+    /* the first command hears of the disk's power-on instead */
+    bot_command(&x, &b, test_unit_ready, false, 0, 0, 0);
+    g_assert_cmpuint(bot_command(&x, &b, test_unit_ready, false, 0, 0, 0), ==,
+                     0);
+    stw_be_p(cdb + 7, SIZE / 512);
+
+    data = guest_alloc(&x.alloc, SIZE);
+    xhci_write_mem(&x, data, sent, SIZE);
+    cdb[0] = 0x2a; /* WRITE(10) */
+    g_assert_cmpuint(bot_command(&x, &b, cdb, false, data, SIZE, BYTES), ==,
+                     0);
+    data = guest_alloc(&x.alloc, SIZE);
+    cdb[0] = 0x28; /* READ(10) */
+    g_assert_cmpuint(bot_command(&x, &b, cdb, true, data, SIZE, BYTES), ==, 0);
+    xhci_read_mem(&x, data, got, SIZE);
+    g_assert_cmpint(memcmp(got, sent, SIZE), ==, 0);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_test_end(&x);
+    unlink(disk);
+}
+
+/*
+ * A ring that leads nowhere, or a TD that never ends, runs nothing and holds
+ * the controller up for no one: it takes commands, and the endpoint runs once
+ * the guest puts a TD there.
+ */
+static void test_xhci_endless_ring(void)
+{
+    static const struct {
+        const char *what;
+        struct {
+            unsigned int type, to; /* a Link TRB's: a TRB of the ring */
+            uint32_t flags;
+        } trbs[2];
+    } cases[] = {
+        { "a link to itself", { { TR_LINK, 0 } } },
+        { "two links", { { TR_LINK, 1 }, { TR_LINK, 0 } } },
+        { "a TD into a link to itself",
+          { { TR_NORMAL, 0, TRB_TR_CH }, { TR_LINK, 1, TRB_TR_CH } } },
+        { "a TD into itself",
+          { { TR_NORMAL, 0, TRB_TR_CH }, { TR_LINK, 0, TRB_TR_CH } } },
+    };
+    static const uint8_t test_unit_ready[10] = { 0x00 };
+    uint8_t cbw[BOT_CBW_BYTES];
+    uint32_t status;
+    XHCITest x;
+    Bot b;
+    int i, j;
+
+    if (!xhci_test_supported("usb-storage")) {
+        return;
+    }
+
+    bot_fill_cbw(cbw, test_unit_ready, 0, false);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_test_message("%s", cases[i].what);
+        bot_start(&x, &b, "null-co://");
+        qtest_memwrite(x.qts, b.block, cbw, sizeof(cbw));
+        for (j = ARRAY_SIZE(cases[i].trbs) - 1; j >= 0; j--) {
+            bool link = cases[i].trbs[j].type == TR_LINK;
+
+            if (!cases[i].trbs[j].type) {
+                continue;
+            }
+            xhci_write_trb(&x, b.out.ring + 16 * j,
+                           link ? b.out.ring + 16 * cases[i].trbs[j].to :
+                                  b.block,
+                           link ? 0 : sizeof(cbw),
+                           TRB_TYPE(cases[i].trbs[j].type) |
+                           cases[i].trbs[j].flags | TRB_C);
+        }
+        xhci_writel(&x, x.doorbell + 4 * x.slot, BOT_EPID_OUT);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_USBSTS) &
+                        (USBSTS_HCH | USBSTS_HCE), ==, 0);
+        xhci_command(&x, 0, TRB_TYPE(CR_NOOP));
+
+        xhci_write_trb(&x, b.out.ring, b.block, sizeof(cbw),
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, BOT_EPID_OUT);
+        xhci_wait_event(&x);
+        xhci_transfer_event(&x, &status);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        xhci_test_end(&x);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -2045,6 +2315,9 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/reims-bt/reset-ends-wait",
                    test_xhci_reims_bt_reset_ends_wait);
 #endif
+
+    qtest_add_func("/xhci/pci/long-td", test_xhci_long_td);
+    qtest_add_func("/xhci/pci/endless-ring", test_xhci_endless_ring);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
