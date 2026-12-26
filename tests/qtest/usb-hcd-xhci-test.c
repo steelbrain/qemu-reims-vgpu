@@ -1507,6 +1507,46 @@ static void test_xhci_kbd_report_descriptor(void)
 }
 
 /*
+ * The keyboard says what kind the user's is, its layout property, in its device
+ * version, at either USB version, and 0 without the property. A guest's driver
+ * reads it there (guest/rgfxgate/src/rgfx_keyboard.h).
+ */
+static void test_xhci_kbd_layout(void)
+{
+    static const uint8_t get_device[8] = { 0x80, 0x06, 0, 0x01, 0, 0, 0, 1 };
+    static const struct {
+        const char *args;
+        uint16_t version;
+    } cases[] = {
+        { "-device usb-kbd", 0 },
+        { "-device usb-kbd,layout=ansi", 1 },
+        { "-device usb-kbd,layout=iso", 3 },
+        { "-device usb-kbd,layout=jis", 5 },
+        { "-device usb-kbd,layout=iso,usb_version=1", 3 },
+        { "-device usb-kbd -global usb-kbd.layout=iso", 3 },
+    };
+    unsigned int i;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        BtControl control = { 0 };
+        uint8_t device[256];
+        XHCITest x;
+
+        xhci_test_start(&x, cases[i].args);
+        control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+        g_assert_cmpuint(xhci_control_in(&x, &control, get_device, device,
+                                         sizeof(device)), ==, 18);
+        g_assert_cmphex(lduw_le_p(&device[8]), ==, 0x0627);
+        g_assert_cmphex(lduw_le_p(&device[12]), ==, cases[i].version);
+        xhci_test_end(&x);
+    }
+}
+
+/*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
  * request 0 or macOS 11's and 12's 0xe0, and its Command Complete event ends
@@ -2629,6 +2669,7 @@ int main(int argc, char **argv)
                    test_xhci_tablet_events_between_reads);
     qtest_add_func("/xhci/pci/kbd/report-descriptor",
                    test_xhci_kbd_report_descriptor);
+    qtest_add_func("/xhci/pci/kbd/layout", test_xhci_kbd_layout);
     qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
     qtest_add_func("/xhci/pci/reims-bt/host-address",
                    test_xhci_reims_bt_host_address);

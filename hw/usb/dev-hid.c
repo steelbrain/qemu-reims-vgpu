@@ -43,6 +43,8 @@ struct USBHIDState {
     uint32_t usb_version;
     char *display;
     uint32_t head;
+    char *layout;
+    USBDesc layout_desc;
 };
 
 #define TYPE_USB_HID "usb-hid"
@@ -747,9 +749,40 @@ static void usb_mouse_realize(USBDevice *dev, Error **errp)
     usb_hid_initfn(dev, HID_MOUSE, &desc_mouse, &desc_mouse2, errp);
 }
 
+/*
+ * The "layout" property: the kind of the user's keyboard, which the guest
+ * reads as the device's version, bcdDevice, 0 without it. The values are the
+ * HID usage tables' for a Keyboard Physical Layout.
+ */
+static const struct {
+    const char *name;
+    uint16_t version;
+} usb_keyboard_layouts[] = {
+    { "ansi", 1 },
+    { "iso", 3 },
+    { "jis", 5 },
+};
+
 static void usb_keyboard_realize(USBDevice *dev, Error **errp)
 {
-    usb_hid_initfn(dev, HID_KEYBOARD, &desc_keyboard, &desc_keyboard2, errp);
+    USBHIDState *us = USB_HID(dev);
+    const USBDesc *desc = us->usb_version == 1 ? &desc_keyboard
+                                               : &desc_keyboard2;
+    int i;
+
+    if (us->layout) {
+        for (i = 0; strcmp(us->layout, usb_keyboard_layouts[i].name); ) {
+            if (++i == ARRAY_SIZE(usb_keyboard_layouts)) {
+                error_setg(errp, "Invalid layout '%s' for usb-kbd: it is one "
+                           "of ansi, iso and jis", us->layout);
+                return;
+            }
+        }
+        us->layout_desc = *desc;
+        us->layout_desc.id.bcdDevice = usb_keyboard_layouts[i].version;
+        desc = &us->layout_desc;
+    }
+    usb_hid_initfn(dev, HID_KEYBOARD, desc, desc, errp);
 }
 
 static int usb_ptr_post_load(void *opaque, int version_id)
@@ -855,6 +888,7 @@ static const TypeInfo usb_mouse_info = {
 static const Property usb_keyboard_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
+        DEFINE_PROP_STRING("layout", USBHIDState, layout),
 };
 
 static void usb_keyboard_class_initfn(ObjectClass *klass, const void *data)
