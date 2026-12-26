@@ -31,6 +31,41 @@
 #define DSOUND_KEEP_MAX_US 105000
 
 /*
+ * How long the sound after a gap takes to its full level. It would start in
+ * the middle of a wave otherwise, at a step that is heard as a click.
+ */
+#define DSOUND_FADE_US 4000
+
+/*
+ * Raise the @frames frames at @buf from silence, the next of a fade of @fade
+ * frames with @left still to come, and return how many are left after them.
+ * Of 32-bit float samples where @is_float, else of 16-bit ones, each frame
+ * @channels of them.
+ */
+static inline size_t dsound_fade_in(void *buf, size_t frames, int channels,
+                                    bool is_float, size_t left, size_t fade)
+{
+    size_t n = MIN(frames, left);
+    size_t i;
+    int c;
+
+    for (i = 0; i < n; i++) {
+        size_t at = fade - left + i;
+
+        for (c = 0; c < channels; c++) {
+            if (is_float) {
+                ((float *)buf)[i * channels + c] *= (float)at / fade;
+            } else {
+                int16_t *s = (int16_t *)buf + i * channels + c;
+
+                *s = (int64_t)*s * (int64_t)at / (int64_t)fade;
+            }
+        }
+    }
+    return left - n;
+}
+
+/*
  * The reserve in bytes of a voice of @freq frames a second and @bpf bytes a
  * frame in a buffer of @size_emul bytes, where the write cursor leads the
  * play cursor by @lead bytes, below @size_emul, each whole frames, and the

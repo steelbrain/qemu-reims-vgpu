@@ -305,6 +305,37 @@ static void test_trim_gap(void)
     g_assert_cmpint(t.keep_us, ==, 105000);
 }
 
+/*
+ * The sound after a gap rises from silence over the fade, however the writes
+ * cut it, in both sample types, and what follows the fade is left alone.
+ */
+static void test_fade_in(void)
+{
+    float f[2 * 6];
+    int16_t s[2 * 6];
+    size_t left;
+    int i;
+
+    for (i = 0; i < 12; i++) {
+        f[i] = i % 2 ? -1.0f : 1.0f;
+        s[i] = i % 2 ? -32768 : 32000;
+    }
+    left = dsound_fade_in(f, 3, 2, true, 4, 4);
+    g_assert_cmpuint(left, ==, 1);
+    left = dsound_fade_in(f + 6, 3, 2, true, left, 4);
+    g_assert_cmpuint(left, ==, 0);
+    g_assert_cmpuint(dsound_fade_in(s, 6, 2, false, 4, 4), ==, 0);
+    for (i = 0; i < 6; i++) {
+        float level = MIN(i, 4) / 4.0f;
+
+        g_assert_cmpfloat(f[2 * i], ==, level);
+        g_assert_cmpfloat(f[2 * i + 1], ==, -level);
+        g_assert_cmpint(s[2 * i], ==, (int)(32000 * level));
+        g_assert_cmpint(s[2 * i + 1], ==, (int)(-32768 * level));
+    }
+    g_assert_cmpuint(dsound_fade_in(f, 0, 2, true, 4, 4), ==, 4);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -320,5 +351,6 @@ int main(int argc, char **argv)
     g_test_add_func("/dsound-ring/trim_slope", test_trim_slope);
     g_test_add_func("/dsound-ring/trim_clamp", test_trim_clamp);
     g_test_add_func("/dsound-ring/trim_gap", test_trim_gap);
+    g_test_add_func("/dsound-ring/fade_in", test_fade_in);
     return g_test_run();
 }

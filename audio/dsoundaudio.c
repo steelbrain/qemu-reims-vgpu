@@ -104,6 +104,12 @@ struct AudioDsound {
  * size, moved the audio by 4 to 19 us some 35 ms later, a click.
  */
 
+/* The frames of the fade after a gap. */
+static size_t dsound_fade_frames(HWVoiceOut *hw)
+{
+    return muldiv64(hw->info.freq, DSOUND_FADE_US, 1000000);
+}
+
 /*
  * While its endpoint is unavailable, a playback voice drops its audio at its
  * rate by the virtual clock, as if into a buffer of hw.samples frames that the
@@ -135,6 +141,8 @@ typedef struct {
     bool primed;
     /* The times the audio written ran out before the write cursor. */
     uint32_t gaps;
+    /* The frames to come of the fade after a gap (dsound_fade_in). */
+    size_t fade_left;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -377,6 +385,7 @@ static HRESULT dsound_start_out(DSoundVoiceOut *ds)
         return hr;
     }
     ds->first_time = true;
+    ds->fade_left = 0;
     ds->filled = ds->hw.size_emul;
     return IDirectSoundBuffer_Play(ds->dsound_buffer, 0, 0, DSBPLAY_LOOPING);
 }
@@ -400,7 +409,9 @@ static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost)
  * Place the write position the voice's reserve (dsound_reserve) past the write
  * cursor @wpos, with silence from the write cursor to it. Where the buffer is
  * too short for that, the write position stops a frame short of the play
- * cursor, so the voice still has room to write.
+ * cursor, so the voice still has room to write. After a gap the audio that
+ * comes next fades in; a sound's start is the guest's own, and is left as it
+ * is.
  */
 static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 {
@@ -411,6 +422,7 @@ static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 
     if (ds->primed) {
         ds->gaps++;
+        ds->fade_left = dsound_fade_frames(hw);
         audio_trim_gap(&hw->trim);
     } else {
         audio_trim_restart(&hw->trim);
@@ -620,6 +632,11 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
 
     if (!buf) {
         return dsound_discard_out(ds, len);
+    }
+    if (ds->fade_left && (hw->info.is_float || hw->info.bits == 16)) {
+        ds->fade_left = dsound_fade_in(buf, len / hw->info.bytes_per_frame,
+                                       hw->info.nchannels, hw->info.is_float,
+                                       ds->fade_left, dsound_fade_frames(hw));
     }
     hr = IDirectSoundBuffer_Unlock(ds->dsound_buffer, buf, len, NULL, 0);
     if (FAILED(hr)) {
