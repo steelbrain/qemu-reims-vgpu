@@ -93,16 +93,19 @@
 #define CR_NOOP                 23
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
+#define ER_PORT_STATUS_CHANGE   34
 #define ER_NEC_REPLY            48
 #define CR_NEC_FIRMWARE_REVISION 49
 #define CR_NEC_CHALLENGE_RESPONSE 50
 #define CC_SUCCESS              1
+#define CC_USB_TRANSACTION_ERROR 4
 #define CC_TRB_ERROR            5
 #define CC_STALL_ERROR          6
 #define CC_SLOT_NOT_ENABLED     11
 #define CC_SHORT_PACKET         13
 #define CC_RING_UNDERRUN        14
 #define CC_RING_OVERRUN         15
+#define CC_STOPPED              26
 
 #define SPEED_ID_HIGH           3
 
@@ -2266,6 +2269,333 @@ static void test_xhci_endless_ring(void)
     }
 }
 
+#ifdef CONFIG_LINUX
+/*
+ * A passed-through device's bulk transfers, against fake-libusb.c: what the
+ * host is given of a transfer larger than it can hold, and what the guest
+ * hears of it.
+ */
+#define HOST_TRB_BYTES  (64 * KiB)
+
+static char *fake_dir;
+
+static char *fake_path(const char *name)
+{
+    return g_build_filename(fake_dir, name, NULL);
+}
+
+/* The bulk transfers, and the cancels, the device was asked for */
+static char *fake_log(void)
+{
+    g_autofree char *file = fake_path("log");
+    g_autofree char *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    GString *bulk = g_string_new("");
+    int i;
+
+    g_file_get_contents(file, &text, NULL, NULL);
+    lines = g_strsplit(text ?: "", "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        if (g_str_has_prefix(lines[i], "bulk") ||
+            g_str_has_prefix(lines[i], "wrong") ||
+            g_str_has_prefix(lines[i], "cancel")) {
+            g_string_append_printf(bulk, "%s\n", lines[i]);
+        }
+    }
+    return g_string_free(bulk, false);
+}
+
+static void fake_await(const char *want)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    for (;;) {
+        g_autofree char *text = fake_log();
+
+        if (!strcmp(text, want)) {
+            return;
+        }
+        if (g_get_monotonic_time() > end) {
+            g_assert_cmpstr(text, ==, want);
+        }
+        g_usleep(1000);
+    }
+}
+
+/* As fake-libusb.c has it */
+static uint8_t fake_byte(uint64_t n)
+{
+    return n ^ n >> 8 ^ n >> 16;
+}
+
+typedef struct HostBulk {
+    XHCITest x;
+    XHCIRingEnd ring;
+    unsigned int epid;
+    uint64_t data, first;
+    uint32_t size;
+} HostBulk;
+
+/* Start with the device, and queue its transfer without the doorbell. */
+static bool host_bulk_start(HostBulk *h, const char *bulk, bool in,
+                            uint32_t size)
+{
+    g_autofree char *file = NULL;
+    g_autofree char *log = NULL;
+
+    if (!g_getenv("QTEST_FAKE_LIBUSB")) {
+        g_test_skip("no stand-in for libusb");
+        return false;
+    }
+    if (!xhci_test_supported("usb-host")) {
+        return false;
+    }
+    if (!fake_dir) {
+        fake_dir = g_dir_make_tmp("usb-hcd-xhci-test-XXXXXX", NULL);
+        g_assert(fake_dir);
+        g_setenv("FAKE_LIBUSB_DIR", fake_dir, true);
+    }
+    file = fake_path("bulk");
+    log = fake_path("log");
+    g_assert(g_file_set_contents(file, bulk, -1, NULL));
+    unlink(log);
+
+    g_setenv("LD_PRELOAD", g_getenv("QTEST_FAKE_LIBUSB"), true);
+    xhci_test_start(&h->x, "-device usb-host,id=dev,hostbus=250,hostaddr=120,"
+                           "guest-resets-all=on");
+    g_unsetenv("LD_PRELOAD");
+    h->epid = in ? 3 : 4;
+    h->size = size;
+    h->ring = (XHCIRingEnd) {
+        xhci_configure_ep(&h->x, h->epid,
+                          in ? EP_TYPE_BULK_IN : EP_TYPE_BULK_OUT, 0, 64)
+    };
+    h->data = guest_alloc(&h->x.alloc, size);
+    if (!in) {
+        g_autofree uint8_t *sent = g_malloc(size);
+        uint32_t i;
+
+        for (i = 0; i < size; i++) {
+            sent[i] = fake_byte(i);
+        }
+        xhci_write_mem(&h->x, h->data, sent, size);
+    }
+    return true;
+}
+
+static void host_bulk_run(HostBulk *h)
+{
+    xhci_writel(&h->x, h->x.doorbell + 4 * h->x.slot, h->epid);
+}
+
+/* The transfer's next event: its completion code, and the bytes it tells of */
+static unsigned int host_bulk_event(HostBulk *h, uint32_t *moved)
+{
+    uint32_t status, i;
+    uint64_t trb;
+
+    xhci_wait_event(&h->x);
+    trb = xhci_transfer_event(&h->x, &status);
+    i = (h->first - trb) / 32;
+    g_assert_cmpuint(i, <, DIV_ROUND_UP(h->size, HOST_TRB_BYTES));
+    *moved = MIN((i + 1) * HOST_TRB_BYTES, h->size) - TRB_GET_PARAM(status);
+    return TRB_GET_CCODE(status);
+}
+
+static void host_bulk_end(HostBulk *h)
+{
+    g_autofree char *file = fake_path("bulk");
+    g_autofree char *log = fake_path("log");
+
+    xhci_test_end(&h->x);
+    unlink(file);
+    unlink(log);
+}
+
+#define MOVES_ALL "99999999999 short 0"
+
+static void test_xhci_host_long_transfers(void)
+{
+    static const struct {
+        const char *what;
+        bool in;
+        uint32_t size;
+        const char *bulk;
+        const char *want;
+        unsigned int ccode;
+        uint32_t moved;
+    } cases[] = {
+        { "more than usbfs holds, in", true, 28 * MiB + 100,
+          "16777216 " MOVES_ALL,
+          "bulk 81 4194304\nbulk 81 4194304\nbulk 81 4194304\n"
+          "bulk 81 4194304\nbulk 81 4194304\nbulk 81 4194304\n"
+          "bulk 81 4194304\nbulk 81 100\n",
+          CC_SUCCESS, 28 * MiB + 100 },
+        { "more than usbfs holds, out", false, 28 * MiB + 100,
+          "16777216 " MOVES_ALL,
+          "bulk 02 4194304\nbulk 02 4194304\nbulk 02 4194304\n"
+          "bulk 02 4194304\nbulk 02 4194304\nbulk 02 4194304\n"
+          "bulk 02 4194304\nbulk 02 100\n",
+          CC_SUCCESS, 28 * MiB + 100 },
+        { "a piece's bytes: nothing follows it", false, 4 * MiB,
+          "16777216 " MOVES_ALL, "bulk 02 4194304\n", CC_SUCCESS, 4 * MiB },
+        { "a short packet in the second piece", true, 28 * MiB,
+          "16777216 6291466 short 0",
+          "bulk 81 4194304\nbulk 81 4194304\n",
+          CC_SHORT_PACKET, 6 * MiB + 10 },
+        { "a stall in the second piece, in", true, 28 * MiB,
+          "16777216 6291466 stall 0",
+          "bulk 81 4194304\nbulk 81 4194304\n",
+          CC_STALL_ERROR, 6 * MiB + 10 },
+        { "a stall in the second piece, out", false, 28 * MiB,
+          "16777216 6291466 stall 0",
+          "bulk 02 4194304\nbulk 02 4194304\n",
+          CC_STALL_ERROR, 6 * MiB + 10 },
+        { "a host with less memory", true, 3 * MiB,
+          "1048576 " MOVES_ALL,
+          "bulk 81 3145728 refused\nbulk 81 1572864 refused\n"
+          "bulk 81 786432\nbulk 81 786432\nbulk 81 786432\nbulk 81 786432\n",
+          CC_SUCCESS, 3 * MiB },
+        { "a host with none", true, 256, "0 " MOVES_ALL,
+          "bulk 81 256 refused\nbulk 81 128 refused\nbulk 81 64 refused\n",
+          CC_USB_TRANSACTION_ERROR, 0 },
+        { "bursts of three packets", true, 9 * MiB,
+          "16777216 99999999999 short 2",
+          "bulk 81 4194240\nbulk 81 4194240\nbulk 81 1048704\n",
+          CC_SUCCESS, 9 * MiB },
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree char *text = NULL;
+        uint32_t moved, at;
+        HostBulk h;
+
+        g_test_message("%s", cases[i].what);
+        if (!host_bulk_start(&h, cases[i].bulk, cases[i].in, cases[i].size)) {
+            return;
+        }
+        h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                     HOST_TRB_BYTES);
+        host_bulk_run(&h);
+        g_assert_cmpuint(host_bulk_event(&h, &moved), ==, cases[i].ccode);
+        g_assert_cmpuint(moved, ==, cases[i].moved);
+        if (cases[i].ccode == CC_SHORT_PACKET) {
+            /* the TD's last TRB asks for an event too */
+            g_assert_cmpuint(host_bulk_event(&h, &moved), ==,
+                             CC_SHORT_PACKET);
+        }
+        g_assert_false(xhci_next_event(&h.x, NULL, NULL));
+        text = fake_log();
+        g_assert_cmpstr(text, ==, cases[i].want);
+
+        /* the bytes on both sides of each piece's end, and the last ones */
+        for (at = 4 * MiB; cases[i].in && cases[i].moved; at += 4 * MiB) {
+            uint32_t end = MIN(at + 128, cases[i].moved);
+            uint8_t got[256];
+            uint32_t j;
+
+            qtest_memread(h.x.qts, h.data + end - sizeof(got), got,
+                          sizeof(got));
+            for (j = 0; j < sizeof(got); j++) {
+                g_assert_cmphex(got[j], ==, fake_byte(end - sizeof(got) + j));
+            }
+            if (end == cases[i].moved) {
+                break;
+            }
+        }
+        host_bulk_end(&h);
+    }
+}
+
+/* What the guest queued behind a transfer goes after its last piece. */
+static void test_xhci_host_long_transfer_order(void)
+{
+    uint32_t moved;
+    HostBulk h;
+
+    if (!host_bulk_start(&h, "16777216 " MOVES_ALL, false, 5 * MiB + 100)) {
+        return;
+    }
+    h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, 5 * MiB,
+                                 HOST_TRB_BYTES);
+    xhci_write_trb(&h.x, h.ring.ring + 16 * h.ring.trb, h.data + 5 * MiB, 100,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    host_bulk_run(&h);
+    g_assert_cmpuint(host_bulk_event(&h, &moved), ==, CC_SUCCESS);
+    g_assert_cmpuint(moved, ==, 5 * MiB);
+    xhci_wait_event(&h.x);
+    g_assert_cmphex(xhci_transfer_event(&h.x, NULL), ==,
+                    h.ring.ring + 16 * h.ring.trb);
+    fake_await("bulk 02 4194304\nbulk 02 1048576\nbulk 02 100\n");
+    host_bulk_end(&h);
+}
+
+#define TWO_PIECES "bulk 81 4194304\nbulk 81 4194304\n"
+
+/* The guest stops the endpoint, or the device leaves, in the second piece. */
+static void test_xhci_host_long_transfer_cancel(void)
+{
+    uint32_t status, control, moved;
+    int unplug;
+    HostBulk h;
+
+    for (unplug = 0; unplug < 2; unplug++) {
+        if (!host_bulk_start(&h, "16777216 6291456 silent 0", true,
+                             28 * MiB)) {
+            return;
+        }
+        h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                     HOST_TRB_BYTES);
+        host_bulk_run(&h);
+        fake_await(TWO_PIECES);
+        if (unplug) {
+            qtest_qmp_device_del(h.x.qts, "dev");
+        } else {
+            xhci_post_command(&h.x, TRB_TYPE(CR_STOP_ENDPOINT) |
+                                    (h.epid << 16) | (h.x.slot << 24));
+            g_assert_cmpuint(host_bulk_event(&h, &moved), ==, CC_STOPPED);
+            g_assert_cmpuint(moved, ==, 4 * MiB);
+            g_assert_true(xhci_next_event(&h.x, &status, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+            g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        }
+        fake_await(TWO_PIECES "cancel\n");
+        host_bulk_end(&h);
+    }
+}
+
+/*
+ * The guest resets the device just as a piece has moved: the transfer ends
+ * there, and none of it goes to the device after its reset.
+ */
+static void test_xhci_host_long_transfer_reset(void)
+{
+    uint32_t moved;
+    HostBulk h;
+
+    if (!host_bulk_start(&h, "16777216 6291456 reset 0", true, 28 * MiB)) {
+        return;
+    }
+    h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                 HOST_TRB_BYTES);
+    host_bulk_run(&h);
+    fake_await(TWO_PIECES);
+    xhci_writel(&h.x, h.x.oper + XHCI_PORTSC(h.x.port),
+                PORTSC_PP | PORTSC_PR);
+    xhci_wait_event(&h.x);
+    g_assert_cmpuint(qtest_readl(h.x.qts, h.x.event_ring +
+                                 16 * h.x.event_idx + 12) >> 10 & 0x3f, ==,
+                     ER_PORT_STATUS_CHANGE);
+    g_assert_true(xhci_next_event(&h.x, NULL, NULL));
+    g_assert_cmpuint(host_bulk_event(&h, &moved), ==,
+                     CC_USB_TRANSACTION_ERROR);
+    g_assert_cmpuint(moved, ==, 8 * MiB);
+    fake_await(TWO_PIECES);
+    host_bulk_end(&h);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -2318,12 +2648,27 @@ int main(int argc, char **argv)
 
     qtest_add_func("/xhci/pci/long-td", test_xhci_long_td);
     qtest_add_func("/xhci/pci/endless-ring", test_xhci_endless_ring);
+#ifdef CONFIG_LINUX
+    qtest_add_func("/xhci/pci/usb-host/long-transfers",
+                   test_xhci_host_long_transfers);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-order",
+                   test_xhci_host_long_transfer_order);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-cancel",
+                   test_xhci_host_long_transfer_cancel);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-reset",
+                   test_xhci_host_long_transfer_reset);
+#endif
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
                 "file.read-zeroes=on,format=raw");
     ret = g_test_run();
     qtest_end();
+#ifdef CONFIG_LINUX
+    if (fake_dir) {
+        g_rmdir(fake_dir);
+    }
+#endif
 
     return ret;
 }
