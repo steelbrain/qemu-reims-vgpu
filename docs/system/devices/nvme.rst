@@ -59,7 +59,9 @@ parameters.
   guest. It helps where the host has none of the disk in its memory, as after
   the host's own start. FILE need not exist; one that belongs to another disk
   has no effect. With ``cache=none`` or ``cache=directsync`` on the drive
-  nothing is read ahead. The ``nvme-ns`` device has the option too.
+  nothing is read ahead. On a slow disk it gives way to the guest's own reads,
+  and it ends early where the host has less than 1 GiB of memory to give. The
+  ``nvme-ns`` device has the option too.
 
 ``ocp`` (default: ``off``)
   The Open Compute Project defines the Datacenter NVMe SSD Specification that

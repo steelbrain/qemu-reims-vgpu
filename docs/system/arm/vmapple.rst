@@ -87,7 +87,9 @@ shorten its waits:
    of the guest. It helps where the host has none of the disk in its memory,
    as after the host's own start. FILE need not exist; one that belongs to
    another disk has no effect. With ``cache=none`` or ``cache=directsync`` on
-   the drive nothing is read ahead.
+   the drive nothing is read ahead. On a slow disk it gives way to the guest's
+   own reads, and it ends early where the host has less than 1 GiB of memory to
+   give.
 
 .. code-block:: bash
   :caption: The root disk with both

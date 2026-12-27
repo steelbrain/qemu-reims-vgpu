@@ -33,6 +33,9 @@ tests = {
   'test-coreaudio-voice': [],
   # all code tested by test-start-reserve is inside audio/start-reserve.h
   'test-start-reserve': [],
+  # all code tested by test-read-ahead-pace is inside
+  # hw/block/read-ahead-pace.h
+  'test-read-ahead-pace': [],
   # all code tested by test-audio-trim is inside audio/trim.h and
   # audio/start-reserve.h
   'test-audio-trim': [],

@@ -26,8 +26,12 @@
 #include "qapi/error.h"
 #include "block/block_int.h"
 #include "hw/block/read-ahead.h"
+#include "read-ahead-pace.h"
 #include "system/iothread.h"
 #include "system/runstate.h"
+#ifdef CONFIG_DARWIN
+#include <mach/mach.h>
+#endif
 
 /* On Windows it takes no path in UTF-8, which all of QEMU's are: use g_stat() */
 #undef stat
@@ -45,9 +49,8 @@
 #define GROUP      (16 * MiB / UNIT)
 /* A gap of so many units is read along, which is quicker than a new request */
 #define GAP        (256 * KiB / UNIT)
-/* The longest request, and how many are under way */
+/* The longest request */
 #define PIECE      (1 * MiB / UNIT)
-#define WORKERS    8
 /*
  * How far the reading is ahead of the guest. The host drops first what it has
  * read long ago and nobody has used since.
@@ -103,6 +106,10 @@ struct ReadAhead {
     uint32_t n_pieces;
     uint32_t next;
     unsigned workers;
+    unsigned under_way;         /* requests */
+    ReadAheadPace pace;
+    int64_t look_next;          /* at the host's memory */
+    bool no_room;               /* it had too little: nothing more is read */
     uint64_t bytes;             /* read ahead so far */
     int64_t begun, ended;
     uint32_t n_listed;
@@ -290,6 +297,47 @@ static uint32_t covered(ReadAhead *ra)
     return ra->covered;
 }
 
+/* What the host can still give, or UINT64_MAX where it does not say */
+static uint64_t host_available(void)
+{
+#if defined(CONFIG_LINUX)
+    g_autofree char *text = NULL;
+
+    if (g_file_get_contents("/proc/meminfo", &text, NULL, NULL)) {
+        return read_ahead_meminfo_available(text);
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX host = { .dwLength = sizeof(host) };
+
+    if (GlobalMemoryStatusEx(&host)) {
+        return host.ullAvailPhys;
+    }
+#elif defined(CONFIG_DARWIN)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t ret = host_statistics64(host, HOST_VM_INFO64,
+                                          (host_info64_t)&vm, &count);
+
+    mach_port_deallocate(mach_task_self(), host);
+    if (ret == KERN_SUCCESS) {
+        /* What is free, and what it has read of files */
+        return ((uint64_t)vm.free_count + vm.external_page_count) *
+               vm_kernel_page_size;
+    }
+#endif
+    return UINT64_MAX;
+}
+
+static bool host_has_room(ReadAhead *ra, int64_t now)
+{
+    if (!ra->no_room && now >= ra->look_next) {
+        ra->look_next = now + 50 * SCALE_MS;
+        ra->no_room = !read_ahead_has_room(host_available());
+    }
+    return !ra->no_room;
+}
+
 static void coroutine_ended(ReadAhead *ra)
 {
     qatomic_dec(&ra->coroutines);
@@ -305,13 +353,24 @@ static void coroutine_fn worker_run(void *opaque)
         Piece *p = &ra->pieces[ra->next];
         int64_t at = p->first * (int64_t)UNIT;
         int64_t bytes = MIN(p->count * (int64_t)UNIT, ra->disk - at);
+        int64_t begun = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int ret;
 
-        if (p->place > covered(ra) + WINDOW) {
+        if (!host_has_room(ra, begun)) {
+            break;
+        }
+        if (p->place > covered(ra) + WINDOW ||
+            !read_ahead_pace_may(&ra->pace, begun, ra->under_way)) {
             qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 10 * SCALE_MS);
             continue;
         }
         ra->next++;
-        if (blk_co_pread(ra->blk, at, bytes, buffer, 0) < 0) {
+        ra->under_way++;
+        ret = blk_co_pread(ra->blk, at, bytes, buffer, 0);
+        ra->under_way--;
+        read_ahead_pace_ended(&ra->pace, begun,
+                              qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+        if (ret < 0) {
             /* The guest will hear of it if it wants the same */
             ra->next = ra->n_pieces;
             break;
@@ -339,7 +398,8 @@ static void coroutine_fn read_ahead_run(void *opaque)
 
     list_take(ra);
     ra->begun = ra->ended = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    for (int i = 0; ra->n_pieces && i < WORKERS; i++) {
+    read_ahead_pace_start(&ra->pace);
+    for (int i = 0; ra->n_pieces && i < READ_AHEAD_MOST; i++) {
         ra->workers++;
         qatomic_inc(&ra->coroutines);
         qemu_coroutine_enter(qemu_coroutine_create(worker_run, ra));
@@ -361,10 +421,12 @@ static void coroutine_fn read_ahead_run(void *opaque)
 
         info_report("read-ahead: %" PRIu64 " MiB in %.1f s; of the guest's "
                     "%" PRIu64 " reads in its first %u s %" PRIu64 " were in "
-                    "the list; the first came after %.1f s; %s",
+                    "the list; the first came after %.1f s; %s%s",
                     ra->bytes / MiB, (ra->ended - ra->begun) / s, ra->reads,
                     ra->seconds, ra->reads_listed,
-                    (ra->first_read - ra->begun) / s, next);
+                    (ra->first_read - ra->begun) / s, next,
+                    ra->no_room ? "; it ended early, as the host is short of "
+                    "memory" : "");
     }
     coroutine_ended(ra);
 }

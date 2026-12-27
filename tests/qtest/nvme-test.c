@@ -1906,6 +1906,40 @@ static void nvmetest_read_ahead(void *obj, void *data, QGuestAllocator *alloc)
     read_ahead_dir_end(dir);
 }
 
+/*
+ * A guest's read on a disk that does four in a second, with 32 more to be read
+ * ahead. It waits behind two of them at most, not behind as many as a quick
+ * disk has under way.
+ */
+static void nvmetest_read_ahead_slow_disk(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *disk = read_ahead_disk(dir, 64);
+    g_autofree char *drive = g_strdup_printf(
+        "drive=disk,read-ahead=%s/" READ_AHEAD_LIST
+        ",x-read-ahead-seconds=1", dir);
+    FlushTest t = {};
+    QTestState *qts;
+    gint64 begun;
+
+    start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    qts = ahead_vm_start(&t, dir, disk, drive,
+                         ",cache=writeback,throttling.iops-read=4");
+    /* The drive lets the first few through at once and makes up for them */
+    g_usleep(2 * G_USEC_PER_SEC);
+    /* Not one that the list names */
+    begun = g_get_monotonic_time();
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 1, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    g_assert_cmpint(g_get_monotonic_time() - begun, <, 1500 * 1000);
+
+    flush_test_end(&t);
+    qtest_quit(qts);
+    read_ahead_dir_end(dir);
+}
+
 /* A namespace that goes while its disk is still read ahead */
 static void nvmetest_read_ahead_unplug(void *obj, void *data,
                                        QGuestAllocator *alloc)
@@ -2083,6 +2117,10 @@ static void nvme_register_nodes(void)
 
     qos_add_test("read-ahead", "nvme", nvmetest_read_ahead,
                  &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-ahead",
+    });
+    qos_add_test("read-ahead-slow-disk", "nvme",
+                 nvmetest_read_ahead_slow_disk, &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme-ahead",
     });
     qos_add_test("read-ahead-unplug", "nvme", nvmetest_read_ahead_unplug,
