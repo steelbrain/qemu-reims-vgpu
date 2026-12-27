@@ -73,6 +73,29 @@ driver can miss the completion of its first control command, and its
 interface then never comes up. Without the queue the device stays
 promiscuous and passes the guest every frame its backend delivers.
 
+The root disk
+-------------
+
+macOS reads more than a GiB of its disk until it shows the desktop, mostly in
+small pieces, one after the other. Two options on the root disk's device
+shorten its waits:
+
+ * ``iothread=ID``, with ``-object iothread,id=ID``, serves the disk on a
+   thread of its own instead of the main loop.
+ * ``read-ahead=FILE`` keeps a list of what the guest read in the minute after
+   its first read. The next start reads that into the host's page cache ahead
+   of the guest. It helps where the host has none of the disk in its memory,
+   as after the host's own start. FILE need not exist; one that belongs to
+   another disk has no effect. With ``cache=none`` or ``cache=directsync`` on
+   the drive nothing is read ahead.
+
+.. code-block:: bash
+  :caption: The root disk with both
+
+       -object iothread,id=disk \
+       -drive file="$DISK",if=none,id=root,format=raw \
+       -device vmapple-virtio-blk-pci,variant=root,drive=root,iothread=disk,read-ahead="$DISK.starts" \
+
 Under TCG
 ---------
 

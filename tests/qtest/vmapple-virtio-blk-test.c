@@ -57,11 +57,10 @@ static void driver_start(Disk *d)
     qvirtio_set_driver_ok(&d->dev->vdev);
 }
 
-static void disk_start(Disk *d, const char *blkdebug)
+static void disk_find(Disk *d)
 {
     QPCIAddress addr = { .devfn = QPCI_DEVFN(SLOT, 0) };
 
-    d->qts = qemu_start(blkdebug, "");
     alloc_init(&d->alloc, 0, RAM_BASE, RAM_BASE + RAM_SIZE, 4096);
     qos_create_generic_pcihost(&d->host, d->qts, &d->alloc);
     d->dev = virtio_pci_new(&d->host.pci.bus, &addr);
@@ -70,6 +69,12 @@ static void disk_start(Disk *d, const char *blkdebug)
 
     qvirtio_pci_device_enable(d->dev);
     driver_start(d);
+}
+
+static void disk_start(Disk *d, const char *blkdebug)
+{
+    d->qts = qemu_start(blkdebug, "");
+    disk_find(d);
 }
 
 static void disk_end(Disk *d)
@@ -82,12 +87,14 @@ static void disk_end(Disk *d)
 }
 
 /*
- * Send a request with @len bytes of data to the disk's first sector, and give
+ * Send a request with @len bytes of data to the disk's sector @sector, and give
  * the address of its status, which is NO_STATUS until the device answers.
  */
-static uint64_t request_send(Disk *d, uint32_t type, uint32_t len)
+static uint64_t request_send_at(Disk *d, uint32_t type, uint64_t sector,
+                                uint32_t len)
 {
-    struct virtio_blk_outhdr hdr = { .type = cpu_to_le32(type) };
+    struct virtio_blk_outhdr hdr = { .type = cpu_to_le32(type),
+                                     .sector = cpu_to_le64(sector) };
     uint64_t addr = guest_alloc(&d->alloc, sizeof(hdr) + len + 1);
     uint64_t status = addr + sizeof(hdr) + len;
     uint32_t head;
@@ -103,6 +110,11 @@ static uint64_t request_send(Disk *d, uint32_t type, uint32_t len)
     qvirtqueue_add(d->qts, d->vq, status, 1, true, false);
     qvirtqueue_kick(d->qts, &d->dev->vdev, d->vq, head);
     return status;
+}
+
+static uint64_t request_send(Disk *d, uint32_t type, uint32_t len)
+{
+    return request_send_at(d, type, 0, len);
 }
 
 /* The answer to the request with its status at @status */
@@ -316,6 +328,186 @@ static void test_barrier_saved(void)
     disk_end(&d);
 }
 
+/*
+ * Reading ahead. The disk is a file of @mib MiB; the guest reads it at each of
+ * @reads, in KiB, up to a negative one. What the device says when the guest's
+ * first second is over tells what was read ahead and what the guest read.
+ */
+typedef struct Start {
+    unsigned ahead;     /* MiB */
+    unsigned reads;
+    unsigned listed;
+    unsigned saved;     /* MiB */
+    bool stays;         /* the list */
+    bool said;
+} Start;
+
+static Start start_reading(const char *dir, unsigned mib, const char *cache,
+                           const int *reads)
+{
+    g_autofree char *disk = g_strdup_printf("%s/disk", dir);
+    g_autofree char *log = g_strdup_printf("%s/log", dir);
+    g_autofree char *text = NULL;
+    gint64 begin;
+    const char *said = NULL;
+    Start start = {};
+    Disk d = {};
+    int fd = open(disk, O_RDWR | O_CREAT, 0600);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, (off_t)mib << 20), ==, 0);
+    close(fd);
+    d.qts = qtest_initf("-M virt -cpu max -m 512 -drive file=%s,format=raw,"
+                        "if=none,id=disk,%s -device vmapple-virtio-blk-pci,"
+                        "id=blk,variant=root,drive=disk,addr=%d,"
+                        "read-ahead=%s/list,x-read-ahead-seconds=1 2>%s",
+                        disk, cache, SLOT, dir, log);
+    disk_find(&d);
+    for (; *reads >= 0; reads++) {
+        uint64_t status = request_send_at(&d, VIRTIO_BLK_T_IN,
+                                          *reads * 2ull, 4096);
+
+        g_assert_cmpint(request_wait(d.qts, status), ==, VIRTIO_BLK_S_OK);
+    }
+    /* Without a page cache it says nothing */
+    begin = g_get_monotonic_time();
+    while (!said && g_get_monotonic_time() - begin < 3 * G_USEC_PER_SEC) {
+        g_usleep(20 * 1000);
+        g_free(text);
+        g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+        said = strstr(text, "read-ahead: ");
+        said = said && strchr(said, '\n') ? said : NULL;
+    }
+    if (said) {
+        int n = sscanf(said, "read-ahead: %u MiB in %*f s; of the guest's %u "
+                       "reads in its first 1 s %u were in the list; the first "
+                       "came after %*f s; the new one has %u MiB",
+                       &start.ahead, &start.reads, &start.listed, &start.saved);
+
+        start.said = true;
+        start.stays = strstr(said, "the list stays as it is");
+        g_assert_cmpint(n, ==, start.stays ? 3 : 4);
+    }
+    disk_end(&d);
+    return start;
+}
+
+static char *read_ahead_dir(void)
+{
+    char *dir = g_dir_make_tmp("read-ahead-XXXXXX", NULL);
+
+    g_assert_nonnull(dir);
+    return dir;
+}
+
+static void read_ahead_dir_end(char *dir)
+{
+    const char *files[] = { "disk", "list", "log" };
+
+    for (int i = 0; i < G_N_ELEMENTS(files); i++) {
+        g_autofree char *path = g_strdup_printf("%s/%s", dir, files[i]);
+
+        unlink(path);
+    }
+    /* Nothing else was left there */
+    g_assert_cmpint(rmdir(dir), ==, 0);
+    g_free(dir);
+}
+
+/* 32 pieces of 64 KiB, 1 MiB apart from the disk's end down, and one again */
+static const int *far_reads(void)
+{
+    static int reads[34];
+
+    for (int i = 0; i < 32; i++) {
+        reads[i] = (63 - i) * 1024;
+    }
+    reads[32] = reads[0] + 4;
+    reads[33] = -1;
+    return reads;
+}
+
+/* What a start reads, the next has in memory before */
+static void test_read_ahead(void)
+{
+    int near[33];
+    char *dir = read_ahead_dir();
+    Start s = start_reading(dir, 64, "cache=writeback", far_reads());
+
+    for (int i = 0; i < 32; i++) {
+        near[i] = i * 1024 + 512;
+    }
+    near[32] = -1;
+    g_assert_true(s.said);
+    g_assert_cmpint(s.ahead, ==, 0);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 0);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    s = start_reading(dir, 64, "cache=writeback", far_reads());
+    g_assert_cmpint(s.ahead, ==, 2);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 33);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    /* A guest that reads little and something else is not the usual start */
+    s = start_reading(dir, 64, "cache=writeback", (int[]) { 0, 60, -1 });
+    g_assert_cmpint(s.listed, ==, 0);
+    g_assert_true(s.stays);
+    /* One that reads as much of something else is */
+    s = start_reading(dir, 64, "cache=writeback", near);
+    g_assert_cmpint(s.ahead, ==, 2);
+    g_assert_cmpint(s.listed, ==, 0);
+    g_assert_false(s.stays);
+    s = start_reading(dir, 64, "cache=writeback", near);
+    g_assert_cmpint(s.listed, ==, 32);
+    read_ahead_dir_end(dir);
+}
+
+/* A list of another disk, or one that is damaged, is as none */
+static void test_read_ahead_bad_list(void)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *list = g_strdup_printf("%s/list", dir);
+    g_autofree char *good = NULL;
+    gsize size;
+    Start s;
+
+    start_reading(dir, 64, "cache=writeback", far_reads());
+    g_assert_true(g_file_get_contents(list, &good, &size, NULL));
+
+    s = start_reading(dir, 32, "cache=writeback", (int[]) { 0, -1 });
+    g_assert_true(s.said);
+    g_assert_cmpint(s.ahead + s.listed, ==, 0);
+
+    for (int how = 0; how < 4; how++) {
+        g_autofree char *bad = g_memdup2(good, size);
+        gsize n = how == 0 ? size - 8 : how == 1 ? 10 : how == 2 ? 0 : size;
+
+        if (how == 3) {
+            bad[size - 3] ^= 4;
+        }
+        g_assert_true(g_file_set_contents(list, bad, n, NULL));
+        s = start_reading(dir, 64, "cache=writeback", far_reads());
+        g_assert_true(s.said);
+        g_assert_cmpint(s.ahead + s.listed, ==, 0);
+        g_assert_cmpint(s.saved, ==, 2);
+    }
+    read_ahead_dir_end(dir);
+}
+
+/* Without the host's page cache there is no use in it */
+static void test_read_ahead_no_cache(void)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *list = g_strdup_printf("%s/list", dir);
+    Start s = start_reading(dir, 64, "cache=none", (int[]) { 0, -1 });
+
+    g_assert_false(s.said);
+    g_assert_false(g_file_test(list, G_FILE_TEST_EXISTS));
+    read_ahead_dir_end(dir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -324,6 +516,11 @@ int main(int argc, char **argv)
         g_test_skip("no virt machine or no vmapple-virtio-blk-pci");
         return 0;
     }
+    qtest_add_func("/vmapple-virtio-blk/read-ahead", test_read_ahead);
+    qtest_add_func("/vmapple-virtio-blk/read-ahead-bad-list",
+                   test_read_ahead_bad_list);
+    qtest_add_func("/vmapple-virtio-blk/read-ahead-no-cache",
+                   test_read_ahead_no_cache);
     qtest_add_func("/vmapple-virtio-blk/barrier", test_barrier);
     qtest_add_func("/vmapple-virtio-blk/barrier-error", test_barrier_error);
     qtest_add_func("/vmapple-virtio-blk/barrier-behind-write",

@@ -49,6 +49,8 @@ struct VirtIOBlkConf
     uint32_t max_write_zeroes_sectors;
     uint32_t max_append_sectors;
     bool x_enable_wce_if_config_wce;
+    char *read_ahead;
+    uint32_t x_read_ahead_seconds;
 };
 
 struct VirtIOBlockReq;
@@ -83,6 +85,7 @@ struct VirtIOBlock {
     uint64_t host_features;
     size_t config_size;
     BlockRAMRegistrar blk_ram_registrar;
+    struct ReadAhead *read_ahead; /* or NULL */
 };
 
 typedef struct VirtIOBlockReq {
