@@ -754,6 +754,9 @@ typedef struct NvmeCtrl {
 
     /* Runs held commands again as the VM resumes (nvme_run_held()) */
     VMChangeStateEntry *held_rerun;
+
+    /* Finishes the commands under way for a save (nvme_settle()) */
+    Notifier settle;
 } NvmeCtrl;
 
 typedef enum NvmeResetType {

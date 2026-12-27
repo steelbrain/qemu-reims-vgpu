@@ -330,6 +330,7 @@ static const uint32_t nvme_cse_iocs_zoned_default[256] = {
 
 static void nvme_process_sq(void *opaque);
 static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst);
+static void nvme_settle_notify(Notifier *notifier, void *data);
 static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size);
 static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
                             unsigned size);
@@ -2974,8 +2975,9 @@ next:
     if (iocb->idx == iocb->nr) {
         goto done;
     }
+    /* A VM that stops waits for the piece under way, and no more. */
     if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - iocb->start_ns >=
-        NVME_DSM_MOST_NS) {
+        NVME_DSM_MOST_NS || !runstate_is_live(runstate_get())) {
         trace_pci_nvme_dsm_cut_short(nvme_cid(req), iocb->nr - iocb->idx);
         goto done;
     }
@@ -8694,6 +8696,15 @@ static void nvme_process_sq(void *opaque)
      */
     assert(bql_locked());
 
+    /*
+     * A stopped VM's memory may be saved already, and a command from now on
+     * would change it. The resume takes the command, here or where the VM is
+     * loaded (nvme_run_held()).
+     */
+    if (!runstate_is_live(runstate_get())) {
+        return;
+    }
+
     if (n->dbbuf_enabled) {
         nvme_update_sq_tail(sq);
     }
@@ -10488,6 +10499,8 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
 
     n->held_rerun = qdev_add_vm_change_state_handler(dev, nvme_run_held,
                                                      NULL, n);
+    n->settle.notify = nvme_settle_notify;
+    vm_add_settle_notifier(&n->settle);
 
     if (n->namespace.blkconf.blk) {
         nvme_ns_read_ahead(&n->namespace);
@@ -10503,6 +10516,7 @@ static void nvme_exit(PCIDevice *pci_dev)
     if (n->held_rerun) {
         qemu_del_vm_change_state_handler(n->held_rerun);
         n->held_rerun = NULL;
+        notifier_remove(&n->settle);
     }
 
     nvme_ns_read_ahead_end(&n->namespace);
@@ -11058,6 +11072,52 @@ static bool nvme_ctrl_is_busy(NvmeCtrl *n)
     return false;
 }
 
+/*
+ * Finishes the commands under way, and writes their answers to the guest's
+ * memory. The stop of a VM that is to be saved does this
+ * (vm_add_settle_notifier()): the memory is saved before nvme_ctrl_pre_save()
+ * runs, and the disk handed over, after which it takes no write.
+ *
+ * A drain finishes only the requests that the drives have by then. What follows
+ * one of those starts after it: the flush that waited for a write, or the next
+ * part of a format. Each is waited for, as a write that is half done cannot be
+ * saved, but for a trim, which ends after the piece under way. A command that
+ * its drive's error holds, and a flush that waits for it, finish only once the
+ * VM runs again, so nothing waits for them: nvme_ctrl_pre_save() refuses the
+ * save.
+ */
+static void nvme_settle(NvmeCtrl *n)
+{
+    int i;
+
+    /* The completion queues' heads, as far as the guest rang them */
+    qemu_flush_coalesced_mmio_buffer();
+
+    while (nvme_ctrl_is_busy(n) && !nvme_ctrl_has_held(n)) {
+        for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+            NvmeNamespace *ns = nvme_ns(n, i);
+
+            if (ns) {
+                trace_pci_nvme_settle_drain(n, i);
+                nvme_ns_drain(ns);
+            }
+        }
+        aio_poll(qemu_get_aio_context(), false);
+    }
+
+    for (i = 0; i < n->num_queues; i++) {
+        /* This empties the list unless the queue is full. */
+        if (n->cq[i] && !QTAILQ_EMPTY(&n->cq[i]->req_list)) {
+            nvme_post_cqes_at_once(n->cq[i]);
+        }
+    }
+}
+
+static void nvme_settle_notify(Notifier *notifier, void *data)
+{
+    nvme_settle(container_of(notifier, NvmeCtrl, settle));
+}
+
 static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
 {
     NvmeCtrl *n = opaque;
@@ -11071,8 +11131,8 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
      */
     assert(bql_locked());
 
-    /* The completion queues' heads, as far as the guest rang them */
-    qemu_flush_coalesced_mmio_buffer();
+    /* The stop has done this, and no command came after it. */
+    nvme_settle(n);
 
     /*
      * Cancel all SQ processing BHs. The vCPUs are stopped, and a tail one rang
@@ -11090,28 +11150,6 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
         }
         qemu_bh_cancel(sq->bh);
     }
-
-    /* drain all IO */
-    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
-        NvmeNamespace *ns;
-
-        ns = nvme_ns(n, i);
-        if (!ns) {
-            continue;
-        }
-
-        trace_pci_nvme_pre_save_ns_drain(n, i);
-        nvme_ns_drain(ns);
-    }
-
-    /*
-     * A drain finishes only the requests that the drives have by then. What
-     * follows one of those starts after it: the flush that waited for a write,
-     * or the next range of a trim. A held command, and a flush that waits for
-     * it, finish only once the VM runs again.
-     */
-    AIO_WAIT_WHILE_UNLOCKED(NULL, nvme_ctrl_is_busy(n) &&
-                                  !nvme_ctrl_has_held(n));
 
     if (nvme_ctrl_has_held(n)) {
         error_setg(errp, "an NVMe command waits for the VM's resume "

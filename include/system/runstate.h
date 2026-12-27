@@ -140,6 +140,21 @@ bool vm_waits(void);
  * the VM does in RUN_STATE_IO_ERROR
  */
 void vm_clocks_stop(void);
+
+/**
+ * vm_add_settle_notifier: @notifier runs as the VM is stopped to be saved, once
+ * its vCPUs stand and before the drives are drained, for a VM that stood
+ * already too. A drain finishes the requests that a drive has. A device whose
+ * commands take several, one after the other, finishes the commands here: the
+ * save looks at which of the VM's memory changed before it asks the devices for
+ * their state, so what a device writes to the memory only then is lost.
+ *
+ * It must not wait for what only a VM that runs would finish. No other stop
+ * runs it, so a pause waits for a drain and no more. notifier_remove() takes it
+ * off.
+ */
+void vm_add_settle_notifier(Notifier *notifier);
+
 int vm_stop_force_state(RunState state);
 int vm_shutdown(void);
 void vm_set_suspended(bool suspended);
