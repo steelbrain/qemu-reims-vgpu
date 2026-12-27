@@ -13,6 +13,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #include "qemu/aio-wait.h"
 #include "qemu/bitmap.h"
 #include "qemu/bswap.h"
@@ -27,6 +28,10 @@
 #include "hw/block/read-ahead.h"
 #include "system/iothread.h"
 #include "system/runstate.h"
+
+/* On Windows it takes no path in UTF-8, which all of QEMU's are: use g_stat() */
+#undef stat
+#pragma GCC poison stat
 
 /* What the list counts in */
 #define UNIT       (64 * KiB)
@@ -145,10 +150,10 @@ static ListRange *list_load(ReadAhead *ra, uint32_t *count)
     ListHead *head;
     ListRange *ranges;
     uint64_t total = 0;
-    struct stat st;
+    GStatBuf st;
     size_t size;
 
-    if (stat(ra->path, &st) < 0 || !S_ISREG(st.st_mode) ||
+    if (g_stat(ra->path, &st) < 0 || !S_ISREG(st.st_mode) ||
         st.st_size > largest ||
         !g_file_get_contents(ra->path, &data, &size, NULL) ||
         size < sizeof(*head)) {
