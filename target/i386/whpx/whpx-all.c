@@ -3230,6 +3230,13 @@ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 
     if (running) {
         env->tsc_valid = false;
+    } else if (state == RUN_STATE_IO_ERROR && env_cpu(env) == first_cpu &&
+               whp_dispatch.WHvSuspendPartitionTime) {
+        /*
+         * A disk of the VM's does not answer, or is full, and the guest counts
+         * the time of a disk's command. Its time goes on with its first vCPU.
+         */
+        whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
     }
 }
 
@@ -3324,6 +3331,9 @@ int whpx_init_vcpu(CPUState *cpu)
     cpu->accel = vcpu;
     max_vcpu_index = max(max_vcpu_index, cpu->cpu_index);
     qemu_add_vm_change_state_handler(whpx_cpu_update_state, env);
+    if (whp_dispatch.WHvSuspendPartitionTime) {
+        vm_clocks_stop();
+    }
 
     env->emu_mmio_buf = g_new(char, 4096);
     /* Initialize XSAVE buffer page-aligned */
