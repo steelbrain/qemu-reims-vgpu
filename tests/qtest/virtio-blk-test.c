@@ -865,6 +865,127 @@ static void get_id_serial_short_trunc(void *obj, void *data,
     qvirtqueue_cleanup(blk_if->vdev->bus, vq, t_alloc);
 }
 
+#ifndef _WIN32
+/*
+ * The disk's thread writes the trace of an interrupt to a pipe right before it
+ * raises that interrupt. With the pipe full it stands there, with its request
+ * already counted as done, until the test empties the pipe.
+ */
+static int trace_pipe = -1;
+
+static void trace_pipe_empty(void)
+{
+    char buf[4096];
+
+    while (read(trace_pipe, buf, sizeof(buf)) > 0) {
+    }
+}
+
+static void trace_pipe_fill(void)
+{
+    char buf[4096] = { };
+    size_t size = sizeof(buf);
+
+    trace_pipe_empty();
+    while (size) {
+        if (write(trace_pipe, buf, size) < 0) {
+            g_assert_cmpint(errno, ==, EAGAIN);
+            size /= 2;
+        }
+    }
+}
+
+static void trace_pipe_destroy(void *path)
+{
+    close(trace_pipe);
+    unlink(path);
+    g_free(path);
+}
+
+static void *stop_iothread_setup(GString *cmd_line, void *arg)
+{
+    char *path = g_strdup_printf("%s/qtest-trace-%d", g_get_tmp_dir(),
+                                 getpid());
+
+    unlink(path);
+    g_assert_cmpint(mkfifo(path, 0600), ==, 0);
+    trace_pipe = open(path, O_RDWR | O_NONBLOCK);
+    g_assert_cmpint(trace_pipe, >=, 0);
+    g_test_queue_destroy(trace_pipe_destroy, path);
+
+    g_string_append_printf(cmd_line,
+                           " -object iothread,id=thread0"
+                           " -D %s -trace virtio_notify_irqfd_deferred_fn"
+                           " -drive if=none,id=drive0,file=%s,format=raw,"
+                           "auto-read-only=off",
+                           path, drive_create());
+    return arg;
+}
+
+static uint32_t read_sector(QTestState *qts, QVirtioDevice *dev, QVirtQueue *vq,
+                            QGuestAllocator *t_alloc)
+{
+    g_autofree char *data = g_malloc0(512);
+    QVirtioBlkReq req = { .type = VIRTIO_BLK_T_IN, .data = data };
+    uint64_t addr = virtio_blk_request(t_alloc, dev, &req, 512);
+    uint32_t head = qvirtqueue_add(qts, vq, addr, 16, false, true);
+
+    qvirtqueue_add(qts, vq, addr + 16, 512, true, true);
+    qvirtqueue_add(qts, vq, addr + 528, 1, true, false);
+    qvirtqueue_kick(qts, dev, vq, head);
+    return head;
+}
+
+/* The interrupt of a request that ends as the machine stops must not be lost */
+static void stop_iothread(void *obj, void *u_data, QGuestAllocator *t_alloc)
+{
+    QVirtioBlkPCI *blk = obj;
+    QVirtioPCIDevice *pdev = &blk->pci_vdev;
+    QVirtioDevice *dev = &pdev->vdev;
+    QTestState *qts = global_qtest;
+    QVirtQueue *vq;
+    QDict *response;
+    uint64_t features;
+    uint32_t head, done;
+
+    qpci_msix_enable(pdev->pdev);
+    features = qvirtio_get_features(dev);
+    features &= ~(QVIRTIO_F_BAD_FEATURE | (1u << VIRTIO_RING_F_INDIRECT_DESC) |
+                  (1u << VIRTIO_RING_F_EVENT_IDX) | (1u << VIRTIO_BLK_F_SCSI));
+    qvirtio_set_features(dev, features);
+    vq = qvirtqueue_setup(dev, t_alloc, 0);
+    qvirtqueue_pci_msix_setup(pdev, (QVirtQueuePCI *)vq, t_alloc, 1);
+    qvirtio_set_driver_ok(dev);
+
+    /* The read after this one waits until the disk is drained. */
+    qtest_qmp_assert_success(qts,
+                             "{ 'execute': 'block_set_io_throttle',"
+                             "  'arguments': { 'device': 'drive0',"
+                             "                 'bps': 1, 'bps_rd': 0,"
+                             "                 'bps_wr': 0, 'iops': 0,"
+                             "                 'iops_rd': 0, 'iops_wr': 0 } }");
+    head = read_sector(qts, dev, vq, t_alloc);
+    qvirtio_wait_used_elem(qts, dev, vq, head, NULL, QVIRTIO_BLK_TIMEOUT_US);
+
+    trace_pipe_fill();
+    head = read_sector(qts, dev, vq, t_alloc);
+    qtest_qmp_send(qts, "{ 'execute': 'stop' }");
+    /* Long enough for the stop to end, if it does not wait for the thread */
+    g_usleep(500 * 1000);
+    trace_pipe_empty();
+    response = qtest_qmp_receive(qts);
+    g_assert(qdict_haskey(response, "return"));
+    qobject_unref(response);
+
+    g_assert(qvirtqueue_get_buf(qts, vq, &done, NULL));
+    g_assert_cmpint(done, ==, head);
+    g_assert_true(dev->bus->get_queue_isr_status(dev, vq));
+
+    qpci_msix_disable(pdev->pdev);
+    qvirtqueue_cleanup(dev->bus, vq, t_alloc);
+}
+#endif
+
 static void *virtio_blk_test_setup(GString *cmd_line, void *arg)
 {
     char *tmp_path = drive_create();
@@ -896,6 +1017,14 @@ static void register_virtio_blk_test(void)
     qos_add_test("nxvirtq", "virtio-blk-pci",
                       test_nonexistent_virtqueue, &opts);
     qos_add_test("hotplug", "virtio-blk-pci", pci_hotplug, &opts);
+
+#ifndef _WIN32
+    qos_add_test("stop-iothread", "virtio-blk-pci", stop_iothread,
+                 &(QOSGraphTestOptions) {
+                     .before = stop_iothread_setup,
+                     .edge.extra_device_opts = "iothread=thread0",
+                 });
+#endif
 
     /* serial number tests */
     opts.edge.extra_device_opts = "serial=abc";
