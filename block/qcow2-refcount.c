@@ -885,6 +885,11 @@ change_refcount(BlockDriverState *bs, int64_t offset, int64_t length,
         if (refcount == 0) {
             void *table;
 
+            if (start_of_cluster(s, s->free_byte_offset) == cluster_offset) {
+                /* Compressed data must not go on behind what it held. */
+                s->free_byte_offset = 0;
+            }
+
             table = qcow2_cache_is_table_offset(s->refcount_block_cache,
                                                 offset);
             if (table != NULL) {
