@@ -6987,7 +6987,13 @@ void bdrv_activate_all(Error **errp)
     BdrvNextIterator it;
 
     GLOBAL_STATE_CODE();
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
+
+    /*
+     * A driver may open its image again, for which nothing may read it. The
+     * guest stands still, but another thread's requests go on.
+     */
+    bdrv_drain_all_begin();
+    bdrv_graph_rdlock_main_loop();
 
     for (bs = bdrv_first(&it); bs; bs = bdrv_next(&it)) {
         int ret;
@@ -6995,9 +7001,12 @@ void bdrv_activate_all(Error **errp)
         ret = bdrv_activate(bs, errp);
         if (ret < 0) {
             bdrv_next_cleanup(&it);
-            return;
+            break;
         }
     }
+
+    bdrv_graph_rdunlock_main_loop();
+    bdrv_drain_all_end();
 }
 
 static bool GRAPH_RDLOCK

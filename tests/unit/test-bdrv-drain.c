@@ -36,6 +36,7 @@ typedef struct BDRVTestState {
     int drain_count;
     AioContext *bh_indirection_ctx;
     bool sleep_in_drain_begin;
+    int invalidated;
 } BDRVTestState;
 
 static void coroutine_fn sleep_in_drain_begin(void *opaque)
@@ -103,6 +104,16 @@ static int bdrv_test_co_change_backing_file(BlockDriverState *bs,
     return 0;
 }
 
+/* A driver may drop its state here, so no request may be under way */
+static void coroutine_fn bdrv_test_co_invalidate_cache(BlockDriverState *bs,
+                                                       Error **errp)
+{
+    BDRVTestState *s = bs->opaque;
+
+    g_assert_cmpint(bs->quiesce_counter, >, 0);
+    s->invalidated++;
+}
+
 static BlockDriver bdrv_test = {
     .format_name            = "test",
     .instance_size          = sizeof(BDRVTestState),
@@ -113,6 +124,8 @@ static BlockDriver bdrv_test = {
 
     .bdrv_drain_begin       = bdrv_test_drain_begin,
     .bdrv_drain_end         = bdrv_test_drain_end,
+
+    .bdrv_co_invalidate_cache = bdrv_test_co_invalidate_cache,
 
     .bdrv_child_perm        = bdrv_default_perms,
 
@@ -2070,6 +2083,27 @@ static void test_replace_child_mid_drain(void)
     }
 }
 
+/* Disks that are activated again, as after a migration that failed */
+static void test_activate_all(void)
+{
+    BlockBackend *blk = blk_new(qemu_get_aio_context(),
+                                BLK_PERM_CONSISTENT_READ, BLK_PERM_ALL);
+    BlockDriverState *bs = bdrv_new_open_driver(&bdrv_test, "test-node",
+                                                BDRV_O_RDWR, &error_abort);
+    BDRVTestState *s = bs->opaque;
+
+    blk_insert_bs(blk, bs, &error_abort);
+
+    g_assert_cmpint(bdrv_inactivate_all(), ==, 0);
+    g_assert_cmpint(s->invalidated, ==, 0);
+    bdrv_activate_all(&error_abort);
+    g_assert_cmpint(s->invalidated, ==, 1);
+    g_assert_cmpint(bs->quiesce_counter, ==, 0);
+
+    bdrv_unref(bs);
+    blk_unref(blk);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -2129,6 +2163,7 @@ int main(int argc, char **argv)
     g_test_add_func("/bdrv-drain/attach/drain", test_append_to_drained);
 
     g_test_add_func("/bdrv-drain/set_aio_context", test_set_aio_context);
+    g_test_add_func("/bdrv-drain/activate_all", test_activate_all);
 
     g_test_add_func("/bdrv-drain/blockjob/commit_by_drained_end",
                     test_blockjob_commit_by_drained_end);
