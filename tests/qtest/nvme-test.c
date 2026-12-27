@@ -20,6 +20,7 @@
 #include "libqos/qgraph.h"
 #include "libqos/pci.h"
 #include "block/nvme.h"
+#include "read-ahead-starts.h"
 
 typedef struct QNvme QNvme;
 
@@ -1834,6 +1835,105 @@ static void nvmetest_stall_end(void *obj, void *data, QGuestAllocator *alloc)
     qos_invalidate_command_line();
 }
 
+/*
+ * Reading ahead, in QEMUs of the test's own, whose command line is the usual
+ * one but for the controller's drive, which has @drive in place of its name
+ */
+static QTestState *ahead_vm_start(FlushTest *t, const char *dir,
+                                  const char *disk, const char *drive,
+                                  const char *more)
+{
+    g_auto(GStrv) parts = g_strsplit(qos_get_current_command_line(),
+                                     "drive=drv0", -1);
+    g_autofree char *cmdline = NULL;
+    QGuestAllocator *alloc;
+    QTestState *qts;
+    QNvme *nvme;
+
+    g_assert_cmpint(g_strv_length(parts), ==, 2);
+    cmdline = g_strdup_printf("%s%s%s -drive id=disk,if=none,format=raw,file=%s"
+                              "%s 2>%s/log", parts[0], drive, parts[1], disk,
+                              more, dir);
+    qts = qtest_init(cmdline);
+    nvme = qos_allocate_objects(qts, &alloc);
+    flush_test_start(t, nvme, alloc);
+    return qts;
+}
+
+/* A start of a guest that reads its disk of @mib MiB at each of @reads */
+static Start start_reading(const char *dir, unsigned mib, const char *cache,
+                           const int *reads)
+{
+    g_autofree char *disk = read_ahead_disk(dir, mib);
+    g_autofree char *drive = g_strdup_printf(
+        "drive=disk,read-ahead=%s/" READ_AHEAD_LIST
+        ",x-read-ahead-seconds=1", dir);
+    FlushTest t = {};
+    QTestState *qts = ahead_vm_start(&t, dir, disk, drive, cache);
+    Start start;
+
+    for (; *reads >= 0; reads++) {
+        nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 1, t.buf, *reads * 2, 0, 7);
+        io_done(&t.sq[0], 1, NVME_SUCCESS);
+    }
+    start = read_ahead_said(dir, cache);
+    flush_test_end(&t);
+    qtest_quit(qts);
+    return start;
+}
+
+/* What a start reads, the next has in memory before */
+static void nvmetest_read_ahead(void *obj, void *data, QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    Start s = start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    g_assert_true(s.said);
+    g_assert_cmpint(s.ahead, ==, 0);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 0);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    s = start_reading(dir, 64, ",cache=writeback", far_reads());
+    g_assert_cmpint(s.ahead, ==, 2);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 33);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    /* Without the host's page cache there is no use in it */
+    s = start_reading(dir, 64, ",cache=none", far_reads());
+    g_assert_false(s.said);
+    read_ahead_dir_end(dir);
+}
+
+/* A namespace that goes while its disk is still read ahead */
+static void nvmetest_read_ahead_unplug(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *disk = read_ahead_disk(dir, 64);
+    g_autofree char *more = g_strdup_printf(
+        ",cache=writeback,throttling.iops-read=10 -device nvme-ns,id=ahead,"
+        "drive=disk,bus=nvme0,nsid=2,read-ahead=%s/" READ_AHEAD_LIST, dir);
+    FlushTest t = {};
+    QTestState *qts;
+
+    start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    qts = ahead_vm_start(&t, dir, disk, "drive=drv0", more);
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 2, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'device_del', 'arguments': "
+                             "{ 'id': 'ahead' } }");
+    qtest_qmp_eventwait(qts, "DEVICE_DELETED");
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 2, 1, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 2, NVME_SUCCESS);
+
+    flush_test_end(&t);
+    qtest_quit(qts);
+    read_ahead_dir_end(dir);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1979,6 +2079,15 @@ static void nvme_register_nodes(void)
     qos_add_test("doorbell-saved", "nvme", nvmetest_doorbell_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=doorbell-saved",
+    });
+
+    qos_add_test("read-ahead", "nvme", nvmetest_read_ahead,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-ahead",
+    });
+    qos_add_test("read-ahead-unplug", "nvme", nvmetest_read_ahead_unplug,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
     });
 
 #ifdef CONFIG_TRACE_LOG

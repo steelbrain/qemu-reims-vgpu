@@ -212,6 +212,7 @@
 #include "system/block-backend.h"
 #include "system/hostmem.h"
 #include "system/runstate.h"
+#include "hw/block/read-ahead.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_sriov.h"
 #include "system/spdm-socket.h"
@@ -4218,6 +4219,9 @@ static uint16_t nvme_read(NvmeCtrl *n, NvmeRequest *req)
         }
     }
 
+    data_offset = nvme_l2b(ns, slba);
+    read_ahead_note(ns->read_ahead, data_offset, data_size);
+
     if (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
         return nvme_dif_rw(n, req);
     }
@@ -4226,8 +4230,6 @@ static uint16_t nvme_read(NvmeCtrl *n, NvmeRequest *req)
     if (status) {
         goto invalid;
     }
-
-    data_offset = nvme_l2b(ns, slba);
 
     block_acct_start(blk_get_stats(blk), &req->acct, data_size,
                      BLOCK_ACCT_READ);
@@ -10486,6 +10488,10 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
 
     n->held_rerun = qdev_add_vm_change_state_handler(dev, nvme_run_held,
                                                      NULL, n);
+
+    if (n->namespace.blkconf.blk) {
+        nvme_ns_read_ahead(&n->namespace);
+    }
 }
 
 static void nvme_exit(PCIDevice *pci_dev)
@@ -10499,6 +10505,7 @@ static void nvme_exit(PCIDevice *pci_dev)
         n->held_rerun = NULL;
     }
 
+    nvme_ns_read_ahead_end(&n->namespace);
     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
 
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
@@ -10601,6 +10608,7 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("atomic.awun", NvmeCtrl, params.atomic_awun, 0),
     DEFINE_PROP_UINT16("atomic.awupf", NvmeCtrl, params.atomic_awupf, 0),
     DEFINE_PROP_BOOL("ocp", NvmeCtrl, params.ocp, false),
+    DEFINE_NVME_READ_AHEAD_PROPERTIES(NvmeCtrl, namespace.params),
 };
 
 static void nvme_get_smart_warning(Object *obj, Visitor *v, const char *name,

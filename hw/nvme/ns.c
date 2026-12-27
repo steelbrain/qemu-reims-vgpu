@@ -20,6 +20,7 @@
 #include "qemu/bitops.h"
 #include "system/system.h"
 #include "system/block-backend.h"
+#include "hw/block/read-ahead.h"
 #include "migration/vmstate.h"
 
 #include "nvme.h"
@@ -767,6 +768,21 @@ int nvme_ns_setup(NvmeNamespace *ns, Error **errp)
     return 0;
 }
 
+/* To be called last in a realization: only an unrealization ends it */
+void nvme_ns_read_ahead(NvmeNamespace *ns)
+{
+    if (ns->params.read_ahead) {
+        ns->read_ahead = read_ahead_new(ns->blkconf.blk, ns->params.read_ahead,
+                                        ns->params.x_read_ahead_seconds);
+    }
+}
+
+void nvme_ns_read_ahead_end(NvmeNamespace *ns)
+{
+    read_ahead_free(ns->read_ahead);
+    ns->read_ahead = NULL;
+}
+
 void nvme_ns_drain(NvmeNamespace *ns)
 {
     blk_drain(ns->blkconf.blk);
@@ -799,6 +815,7 @@ static void nvme_ns_unrealize(DeviceState *dev)
     NvmeSubsystem *subsys = ns->subsys;
     uint32_t nsid = ns->params.nsid;
 
+    nvme_ns_read_ahead_end(ns);
     nvme_ns_drain(ns);
     nvme_ns_forget_writes(ns);
     nvme_ns_shutdown(ns);
@@ -986,6 +1003,8 @@ static void nvme_ns_realize(DeviceState *dev, Error **errp)
                                  ns->bootindex_suffix);
         }
     }
+
+    nvme_ns_read_ahead(ns);
 }
 
 static const VMStateDescription nvme_vmstate_lbaf = {
@@ -1191,6 +1210,7 @@ static const Property nvme_ns_props[] = {
     DEFINE_PROP_UINT16("atomic.nabsn", NvmeNamespace, params.atomic.nabsn, 0),
     DEFINE_PROP_UINT16("atomic.nabspf", NvmeNamespace, params.atomic.nabspf, 0),
     DEFINE_PROP_UINT16("atomic.nabo", NvmeNamespace, params.atomic.nabo, 0),
+    DEFINE_NVME_READ_AHEAD_PROPERTIES(NvmeNamespace, params),
 };
 
 static void nvme_ns_class_init(ObjectClass *oc, const void *data)

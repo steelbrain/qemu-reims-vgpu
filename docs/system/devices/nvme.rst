@@ -53,6 +53,14 @@ parameters.
   Vendor ID. Set this to ``on`` to revert to the unallocated Intel ID
   previously used.
 
+``read-ahead=FILE``
+  Keep a list of what the guest read in the minute after its first read in
+  FILE, and at the next start read that into the host's page cache ahead of the
+  guest. It helps where the host has none of the disk in its memory, as after
+  the host's own start. FILE need not exist; one that belongs to another disk
+  has no effect. With ``cache=none`` or ``cache=directsync`` on the drive
+  nothing is read ahead. The ``nvme-ns`` device has the option too.
+
 ``ocp`` (default: ``off``)
   The Open Compute Project defines the Datacenter NVMe SSD Specification that
   sits on top of NVMe. It describes additional commands and NVMe behaviors

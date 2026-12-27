@@ -16,6 +16,7 @@
 #include "libqos/virtio.h"
 #include "libqos/virtio-pci.h"
 #include "standard-headers/linux/virtio_blk.h"
+#include "read-ahead-starts.h"
 
 #define VIRTIO_BLK_T_APPLE_BARRIER 0x10000
 
@@ -328,40 +329,20 @@ static void test_barrier_saved(void)
     disk_end(&d);
 }
 
-/*
- * Reading ahead. The disk is a file of @mib MiB; the guest reads it at each of
- * @reads, in KiB, up to a negative one. What the device says when the guest's
- * first second is over tells what was read ahead and what the guest read.
- */
-typedef struct Start {
-    unsigned ahead;     /* MiB */
-    unsigned reads;
-    unsigned listed;
-    unsigned saved;     /* MiB */
-    bool stays;         /* the list */
-    bool said;
-} Start;
-
+/* A start of a guest that reads its disk of @mib MiB at each of @reads */
 static Start start_reading(const char *dir, unsigned mib, const char *cache,
                            const int *reads)
 {
-    g_autofree char *disk = g_strdup_printf("%s/disk", dir);
-    g_autofree char *log = g_strdup_printf("%s/log", dir);
-    g_autofree char *text = NULL;
-    gint64 begin;
-    const char *said = NULL;
-    Start start = {};
+    g_autofree char *disk = read_ahead_disk(dir, mib);
     Disk d = {};
-    int fd = open(disk, O_RDWR | O_CREAT, 0600);
+    Start start;
 
-    g_assert_cmpint(fd, >=, 0);
-    g_assert_cmpint(ftruncate(fd, (off_t)mib << 20), ==, 0);
-    close(fd);
     d.qts = qtest_initf("-M virt -cpu max -m 512 -drive file=%s,format=raw,"
                         "if=none,id=disk,%s -device vmapple-virtio-blk-pci,"
                         "id=blk,variant=root,drive=disk,addr=%d,"
-                        "read-ahead=%s/list,x-read-ahead-seconds=1 2>%s",
-                        disk, cache, SLOT, dir, log);
+                        "read-ahead=%s/" READ_AHEAD_LIST
+                        ",x-read-ahead-seconds=1 2>%s/log",
+                        disk, cache, SLOT, dir, dir);
     disk_find(&d);
     for (; *reads >= 0; reads++) {
         uint64_t status = request_send_at(&d, VIRTIO_BLK_T_IN,
@@ -369,62 +350,9 @@ static Start start_reading(const char *dir, unsigned mib, const char *cache,
 
         g_assert_cmpint(request_wait(d.qts, status), ==, VIRTIO_BLK_S_OK);
     }
-    /* Without a page cache it says nothing */
-    begin = g_get_monotonic_time();
-    while (!said && g_get_monotonic_time() - begin < 3 * G_USEC_PER_SEC) {
-        g_usleep(20 * 1000);
-        g_free(text);
-        g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
-        said = strstr(text, "read-ahead: ");
-        said = said && strchr(said, '\n') ? said : NULL;
-    }
-    if (said) {
-        int n = sscanf(said, "read-ahead: %u MiB in %*f s; of the guest's %u "
-                       "reads in its first 1 s %u were in the list; the first "
-                       "came after %*f s; the new one has %u MiB",
-                       &start.ahead, &start.reads, &start.listed, &start.saved);
-
-        start.said = true;
-        start.stays = strstr(said, "the list stays as it is");
-        g_assert_cmpint(n, ==, start.stays ? 3 : 4);
-    }
+    start = read_ahead_said(dir, cache);
     disk_end(&d);
     return start;
-}
-
-static char *read_ahead_dir(void)
-{
-    char *dir = g_dir_make_tmp("read-ahead-XXXXXX", NULL);
-
-    g_assert_nonnull(dir);
-    return dir;
-}
-
-static void read_ahead_dir_end(char *dir)
-{
-    const char *files[] = { "disk", "list", "log" };
-
-    for (int i = 0; i < G_N_ELEMENTS(files); i++) {
-        g_autofree char *path = g_strdup_printf("%s/%s", dir, files[i]);
-
-        unlink(path);
-    }
-    /* Nothing else was left there */
-    g_assert_cmpint(rmdir(dir), ==, 0);
-    g_free(dir);
-}
-
-/* 32 pieces of 64 KiB, 1 MiB apart from the disk's end down, and one again */
-static const int *far_reads(void)
-{
-    static int reads[34];
-
-    for (int i = 0; i < 32; i++) {
-        reads[i] = (63 - i) * 1024;
-    }
-    reads[32] = reads[0] + 4;
-    reads[33] = -1;
-    return reads;
 }
 
 /* What a start reads, the next has in memory before */
@@ -468,7 +396,7 @@ static void test_read_ahead(void)
 static void test_read_ahead_bad_list(void)
 {
     char *dir = read_ahead_dir();
-    g_autofree char *list = g_strdup_printf("%s/list", dir);
+    g_autofree char *list = g_strdup_printf("%s/" READ_AHEAD_LIST, dir);
     g_autofree char *good = NULL;
     gsize size;
     Start s;
@@ -500,7 +428,7 @@ static void test_read_ahead_bad_list(void)
 static void test_read_ahead_no_cache(void)
 {
     char *dir = read_ahead_dir();
-    g_autofree char *list = g_strdup_printf("%s/list", dir);
+    g_autofree char *list = g_strdup_printf("%s/" READ_AHEAD_LIST, dir);
     Start s = start_reading(dir, 64, "cache=none", (int[]) { 0, -1 });
 
     g_assert_false(s.said);
