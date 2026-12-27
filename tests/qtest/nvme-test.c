@@ -1968,6 +1968,395 @@ static void nvmetest_read_ahead_unplug(void *obj, void *data,
     read_ahead_dir_end(dir);
 }
 
+/*
+ * A save with a command under way: the VM that loads it has the answer, and
+ * what the command did is done.
+ *
+ * QEMU stops the VM, takes a last look at which of its memory changed, hands
+ * the disk over, and then saves the devices. A drain lifts the limit of the
+ * drive's rate, so each of those lets the drive go on for a moment, and a
+ * command that needs the drive several times is in the middle at each.
+ *
+ * A copy cannot be under way in a save: a VM can be saved with the controller's
+ * own drive alone, whose Maximum Copy Length is 0, so that it refuses each.
+ */
+#define SAVED_MIB 4
+#define SAVED_BLOCKS 128
+#define SAVED_TO 1024
+#define SAVED_PIECES 16
+#define SAVED_READ_BLOCKS 4
+
+typedef enum SavedKind {
+    SAVED_TRIM_SHORT,
+    SAVED_TRIM,
+    SAVED_ZEROES,
+    SAVED_COMPARE,
+    SAVED_WRITE_FUA,
+    SAVED_READS,
+    SAVED_FLUSHES,
+    SAVED_FORMAT,
+    SAVED_STALLED,
+    SAVED_KINDS
+} SavedKind;
+
+static const char *const saved_names[SAVED_KINDS] = {
+    "saved-trim-short", "saved-trim", "saved-zeroes", "saved-compare",
+    "saved-write-fua", "saved-reads", "saved-flushes", "saved-format",
+    "saved-stalled"
+};
+
+/* Those that need the drive after the drain, saved from a running VM too */
+static const SavedKind saved_running[] = {
+    SAVED_TRIM_SHORT, SAVED_TRIM, SAVED_FLUSHES, SAVED_STALLED
+};
+
+/* What the disk has at first: no two blocks the same, and none zero */
+static void saved_pattern(uint8_t *data, size_t size)
+{
+    for (size_t i = 0; i < size; i++) {
+        data[i] = 1 + (i / 512 * 7 + i) % 251;
+    }
+}
+
+static char *saved_disk(void)
+{
+    g_autofree uint8_t *data = g_malloc(SAVED_MIB * MiB);
+    char *path = NULL;
+    int fd = g_file_open_tmp("qtest-nvme-XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    saved_pattern(data, SAVED_MIB * MiB);
+    g_assert_true(g_file_set_contents(path, (char *)data, SAVED_MIB * MiB,
+                                      NULL));
+    return path;
+}
+
+/*
+ * The usual command line, but for the controller's drive: it does two requests
+ * in a second, by the host's clock, as QEMU makes the throttle group before it
+ * knows of the test. With @by_block each block counts as one, so that a trim's
+ * range takes 4 s or more, and QEMU's drains alone let it go on in a save. Under
+ * @full its first write finds no space.
+ */
+static char *saved_command_line(const char *disk, bool by_block, bool full)
+{
+    g_auto(GStrv) parts = g_strsplit(qos_get_current_command_line(),
+                                     "drive=drv0", -1);
+
+    g_assert_cmpint(g_strv_length(parts), ==, 2);
+    return g_strdup_printf(
+        "%sdrive=slow%s -object throttle-group,id=slow-group,x-iops-total=2%s "
+        "-drive id=slow,if=none,discard=unmap,driver=throttle,"
+        "throttle-group=slow-group,file.driver=%s=%s",
+        parts[0], parts[1], by_block ? ",x-iops-size=512" : "",
+        full ? "blkdebug,file.inject-error.0.event=none,"
+               "file.inject-error.0.iotype=write,file.inject-error.0.errno=28,"
+               "file.inject-error.0.once=on,file.image.driver=file,"
+               "file.image.filename" : "file,file.filename", disk);
+}
+
+/* QTEST_QEMU_BINARY_SRC may name an older QEMU, whose state this one loads. */
+static void saved_vm_start(FlushTest *t, const char *cmdline)
+{
+    QGuestAllocator *alloc;
+    QTestState *qts = qtest_init_ext("QTEST_QEMU_BINARY_SRC", cmdline, NULL,
+                                     true);
+    QNvme *nvme = qos_allocate_objects(qts, &alloc);
+
+    flush_test_start(t, nvme, alloc);
+}
+
+/* The drive lets the first requests through at once and makes up for them. */
+static void saved_drive_slow(FlushTest *t)
+{
+    gint64 begun;
+
+    do {
+        begun = g_get_monotonic_time();
+        io_send(t, &t->sq[0], NVME_CMD_READ, 1, 100);
+        io_done(&t->sq[0], 100, NVME_SUCCESS);
+    } while (g_get_monotonic_time() - begun < 300 * 1000);
+}
+
+/* Sends the commands, whose answers saved_done() waits for */
+static void saved_send(FlushTest *t, SavedKind kind, bool running)
+{
+    NvmeDsmRange trim[SAVED_PIECES] = { };
+    int each = SAVED_BLOCKS / SAVED_PIECES;
+    int n = SAVED_PIECES;
+
+    switch (kind) {
+    case SAVED_TRIM_SHORT:
+        /*
+         * One for each stop, and one for the drain as the disk is handed over:
+         * it ends after the last look at the memory, but in time for the disk.
+         */
+        n = running ? 2 : 3;
+        each = SAVED_BLOCKS;
+        /* fall through */
+    case SAVED_TRIM:
+        for (int i = 0; i < n; i++) {
+            trim[i].slba = cpu_to_le64(SAVED_TO + i * 2 * each);
+            trim[i].nlb = cpu_to_le32(each);
+        }
+        qtest_memwrite(t->qts, t->buf, trim, sizeof(trim));
+        nvme_submit(&t->sq[0], NVME_CMD_DSM, 1, 1, t->buf, n - 1,
+                    NVME_DSMGMT_AD, 0);
+        break;
+    case SAVED_ZEROES:
+        nvme_submit(&t->sq[0], NVME_CMD_WRITE_ZEROES, 1, 1, 0, SAVED_TO, 0,
+                    SAVED_BLOCKS - 1);
+        break;
+    case SAVED_COMPARE:
+        /* What the read before has left there */
+        nvme_submit(&t->sq[0], NVME_CMD_COMPARE, 1, 1, t->buf, 0, 0, 0);
+        break;
+    case SAVED_WRITE_FUA:
+        nvme_submit(&t->sq[0], NVME_CMD_WRITE, 1, 1, t->buf, SAVED_TO, 0,
+                    NVME_RW_FUA << 16);
+        break;
+    case SAVED_READS:
+    case SAVED_STALLED:
+        for (int i = 0; i < SAVED_READ_BLOCKS; i++) {
+            nvme_submit(&t->sq[0], NVME_CMD_READ, 1 + i, 1,
+                        t->buf + i * 512, SAVED_TO + i, 0, 0);
+        }
+        break;
+    case SAVED_FLUSHES:
+        nvme_submit(&t->sq[0], NVME_CMD_WRITE, 1, 1, t->buf, SAVED_TO, 0, 0);
+        io_send(t, &t->sq[0], NVME_CMD_FLUSH, 1, 2);
+        io_send(t, &t->sq[1], NVME_CMD_FLUSH, 1, 3);
+        break;
+    case SAVED_FORMAT:
+        nvme_submit(&t->ctrl.admin_sq, NVME_ADM_CMD_FORMAT_NVM, 1, 1, 0, 0, 0,
+                    0);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static bool saved_reads(SavedKind kind)
+{
+    return kind == SAVED_READS || kind == SAVED_STALLED;
+}
+
+/* Each has its answer, and only one: the next is to the read after it. */
+static void saved_done(FlushTest *t, SavedKind kind)
+{
+    nvme_sq *sq = kind == SAVED_FORMAT ? &t->ctrl.admin_sq : &t->sq[0];
+    int n = saved_reads(kind) ? SAVED_READ_BLOCKS :
+            kind == SAVED_FLUSHES ? 2 : 1;
+    uint32_t done = 0;
+
+    /* The answers come in any order. */
+    for (int i = 0; i < n; i++) {
+        done |= 1u << io_next_done(sq, NVME_SUCCESS);
+    }
+    g_assert_cmphex(done, ==, ((1u << n) - 1) << 1);
+    if (kind == SAVED_FLUSHES) {
+        io_done(&t->sq[1], 3, NVME_SUCCESS);
+    }
+}
+
+/* What the guest has in @t->buf, and what the disk has once QEMU has ended */
+static void saved_check_read(FlushTest *t, const uint8_t *was)
+{
+    uint8_t got[SAVED_READ_BLOCKS * 512];
+
+    qtest_memread(t->qts, t->buf, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), was + SAVED_TO * 512, sizeof(got));
+}
+
+static void saved_check_disk(const char *disk, SavedKind kind,
+                             const uint8_t *was)
+{
+    g_autofree uint8_t *want = g_memdup2(was, SAVED_MIB * MiB);
+    g_autofree char *data = NULL;
+    uint8_t *to = want + SAVED_TO * 512;
+    gsize size;
+
+    switch (kind) {
+    case SAVED_TRIM_SHORT:
+    case SAVED_TRIM:
+        /* A trim may leave as much of it undone as it likes. */
+        return;
+    case SAVED_ZEROES:
+        memset(to, 0, SAVED_BLOCKS * 512);
+        break;
+    case SAVED_WRITE_FUA:
+    case SAVED_FLUSHES:
+        memcpy(to, was, 512);
+        break;
+    case SAVED_FORMAT:
+        memset(want, 0, SAVED_MIB * MiB);
+        break;
+    default:
+        break;
+    }
+    g_assert_true(g_file_get_contents(disk, &data, &size, NULL));
+    g_assert_cmpint(size, ==, SAVED_MIB * MiB);
+    g_assert_cmpint(memcmp(data, want, size), ==, 0);
+}
+
+static void saved_wait(QTestState *qts, const char *want)
+{
+    char status[16];
+
+    do {
+        QDict *reply = qtest_qmp_assert_success_ref(
+            qts, "{ 'execute': 'query-migrate' }");
+
+        g_strlcpy(status, qdict_get_try_str(reply, "status") ?: "",
+                  sizeof(status));
+        qobject_unref(reply);
+        if (strcmp(status, want)) {
+            g_assert_cmpstr(status, !=, "completed");
+            g_assert_cmpstr(status, !=, "failed");
+        }
+        g_usleep(1000);
+    } while (strcmp(status, want));
+}
+
+/*
+ * The VM is paused before the save, as whoever saves it to go on later does, or
+ * with @running runs until the save stops it.
+ */
+static void saved_and_loaded(SavedKind kind, bool running)
+{
+    g_autofree uint8_t *was = g_malloc(SAVED_MIB * MiB);
+    g_autofree char *disk = saved_disk();
+    g_autofree char *cmdline = saved_command_line(disk, true, false);
+    g_autofree char *path = g_strdup_printf("%s/nvme-saved-%d", g_get_tmp_dir(),
+                                            getpid());
+    g_autofree char *uri = g_strdup_printf("unix:%s", path);
+    g_autofree char *incoming = g_strdup_printf("%s -S -incoming defer",
+                                                cmdline);
+    FlushTest t = {};
+    QGuestAllocator *alloc;
+    QTestState *from, *to;
+    QNvme *nvme;
+
+    saved_pattern(was, SAVED_MIB * MiB);
+    saved_vm_start(&t, cmdline);
+    from = t.qts;
+    saved_drive_slow(&t);
+
+    to = qtest_init(incoming);
+    nvme = qos_allocate_objects(to, &alloc);
+    qpci_migrate_fixup(&nvme->dev, t.ctrl.pdev);
+
+    saved_send(&t, kind, running);
+    if (kind == SAVED_STALLED) {
+        /* The VM stands still for its disk as it is saved. */
+        qtest_clock_step(from, 26 * NANOSECONDS_PER_SECOND);
+        qtest_qmp_eventwait(from, "STOP");
+        stall_status(from, "io-error");
+    }
+    if (!running) {
+        qtest_qmp_assert_success(from, "{ 'execute': 'stop' }");
+    }
+    qtest_qmp_assert_success(to, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_assert_success(from, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    saved_wait(from, "completed");
+    saved_wait(to, "completed");
+    qtest_qmp_assert_success(to, "{ 'execute': 'cont' }");
+    migrate_allocator(t.ctrl.alloc, alloc);
+    /* After a save it ends at once by this alone. */
+    qtest_qmp_assert_success(from, "{ 'execute': 'quit' }");
+    qtest_wait_qemu(from);
+    qtest_quit(from);
+
+    t.ctrl.alloc = alloc;
+    t.ctrl.pdev = &nvme->dev;
+    t.qts = to;
+    saved_done(&t, kind);
+    if (saved_reads(kind)) {
+        saved_check_read(&t, was);
+    }
+    io_both(&t, 10);
+    flush_test_end(&t);
+    qtest_quit(to);
+    saved_check_disk(disk, kind, was);
+    unlink(path);
+    unlink(disk);
+}
+
+static void nvmetest_saved(void *obj, void *data, QGuestAllocator *alloc)
+{
+    saved_and_loaded((uintptr_t)data, false);
+}
+
+static void nvmetest_saved_running(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    saved_and_loaded((uintptr_t)data, true);
+}
+
+/*
+ * A write that finds the host's disk full as QEMU stops the VM for the save:
+ * the save is refused rather than waiting for a write that only the VM's resume
+ * runs again, and the VM has one answer, with the write done.
+ */
+static void nvmetest_saved_full(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree uint8_t *was = g_malloc(SAVED_MIB * MiB);
+    g_autofree char *disk = saved_disk();
+    g_autofree char *cmdline = saved_command_line(disk, true, true);
+    FlushTest t = {};
+
+    saved_pattern(was, SAVED_MIB * MiB);
+    saved_vm_start(&t, cmdline);
+    saved_drive_slow(&t);
+    saved_send(&t, SAVED_WRITE_FUA, true);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': 'exec:cat > /dev/null' } }");
+    saved_wait(t.qts, "failed");
+
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    saved_done(&t, SAVED_WRITE_FUA);
+    io_both(&t, 10);
+    flush_test_end(&t);
+    qtest_quit(t.qts);
+    saved_check_disk(disk, SAVED_WRITE_FUA, was);
+    unlink(disk);
+}
+
+/* A VM that is only paused has each answer too, and none twice. */
+static void nvmetest_paused(void *obj, void *data, QGuestAllocator *alloc)
+{
+    g_autofree uint8_t *was = g_malloc(SAVED_MIB * MiB);
+
+    saved_pattern(was, SAVED_MIB * MiB);
+    for (SavedKind kind = 0; kind < SAVED_STALLED; kind++) {
+        g_autofree char *disk = saved_disk();
+        g_autofree char *cmdline = saved_command_line(disk, false, false);
+        FlushTest t = {};
+
+        g_test_message("%s", saved_names[kind]);
+        saved_vm_start(&t, cmdline);
+        saved_drive_slow(&t);
+        saved_send(&t, kind, false);
+        for (int i = 0; i < 2; i++) {
+            qtest_qmp_assert_success(t.qts, "{ 'execute': 'stop' }");
+            g_usleep(50 * 1000);
+            qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+        }
+        saved_done(&t, kind);
+        if (saved_reads(kind)) {
+            saved_check_read(&t, was);
+        }
+        io_both(&t, 10);
+        flush_test_end(&t);
+        qtest_quit(t.qts);
+        saved_check_disk(disk, kind, was);
+        unlink(disk);
+    }
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -2058,6 +2447,32 @@ static void nvme_register_nodes(void)
     qos_add_test("flush-saved", "nvme", nvmetest_flush_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=flush-saved",
+    });
+
+    for (uintptr_t kind = 0; kind < SAVED_KINDS; kind++) {
+        qos_add_test(saved_names[kind], "nvme", nvmetest_saved,
+                     &(QOSGraphTestOptions) {
+            .edge.extra_device_opts = "id=nvme-saved",
+            .arg = (void *)kind,
+        });
+    }
+    for (int i = 0; i < ARRAY_SIZE(saved_running); i++) {
+        g_autofree char *name = g_strdup_printf("%s-running",
+                                                saved_names[saved_running[i]]);
+
+        qos_add_test(name, "nvme", nvmetest_saved_running,
+                     &(QOSGraphTestOptions) {
+            .edge.extra_device_opts = "id=nvme-saved-running",
+            .arg = (void *)(uintptr_t)saved_running[i],
+        });
+    }
+    qos_add_test("saved-full", "nvme", nvmetest_saved_full,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-saved-full",
+    });
+    qos_add_test("paused", "nvme", nvmetest_paused,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-paused",
     });
 
     qos_add_test("trim-slow", "nvme", nvmetest_trim_slow,
