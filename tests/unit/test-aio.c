@@ -12,6 +12,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/aio.h"
+#include "qemu/aio-wait.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "qemu/sockets.h"
@@ -830,6 +831,106 @@ static void test_worker_thread_co_enter(void)
     g_assert(!aio_poll(ctx, false));
 }
 
+/*
+ * A vCPU's thread waits for a synchronous request while the main loop sleeps,
+ * with nothing to wake it but what that wait leaves behind: a timer, or
+ * another request's bottom half.
+ */
+typedef struct {
+    GPollFD fds[64];
+    int n;
+    int priority;
+    QEMUTimer later;
+    bool by_timer;
+    bool done;
+    bool came;
+} NestedWaitData;
+
+/* All that the main loop does until it sleeps */
+static void nested_wait_sleep(NestedWaitData *data)
+{
+    GMainContext *main_context = g_main_context_default();
+    int timeout;
+
+    while (g_main_context_iteration(NULL, false)) {
+    }
+    g_assert(g_main_context_acquire(main_context));
+    g_main_context_prepare(main_context, &data->priority);
+    data->n = g_main_context_query(main_context, data->priority, &timeout,
+                                   data->fds, ARRAY_SIZE(data->fds));
+    g_assert_cmpint(data->n, <=, ARRAY_SIZE(data->fds));
+    g_assert_cmpint(timeout, ==, -1);
+}
+
+/* It is only now that the main loop's thread gets a CPU. */
+static void nested_wait_wake(NestedWaitData *data)
+{
+    GMainContext *main_context = g_main_context_default();
+
+    g_assert(!data->came);
+    g_assert_cmpint(g_poll(data->fds, data->n, 0), >, 0);
+    if (g_main_context_check(main_context, data->priority, data->fds,
+                             data->n)) {
+        g_main_context_dispatch(main_context);
+    }
+    g_main_context_release(main_context);
+    while (!data->came) {
+        g_main_context_iteration(NULL, true);
+    }
+}
+
+static void nested_later_cb(void *opaque)
+{
+    NestedWaitData *data = opaque;
+
+    data->came = true;
+}
+
+/*
+ * The end of the request that the vCPU's thread waits for. What it leaves
+ * comes at the worst moment: behind the last look at bottom halves and
+ * timers, before the event notifier is cleared.
+ */
+static void nested_end_cb(void *opaque)
+{
+    NestedWaitData *data = opaque;
+
+    if (data->by_timer) {
+        timer_mod(&data->later,
+                  qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 50 * SCALE_MS);
+    } else {
+        aio_bh_schedule_oneshot(ctx, nested_later_cb, data);
+    }
+    data->done = true;
+    aio_wait_kick();
+}
+
+static void *nested_request(void *opaque)
+{
+    /* 1 is the main loop's, which "sleeps"; the vCPU's thread adds 2. */
+    while (qatomic_read(&ctx->notify_me) < 2) {
+        g_usleep(100);
+    }
+    g_usleep(5 * 1000);
+    aio_bh_schedule_oneshot(ctx, nested_end_cb, opaque);
+    return NULL;
+}
+
+static void test_source_nested_wait(const void *by_timer)
+{
+    NestedWaitData data = { .by_timer = by_timer != NULL };
+    QemuThread worker;
+
+    aio_timer_init(ctx, &data.later, QEMU_CLOCK_REALTIME, SCALE_NS,
+                   nested_later_cb, &data);
+    nested_wait_sleep(&data);
+    qemu_thread_create(&worker, "test_nested_request", nested_request, &data,
+                       QEMU_THREAD_JOINABLE);
+    AIO_WAIT_WHILE_UNLOCKED(NULL, !data.done);
+    qemu_thread_join(&worker);
+    nested_wait_wake(&data);
+}
+
 /* End of tests.  */
 
 int main(int argc, char **argv)
@@ -869,5 +970,9 @@ int main(int argc, char **argv)
     g_test_add_func("/aio-gsource/event/wait/no-flush-cb",  test_source_wait_event_notifier_noflush);
     g_test_add_func("/aio-gsource/event/flush",             test_source_flush_event_notifier);
     g_test_add_func("/aio-gsource/timer/schedule",          test_source_timer_schedule);
+    g_test_add_data_func("/aio-gsource/nested-wait/timer", ctx,
+                         test_source_nested_wait);
+    g_test_add_data_func("/aio-gsource/nested-wait/bh", NULL,
+                         test_source_nested_wait);
     return g_test_run();
 }

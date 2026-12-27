@@ -96,6 +96,15 @@ extern AioWait global_aio_wait;
             waited_ = true;                                        \
         }                                                          \
     }                                                              \
+    if (waited_) {                                                 \
+        /*                                                         \
+         * A vCPU's thread may have polled the main loop's context \
+         * here while the main loop sleeps in poll(), and taken    \
+         * away the wakeup for a bottom half, a timer or a file    \
+         * descriptor that is still to come. So wake it once more. \
+         */                                                        \
+        aio_notify(qemu_get_aio_context());                        \
+    }                                                              \
     qatomic_dec(&wait_->num_waiters);                              \
     waited_; })
 
