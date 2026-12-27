@@ -218,6 +218,12 @@ static void nvme_init_cq(nvme_ctrl *ctrl, nvme_cq *cq, uint16_t db_idx,
 
     cq->phys_cqe = guest_alloc(ctrl->alloc, sizeof(NvmeCqe) * size);
     g_assert(cq->phys_cqe);
+    /*
+     * A driver clears the entries' phase tags first. A test with the command
+     * line of the one before it runs on that one's QEMU, reset, whose memory
+     * still holds its answers.
+     */
+    qtest_memset(ctrl->pdev->bus->qts, cq->phys_cqe, 0, sizeof(NvmeCqe) * size);
 
     g_test_message("cq %p db_idx %u cqe 0x%" PRIx64, cq, db_idx, cq->phys_cqe);
     cq->head = 0;
