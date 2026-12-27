@@ -4392,6 +4392,7 @@ qcow2_co_pwrite_zeroes(BlockDriverState *bs, int64_t offset, int64_t bytes,
 static int coroutine_fn GRAPH_RDLOCK
 qcow2_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
 {
+    bool below_is_zero;
     int ret;
     BDRVQcow2State *s = bs->opaque;
 
@@ -4411,11 +4412,14 @@ qcow2_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
         }
     }
 
+    /* This asks for the image's own tables too, so it can't be done below. */
+    below_is_zero = !bs->backing || bdrv_co_is_zero_fast(bs, offset, bytes) > 0;
+
     qemu_co_mutex_lock(&s->lock);
     ret = qcow2_co_flush_replaced(bs);
     if (ret >= 0) {
         ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_REQUEST,
-                                    false);
+                                    false, below_is_zero);
     }
     qemu_co_mutex_unlock(&s->lock);
     return ret;
@@ -4630,7 +4634,7 @@ qcow2_co_truncate(BlockDriverState *bs, int64_t offset, bool exact,
         ret = qcow2_cluster_discard(bs, ROUND_UP(offset, s->cluster_size),
                                     old_length - ROUND_UP(offset,
                                                           s->cluster_size),
-                                    QCOW2_DISCARD_ALWAYS, true);
+                                    QCOW2_DISCARD_ALWAYS, true, false);
         if (ret < 0) {
             error_setg_errno(errp, -ret, "Failed to discard cropped clusters");
             goto fail;
@@ -5339,7 +5343,7 @@ static int GRAPH_RDLOCK qcow2_make_empty(BlockDriverState *bs)
          * which will ideally result in an actually smaller image file, as
          * is probably desired. */
         ret = qcow2_cluster_discard(bs, offset, MIN(step, end_offset - offset),
-                                    QCOW2_DISCARD_SNAPSHOT, true);
+                                    QCOW2_DISCARD_SNAPSHOT, true, false);
         if (ret < 0) {
             break;
         }

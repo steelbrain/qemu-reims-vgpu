@@ -171,6 +171,7 @@ if have_block
   endif
   # it overrides the C library's calls, which only a dynamic libc lets it
   if host_os == 'linux' and not get_option('prefer_static')
+    tests += {'test-discard': [testblock]}
     tests += {'test-file-quota': [testblock]}
   endif
   if host_os != 'windows'

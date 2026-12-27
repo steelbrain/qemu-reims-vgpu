@@ -2050,9 +2050,63 @@ discard_in_l2_slice(BlockDriverState *bs, uint64_t offset, uint64_t nb_clusters,
     return nb_clusters;
 }
 
+/*
+ * How many of @nb_clusters, from @offset on, a guest's discard is through with
+ * before it starts, or -errno. A discard has to make an L2 table where there is
+ * none, and to copy one that a snapshot shares, and each flushes the image's
+ * file twice with s->lock held (l2_allocate()). macOS discards all of its free
+ * space as it starts, which names every table of the image.
+ *
+ * Neither has to be where the image has no cluster to give back and the range
+ * reads as zeros already: where there is no table, and at the clusters of a
+ * shared table that have no place in the file or are marked as zeros. The space
+ * of a marked one was given back as it was marked.
+ *
+ * What has no place in the file reads as the backing file does. @below_is_zero
+ * says that this is zeros too, from @offset to the end of the discard.
+ */
+static int64_t GRAPH_RDLOCK
+discard_has_nothing_in(BlockDriverState *bs, uint64_t offset,
+                       uint64_t nb_clusters, bool below_is_zero)
+{
+    BDRVQcow2State *s = bs->opaque;
+    uint64_t l1_index = offset_to_l1_index(s, offset);
+    uint64_t l1_entry = l1_index < s->l1_size ? s->l1_table[l1_index] : 0;
+    uint64_t *l2_slice;
+    int l2_index, i, ret;
+
+    if (!(l1_entry & L1E_OFFSET_MASK)) {
+        return !below_is_zero ? 0 :
+               MIN(nb_clusters, s->l2_size - offset_to_l2_index(s, offset));
+    }
+    if ((l1_entry & QCOW_OFLAG_COPIED) || has_subclusters(s) ||
+        offset_into_cluster(s, l1_entry & L1E_OFFSET_MASK)) {
+        return 0;
+    }
+
+    ret = l2_load(bs, offset, l1_entry & L1E_OFFSET_MASK, &l2_slice);
+    if (ret < 0) {
+        return ret;
+    }
+    l2_index = offset_to_l2_slice_index(s, offset);
+    nb_clusters = MIN(nb_clusters, s->l2_slice_size - l2_index);
+    for (i = 0; i < nb_clusters; i++) {
+        QCow2ClusterType type =
+            qcow2_get_cluster_type(bs, get_l2_entry(s, l2_slice, l2_index + i));
+
+        if (type != QCOW2_CLUSTER_ZERO_PLAIN &&
+            type != QCOW2_CLUSTER_ZERO_ALLOC &&
+            (type != QCOW2_CLUSTER_UNALLOCATED || !below_is_zero)) {
+            break;
+        }
+    }
+    qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
+    return i;
+}
+
 int qcow2_cluster_discard(BlockDriverState *bs, uint64_t offset,
                           uint64_t bytes, enum qcow2_discard_type type,
-                          bool full_discard)
+                          bool full_discard, bool below_is_zero)
 {
     BDRVQcow2State *s = bs->opaque;
     uint64_t end_offset = offset + bytes;
@@ -2080,8 +2134,15 @@ int qcow2_cluster_discard(BlockDriverState *bs, uint64_t offset,
 
     /* Each L2 slice is handled by its own loop iteration */
     while (nb_clusters > 0) {
-        cleared = discard_in_l2_slice(bs, offset, nb_clusters, type,
-                                      full_discard);
+        cleared = 0;
+        if (type == QCOW2_DISCARD_REQUEST && !full_discard) {
+            cleared = discard_has_nothing_in(bs, offset, nb_clusters,
+                                             below_is_zero);
+        }
+        if (cleared == 0) {
+            cleared = discard_in_l2_slice(bs, offset, nb_clusters, type,
+                                          full_discard);
+        }
         if (cleared < 0) {
             ret = cleared;
             goto fail;
@@ -2262,7 +2323,7 @@ int coroutine_fn qcow2_subcluster_zeroize(BlockDriverState *bs, uint64_t offset,
     if (s->qcow_version < 3) {
         if (!bs->backing) {
             return qcow2_cluster_discard(bs, offset, bytes,
-                                         QCOW2_DISCARD_REQUEST, false);
+                                         QCOW2_DISCARD_REQUEST, false, true);
         }
         return -ENOTSUP;
     }
