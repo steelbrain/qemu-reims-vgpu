@@ -98,6 +98,7 @@ qtests_i386 = \
    ['reims-graphics-load-test'] : []) +                                                     \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
   (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
+  (host_os == 'linux' ? ['load-tsc-test'] : []) +                                           \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \

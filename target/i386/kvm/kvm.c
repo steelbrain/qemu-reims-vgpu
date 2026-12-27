@@ -70,6 +70,7 @@
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
 #include "migration/blocker.h"
+#include "migration/misc.h"
 #include "exec/memattrs.h"
 #include "exec/target_page.h"
 #include "trace.h"
@@ -856,14 +857,29 @@ static void kvm_queue_exception(CPUX86State *env,
 }
 
 /*
- * A VM that stands still because a disk of its does not answer, or is full, has
- * a guest that counts the time of a disk's command by its TSC, which KVM lets
- * run on over a stop. As it runs again the vCPUs' TSCs go on from where they
- * were, each by the same step back, so they stay equal.
+ * KVM lets the vCPUs' TSCs run on while a VM stands still. As it runs again,
+ * they go on from where they were, each by the same step back, so they stay
+ * equal:
+ *  - after a stop for a disk that does not answer, or is full: the guest
+ *    counts the time of a disk's command by its TSC;
+ *  - after a stop a save was made in, where the VM runs on in this QEMU, as
+ *    after a save that was refused or given up (kvm_tsc_mig_notify);
+ *  - after a load, from the TSC it gave (kvm_hold_loaded_tsc).
+ * On a busy host each of the last two can take over a second, and a guest that
+ * counted it gives up waits it had only begun, some of which it does not take
+ * up again: macOS plays no more video in a process whose wait for a frame ended
+ * so. A device that tells the guest of each stop has it set its clock.
  */
 static struct kvm_device_attr kvm_tsc_offset_attr(uint64_t *offset);
+static int kvm_put_tscdeadline_msr(X86CPU *cpu);
 
-static bool tsc_held;
+static enum {
+    TSC_RUNS_ON,
+    TSC_HELD,
+    TSC_HELD_LOADED,
+} tsc_held;
+static uint64_t tsc_at_stop;    /* vCPU 0's */
+static bool tsc_at_stop_known;
 
 static bool kvm_tsc_can_stop(CPUState *cs)
 {
@@ -872,32 +888,67 @@ static bool kvm_tsc_can_stop(CPUState *cs)
     return !is_tdx_vm() && !kvm_vcpu_ioctl(cs, KVM_HAS_DEVICE_ATTR, &attr);
 }
 
+/* vCPU 0 has just been given a loaded VM's TSC. */
+static void kvm_hold_loaded_tsc(void)
+{
+    if (kvm_tsc_can_stop(first_cpu) &&
+        kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC,
+                        &tsc_at_stop) >= 0) {
+        tsc_held = TSC_HELD_LOADED;
+    }
+}
+
 static void kvm_hold_tsc(bool running, RunState state)
 {
-    static uint64_t at_stop;
+    bool loaded = tsc_held == TSC_HELD_LOADED;
     uint64_t now, offset;
     struct kvm_device_attr attr = kvm_tsc_offset_attr(&offset);
     CPUState *cs;
 
     if (!running) {
-        tsc_held = state == RUN_STATE_IO_ERROR && kvm_tsc_can_stop(first_cpu) &&
-                   kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC,
-                                   &at_stop) >= 0;
+        tsc_at_stop_known = kvm_tsc_can_stop(first_cpu) &&
+                            kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC,
+                                            &tsc_at_stop) >= 0;
+        tsc_held = tsc_at_stop_known && (state == RUN_STATE_IO_ERROR ||
+                                         state == RUN_STATE_SAVE_VM) ?
+                   TSC_HELD : TSC_RUNS_ON;
         return;
     }
-    if (!tsc_held ||
+    if (tsc_held == TSC_RUNS_ON ||
         kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC, &now) < 0) {
         return;
     }
-    tsc_held = false;
+    tsc_held = TSC_RUNS_ON;
     CPU_FOREACH(cs) {
+        X86CPU *cpu = X86_CPU(cs);
+
         if (kvm_vcpu_ioctl(cs, KVM_GET_DEVICE_ATTR, &attr) < 0) {
             continue;
         }
-        offset -= now - at_stop;
+        offset -= now - tsc_at_stop;
         kvm_vcpu_ioctl(cs, KVM_SET_DEVICE_ATTR, &attr);
+        /* KVM set the timer's end by the TSC as the load gave it. */
+        if (loaded && cpu->env.tsc_deadline) {
+            kvm_put_tscdeadline_msr(cpu);
+        }
     }
 }
+
+/*
+ * A save to a file or a socket is made of a VM that whoever asked for it has
+ * stopped, or that QEMU stops for its end: either stop is the save's.
+ */
+static int kvm_tsc_mig_notify(NotifierWithReturn *notify, MigrationEvent *e,
+                              Error **errp)
+{
+    if (e->type != MIG_EVENT_INCOMING_FAILED && tsc_held == TSC_RUNS_ON &&
+        tsc_at_stop_known && !runstate_is_running()) {
+        tsc_held = TSC_HELD;
+    }
+    return 0;
+}
+
+static NotifierWithReturn kvm_tsc_mig_notifier;
 
 static void cpu_update_state(void *opaque, bool running, RunState state)
 {
@@ -2588,6 +2639,9 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
     }
 
     cpu->vmsentry = qemu_add_vm_change_state_handler(cpu_update_state, env);
+    if (!kvm_tsc_mig_notifier.notify) {
+        migration_add_notifier(&kvm_tsc_mig_notifier, kvm_tsc_mig_notify);
+    }
     if (kvm_tsc_can_stop(cs)) {
         vm_clocks_stop();
     }
@@ -5898,9 +5952,10 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
      * root operation upon vCPU reset. kvm_put_msr_feature_control() should also
      * precede kvm_put_nested_state() when 'real' nested state is set.
      */
-    /* A reset or a load gives the vCPUs TSCs of its own. */
-    if (level >= KVM_PUT_RESET_STATE) {
-        tsc_held = false;
+    /* A reset or a load gives the vCPUs TSCs of its own, vCPU 0 first. */
+    if (level >= KVM_PUT_RESET_STATE && cpu == first_cpu) {
+        tsc_held = TSC_RUNS_ON;
+        tsc_at_stop_known = false;
     }
 
     if (level >= KVM_PUT_RESET_STATE) {
@@ -5972,6 +6027,11 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
     if (ret < 0) {
         error_setg_errno(errp, -ret, "Failed to set MSRs");
         return ret;
+    }
+    /* A VM that starts has no TSC to go on from. */
+    if (level == KVM_PUT_FULL_STATE && cpu == first_cpu &&
+        !runstate_is_running() && x86_cpu->env.tsc) {
+        kvm_hold_loaded_tsc();
     }
     if (kvm_tsc_by_offset(cpu, level)) {
         ret = kvm_put_tsc_offset(x86_cpu);
