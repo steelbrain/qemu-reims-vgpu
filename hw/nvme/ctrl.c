@@ -1690,9 +1690,77 @@ static void nvme_post_cqes_at_once(NvmeCQueue *cq)
 
 static void nvme_unorder_write(NvmeRequest *req);
 
+/*
+ * A guest gives a disk's command some time, and may take its disk for broken
+ * after it: macOS panics after 43 seconds. So where the host does not answer a
+ * command for this long, the VM stands still, the guest's clocks with it, until
+ * no command has waited longer.
+ */
+#define NVME_STALL_NS (25 * NANOSECONDS_PER_SECOND)
+
+/* When the I/O command that waits longest came, by the guest's clock */
+static int64_t nvme_oldest_ns(NvmeCtrl *n)
+{
+    int64_t oldest = INT64_MAX;
+
+    for (int i = 1; i < n->num_queues; i++) {
+        NvmeRequest *req = n->sq[i] ? QTAILQ_FIRST(&n->sq[i]->out_req_list) :
+                                      NULL;
+
+        /* One that failed waits for the VM's resume (nvme_run_held()). */
+        while (req && req->held) {
+            req = QTAILQ_NEXT(req, entry);
+        }
+        if (req) {
+            oldest = MIN(oldest, req->start_ns);
+        }
+    }
+    return oldest;
+}
+
+static void nvme_stall_check(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int64_t oldest = nvme_oldest_ns(n);
+
+    if (oldest == INT64_MAX) {
+        return;
+    }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - oldest < NVME_STALL_NS) {
+        timer_mod_ns(n->stall_timer, oldest + NVME_STALL_NS);
+        return;
+    }
+    n->stalled = vm_wait_begin();
+    trace_pci_nvme_stall(n->stalled);
+}
+
+/* The VM's stop also stops the clock, which a timer of its must not wait for. */
+static void nvme_stall_timer(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+
+    qemu_bh_schedule(n->stall_bh);
+}
+
+static void nvme_stall_over(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int64_t oldest = nvme_oldest_ns(n);
+
+    if (!n->stalled ||
+        (oldest != INT64_MAX &&
+         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - oldest >= NVME_STALL_NS)) {
+        return;
+    }
+    n->stalled = false;
+    trace_pci_nvme_stall(false);
+    vm_wait_end();
+}
+
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
     NvmeSQueue *sq = req->sq;
+    NvmeCtrl *n = sq->ctrl;
     bool at_once;
 
     assert(cq->cqid == req->sq->cqid);
@@ -1725,6 +1793,9 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
     }
 
     nvme_unorder_write(req);
+    if (n->stalled) {
+        qemu_bh_schedule(n->stall_over_bh);
+    }
 
     /* A flush that waited for this write may have posted both answers. */
     if (at_once && !QTAILQ_EMPTY(&cq->req_list)) {
@@ -5238,6 +5309,8 @@ static void nvme_run_held(void *opaque, bool running, RunState state)
     if (!running) {
         return;
     }
+    n->stalled = false;
+    timer_mod_ns(n->stall_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 
     /*
      * A save cancels the queues' bottom halves (nvme_ctrl_pre_save()), and a VM
@@ -8667,6 +8740,12 @@ static void nvme_process_sq(void *opaque)
         if (sq->sqid && atomic) {
             req->atomic_write = cmd_is_atomic;
         }
+        if (sq->sqid) {
+            req->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            if (!timer_pending(n->stall_timer)) {
+                timer_mod_ns(n->stall_timer, req->start_ns + NVME_STALL_NS);
+            }
+        }
 
         status = sq->sqid ? nvme_io_cmd(n, req) :
             nvme_admin_cmd(n, req);
@@ -8761,6 +8840,10 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
         if (n->cq[i] != NULL) {
             nvme_free_cq(n->cq[i], n);
         }
+    }
+
+    if (n->stalled) {
+        qemu_bh_schedule(n->stall_over_bh);
     }
 
     while (!QTAILQ_EMPTY(&n->aer_queue)) {
@@ -9614,6 +9697,9 @@ static void nvme_init_state(NvmeCtrl *n)
     n->cq = g_new0(NvmeCQueue *, n->num_queues);
     n->noted_cqs = bitmap_new(n->num_queues);
     n->noted_bh = qemu_bh_new(nvme_take_noted, n);
+    n->stall_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvme_stall_timer, n);
+    n->stall_bh = qemu_bh_new(nvme_stall_check, n);
+    n->stall_over_bh = qemu_bh_new(nvme_stall_over, n);
     n->temperature = NVME_TEMPERATURE;
     n->features.temp_thresh_hi = NVME_TEMPERATURE_WARNING;
     n->starttime_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
@@ -10433,6 +10519,9 @@ static void nvme_exit(PCIDevice *pci_dev)
     }
 
     qemu_bh_delete(n->noted_bh);
+    timer_free(n->stall_timer);
+    qemu_bh_delete(n->stall_bh);
+    qemu_bh_delete(n->stall_over_bh);
     g_free(n->noted_cqs);
     g_free(n->cq);
     /* A vCPU may still ring a doorbell, whose bottom half finds no queue. */

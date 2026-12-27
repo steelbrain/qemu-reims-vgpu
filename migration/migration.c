@@ -3607,7 +3607,8 @@ static void migration_iteration_finish(MigrationState *s)
             }
         } else {
             if (runstate_check(RUN_STATE_FINISH_MIGRATE)) {
-                runstate_set(s->vm_old_state);
+                /* One that waited for its disk (vm_wait_begin()) runs on. */
+                vm_resume(s->vm_old_state);
             }
         }
         break;

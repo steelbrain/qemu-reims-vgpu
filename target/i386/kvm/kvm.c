@@ -855,12 +855,59 @@ static void kvm_queue_exception(CPUX86State *env,
     }
 }
 
+/*
+ * A VM that stands still because a disk of its does not answer, or is full, has
+ * a guest that counts the time of a disk's command by its TSC, which KVM lets
+ * run on over a stop. As it runs again the vCPUs' TSCs go on from where they
+ * were, each by the same step back, so they stay equal.
+ */
+static struct kvm_device_attr kvm_tsc_offset_attr(uint64_t *offset);
+
+static bool tsc_held;
+
+static bool kvm_tsc_can_stop(CPUState *cs)
+{
+    struct kvm_device_attr attr = kvm_tsc_offset_attr(NULL);
+
+    return !is_tdx_vm() && !kvm_vcpu_ioctl(cs, KVM_HAS_DEVICE_ATTR, &attr);
+}
+
+static void kvm_hold_tsc(bool running, RunState state)
+{
+    static uint64_t at_stop;
+    uint64_t now, offset;
+    struct kvm_device_attr attr = kvm_tsc_offset_attr(&offset);
+    CPUState *cs;
+
+    if (!running) {
+        tsc_held = state == RUN_STATE_IO_ERROR && kvm_tsc_can_stop(first_cpu) &&
+                   kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC,
+                                   &at_stop) >= 0;
+        return;
+    }
+    if (!tsc_held ||
+        kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC, &now) < 0) {
+        return;
+    }
+    tsc_held = false;
+    CPU_FOREACH(cs) {
+        if (kvm_vcpu_ioctl(cs, KVM_GET_DEVICE_ATTR, &attr) < 0) {
+            continue;
+        }
+        offset -= now - at_stop;
+        kvm_vcpu_ioctl(cs, KVM_SET_DEVICE_ATTR, &attr);
+    }
+}
+
 static void cpu_update_state(void *opaque, bool running, RunState state)
 {
     CPUX86State *env = opaque;
 
     if (running) {
         env->tsc_valid = false;
+    }
+    if (env_cpu(env) == first_cpu) {
+        kvm_hold_tsc(running, state);
     }
 }
 
@@ -2541,6 +2588,9 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
     }
 
     cpu->vmsentry = qemu_add_vm_change_state_handler(cpu_update_state, env);
+    if (kvm_tsc_can_stop(cs)) {
+        vm_clocks_stop();
+    }
 
     c = cpuid_find_entry(&cpuid_data.cpuid, 1, 0);
     if (c) {
@@ -5848,6 +5898,11 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
      * root operation upon vCPU reset. kvm_put_msr_feature_control() should also
      * precede kvm_put_nested_state() when 'real' nested state is set.
      */
+    /* A reset or a load gives the vCPUs TSCs of its own. */
+    if (level >= KVM_PUT_RESET_STATE) {
+        tsc_held = false;
+    }
+
     if (level >= KVM_PUT_RESET_STATE) {
         ret = kvm_put_msr_feature_control(x86_cpu);
         if (ret < 0) {

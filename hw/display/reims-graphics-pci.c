@@ -354,6 +354,8 @@ struct ReimsGraphicsPCIState {
     bool loaded;
     /* The library was told that the VM waits for room on the host's disk. */
     bool disk_full;
+    /* The VM stands still until the host's disk answers, and the library said so. */
+    bool disk_waits;
     /* The windows were told that the hypervisor gave up on the VM. */
     bool vm_failed;
     /*
@@ -2991,6 +2993,7 @@ static bool reims_graphics_disk_full(void)
  * A VM stopped because a write found the host's disk full, which QEMU holds
  * (werror=enospc, a drive's default), looks at its window like a guest that
  * hangs, so the library tells the person there, until the VM runs. So does one
+ * that stands still until the host's disk answers (vm_wait_begin()), and one
  * the hypervisor could not go on with, which nothing but a reset lets run.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
@@ -3003,6 +3006,10 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
             s->disk_full = false;
             rvg_graphics_device_disk_full(s->device, false);
         }
+        if (s->disk_waits) {
+            s->disk_waits = false;
+            rvg_graphics_device_disk_waits(s->device, false);
+        }
         if (s->vm_failed) {
             s->vm_failed = false;
             rvg_graphics_device_vm_failed(s->device, false);
@@ -3014,6 +3021,11 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         } else {
             rvg_graphics_device_resumed(s->device);
         }
+        return;
+    }
+    if (state == RUN_STATE_IO_ERROR && vm_waits()) {
+        s->disk_waits = true;
+        rvg_graphics_device_disk_waits(s->device, true);
         return;
     }
     if (state == RUN_STATE_IO_ERROR && reims_graphics_disk_full()) {

@@ -115,6 +115,31 @@ int vm_prepare_start(bool step_pending);
 void vm_resume(RunState state);
 
 int vm_stop(RunState state);
+
+/**
+ * vm_wait_begin: has the running VM stand still, as RUN_STATE_IO_ERROR, until
+ * vm_wait_end(), as the host does not answer a disk's request. Unlike
+ * vm_stop() it does not wait for the disks' requests, which would hold QEMU's
+ * main loop as well.
+ *
+ * Returns: false where the VM does not run, or the guest's clocks would go on
+ */
+bool vm_wait_begin(void);
+
+/**
+ * vm_wait_end: lets the VM run again, where nobody else has stopped or started
+ * it since vm_wait_begin().
+ */
+void vm_wait_end(void);
+
+/** vm_waits: whether the VM stands still by vm_wait_begin() */
+bool vm_waits(void);
+
+/**
+ * vm_clocks_stop: an accelerator says that the guest's clocks stand still while
+ * the VM does in RUN_STATE_IO_ERROR
+ */
+void vm_clocks_stop(void);
 int vm_stop_force_state(RunState state);
 int vm_shutdown(void);
 void vm_set_suspended(bool suspended);

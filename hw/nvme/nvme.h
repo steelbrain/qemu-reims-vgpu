@@ -467,6 +467,7 @@ typedef struct NvmeRequest {
      * run it again (nvme_hold_on_error()).
      */
     bool                    held;
+    int64_t                 start_ns;   /* by the guest's clock */
     QTAILQ_ENTRY(NvmeRequest)entry;
     /*
      * A command that writes to a namespace is on that namespace's list of
@@ -643,6 +644,11 @@ typedef struct NvmeCtrl {
     /* The I/O completion queues whose doorbells are noted, not taken at once */
     unsigned long *noted_cqs;
     QEMUBH      *noted_bh;
+    /* For the oldest I/O command (nvme_stall_check()) */
+    QEMUTimer   *stall_timer;
+    QEMUBH      *stall_bh;
+    QEMUBH      *stall_over_bh;
+    bool        stalled;
     /* By queue id; that of the admin queue is not used */
     NvmeSQDoorbell *sq_db;
     bool        qs_created;
