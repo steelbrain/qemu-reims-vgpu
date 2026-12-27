@@ -44,6 +44,7 @@
 #define VIRTIO_MMIO     0x0a000000
 #define VIRTIO_SLOTS    32
 #define VIRTIO_SLOT     0x200
+#define FLASH           0x04000000
 #define FLASH_SIZE      (64 * MiB)
 
 /* What the test and its guest share */
@@ -247,15 +248,13 @@ static void test_read_beside_flash_write(void)
     fd = g_file_open_tmp("qtest-sync-write-flash-XXXXXX", &flash, NULL);
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(ftruncate(fd, FLASH_SIZE), ==, 0);
-    /* Something to read: the first request starts the thread for them */
-    g_assert_cmpint(write(fd, "x", 1), ==, 1);
     close(fd);
     fd = g_file_open_tmp("qtest-sync-write-serial-XXXXXX", &serial, NULL);
     g_assert_cmpint(fd, >=, 0);
 
     /*
-     * The disk's read takes 2 s, far longer than the write of the flash. One
-     * thread for the files' requests is always there, and never a second.
+     * The disk's read takes 2 s, far longer than the write of the flash. For
+     * the files' requests there is never a second thread, and the first stays.
      */
     qts = qtest_initf("-name sync-write,debug-threads=on "
                       "-object main-loop,id=main-loop,thread-pool-min=1,"
@@ -271,6 +270,13 @@ static void test_read_beside_flash_write(void)
                       "-global virtio-mmio.ioeventfd=off "
                       "-device virtio-blk-device,drive=disk",
                       kernel, serial, flash);
+    /*
+     * It comes with the first request that needs it. A read does not where the
+     * host has the file in memory, but a write does: the erasure of a block,
+     * which is confirmed after.
+     */
+    qtest_writel(qts, FLASH, 0x20);
+    qtest_writel(qts, FLASH, 0xd0);
     pid = qtest_pid(qts);
     vcpu = find_thread(pid, "CPU 0/");
     worker = find_thread(pid, "worker");
