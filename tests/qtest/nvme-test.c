@@ -1729,42 +1729,34 @@ static void stall_status(QTestState *qts, const char *want)
 }
 
 /*
- * A drive that owes 4 s, by the host's clock, for the 256 MiB it freed. The
- * guest's next read waits for them. After 25 s of the guest's clock the VM
- * stands still, and it goes on as the read has its answer.
+ * A disk that does not answer: after 25 s of the guest's clock the VM stands
+ * still. The tests hold its write as the flushes' tests do, so that no answer
+ * depends on how long the host takes: in blkdebug, until the test lets it go,
+ * or by a limit of the drive's rate, which counts the guest's clock and which
+ * QEMU's drain lifts.
  */
-#define STALL_DRIVE \
-    "-object throttle-group,id=stall-group,x-iops-total=1," \
-    "x-iops-size=67108864 " \
-    "-drive id=drv2,if=none,discard=unmap,driver=throttle," \
-    "throttle-group=stall-group,file.driver=null-co,file.read-zeroes=on " \
-    "-device nvme-ns,drive=drv2,bus=nvme0,nsid=2"
-
-static void stall_begin(FlushTest *t, void *obj, QGuestAllocator *alloc)
+static void stall_wait(FlushTest *t)
 {
-    flush_test_start(t, obj, alloc);
-    qtest_writel(t->qts, t->buf + offsetof(NvmeDsmRange, nlb), 256 * MiB / 512);
-    qtest_writeq(t->qts, t->buf + offsetof(NvmeDsmRange, slba), 0);
-    nvme_submit(&t->sq[0], NVME_CMD_DSM, 1, TRIM_NSID, t->buf, 0,
-                NVME_DSMGMT_AD, 0);
-    io_done(&t->sq[0], 1, NVME_SUCCESS);
-
-    io_send(t, &t->sq[0], NVME_CMD_READ, TRIM_NSID, 2);
     qtest_clock_step(t->qts, 24 * NANOSECONDS_PER_SECOND);
     stall_status(t->qts, "running");
     g_assert_false(nvme_cqe_pending(&t->cq[0]));
     qtest_clock_step(t->qts, 2 * NANOSECONDS_PER_SECOND);
     qtest_qmp_eventwait(t->qts, "STOP");
     stall_status(t->qts, "io-error");
+    g_assert_false(nvme_cqe_pending(&t->cq[0]));
 }
 
+/* The VM goes on by itself as the write has its answer. */
 static void nvmetest_stall(void *obj, void *data, QGuestAllocator *alloc)
 {
     FlushTest t = {};
 
-    stall_begin(&t, obj, alloc);
+    flush_test_start(&t, obj, alloc);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "write");
+    stall_wait(&t);
+    let_go(&t, "write");
     qtest_qmp_eventwait(t.qts, "RESUME");
-    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
     flush_test_end(&t);
 }
 
@@ -1773,7 +1765,9 @@ static void nvmetest_stall_stop(void *obj, void *data, QGuestAllocator *alloc)
 {
     FlushTest t = {};
 
-    stall_begin(&t, obj, alloc);
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    stall_wait(&t);
     /* It ends as the disk has answered. */
     qtest_qmp_assert_success(t.qts, "{ 'execute': 'stop' }");
     stall_status(t.qts, "paused");
@@ -1781,7 +1775,7 @@ static void nvmetest_stall_stop(void *obj, void *data, QGuestAllocator *alloc)
     stall_status(t.qts, "paused");
     qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
     stall_status(t.qts, "running");
-    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
     flush_test_end(&t);
 }
 
@@ -1795,8 +1789,7 @@ static void nvmetest_stall_save(void *obj, void *data, QGuestAllocator *alloc)
 
     flush_test_start(&t, obj, alloc);
     flush_limit_write(&t, 0, 1);
-    qtest_clock_step(t.qts, 26 * NANOSECONDS_PER_SECOND);
-    qtest_qmp_eventwait(t.qts, "STOP");
+    stall_wait(&t);
     save_vm(&t);
     stall_status(t.qts, "postmigrate");
     qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
@@ -1813,33 +1806,28 @@ static void nvmetest_stall_unsaved(void *obj, void *data,
 {
     FlushTest t = {};
 
-    stall_begin(&t, obj, alloc);
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    stall_wait(&t);
     qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
                              "{ 'uri': 'exec:cat > /dev/null' } }");
     qtest_qmp_eventwait(t.qts, "RESUME");
     stall_status(t.qts, "running");
-    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
     flush_test_end(&t);
 }
 
-/* A drive that answers nothing for longer than a test runs */
-#define STALL_END_DRIVE \
-    "-drive id=drv2,if=none,driver=null-co,read-zeroes=on," \
-    "latency-ns=600000000000 " \
-    "-device nvme-ns,drive=drv2,bus=nvme0,nsid=2"
-
 /*
  * A VM that stands still for its disk can be turned off: QEMU gives the disk
- * some seconds more, and ends.
+ * some seconds more, and ends though it never answers.
  */
 static void nvmetest_stall_end(void *obj, void *data, QGuestAllocator *alloc)
 {
     FlushTest t = {};
 
     flush_test_start(&t, obj, alloc);
-    io_send(&t, &t.sq[0], NVME_CMD_READ, TRIM_NSID, 1);
-    qtest_clock_step(t.qts, 26 * NANOSECONDS_PER_SECOND);
-    qtest_qmp_eventwait(t.qts, "STOP");
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "write");
+    stall_wait(&t);
     qtest_qmp_send(t.qts, "{ 'execute': 'quit' }");
     /* It kills a QEMU that has not ended after 30 s or more, and fails. */
     qtest_wait_qemu(t.qts);
@@ -1947,12 +1935,11 @@ static void nvme_register_nodes(void)
     qos_add_test("stall", "nvme", nvmetest_stall,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = STALL_DRIVE,
+        .edge.after_cmd_line = FLUSH_DRIVE("stall", ""),
     });
     qos_add_test("stall-stop", "nvme", nvmetest_stall_stop,
                  &(QOSGraphTestOptions) {
-        .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = STALL_DRIVE,
+        .edge.extra_device_opts = "id=stall-stop",
     });
     qos_add_test("stall-save", "nvme", nvmetest_stall_save,
                  &(QOSGraphTestOptions) {
@@ -1961,12 +1948,12 @@ static void nvme_register_nodes(void)
     qos_add_test("stall-unsaved", "nvme", nvmetest_stall_unsaved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = STALL_DRIVE,
+        .edge.after_cmd_line = FLUSH_DRIVE("stall-unsaved", ""),
     });
     qos_add_test("stall-end", "nvme", nvmetest_stall_end,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = STALL_END_DRIVE,
+        .edge.after_cmd_line = FLUSH_DRIVE("stall-end", ""),
     });
 
     qos_add_test("largest-command", "nvme", nvmetest_largest_command,
