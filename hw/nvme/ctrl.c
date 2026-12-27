@@ -2792,6 +2792,16 @@ out:
     nvme_enqueue_req_completion(nvme_cq(req), req);
 }
 
+/*
+ * How long a deallocation goes on to its next piece: a range, or the part of
+ * one up to the next multiple of NVME_DSM_PIECE. A guest gives a command some
+ * time, as macOS 43 seconds before it panics, and on a slow drive each of up to
+ * 256 ranges of up to 2 GiB can take a good part of that. What is left stays as
+ * it is, which a deallocation, a hint, may do.
+ */
+#define NVME_DSM_MOST_NS (10 * NANOSECONDS_PER_SECOND)
+#define NVME_DSM_PIECE   (256 * MiB)
+
 typedef struct NvmeDSMAIOCB {
     BlockAIOCB common;
     BlockAIOCB *aiocb;
@@ -2801,6 +2811,10 @@ typedef struct NvmeDSMAIOCB {
     NvmeDsmRange *range;
     unsigned int nr;
     unsigned int idx;
+    uint32_t into;      /* the blocks of the range at idx that are done */
+    uint64_t slba;      /* the piece that is under way */
+    uint32_t nlb;
+    int64_t start_ns;
 } NvmeDSMAIOCB;
 
 static void nvme_dsm_cancel(BlockAIOCB *aiocb)
@@ -2835,17 +2849,12 @@ static void nvme_dsm_md_cb(void *opaque, int ret)
     NvmeDSMAIOCB *iocb = opaque;
     NvmeRequest *req = iocb->req;
     NvmeNamespace *ns = req->ns;
-    NvmeDsmRange *range;
-    uint64_t slba;
-    uint32_t nlb;
+    uint64_t slba = iocb->slba;
+    uint32_t nlb = iocb->nlb;
 
     if (ret < 0 || iocb->ret < 0 || !ns->lbaf.ms) {
         goto done;
     }
-
-    range = &iocb->range[iocb->idx - 1];
-    slba = le64_to_cpu(range->slba);
-    nlb = le32_to_cpu(range->nlb);
 
     /*
      * Check that all block were discarded (zeroed); otherwise we do not zero
@@ -2880,6 +2889,7 @@ static void nvme_dsm_cb(void *opaque, int ret)
     NvmeDsmRange *range;
     uint64_t slba;
     uint32_t nlb;
+    int64_t offset;
 
     if (iocb->ret < 0) {
         goto done;
@@ -2892,26 +2902,46 @@ next:
     if (iocb->idx == iocb->nr) {
         goto done;
     }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - iocb->start_ns >=
+        NVME_DSM_MOST_NS) {
+        trace_pci_nvme_dsm_cut_short(nvme_cid(req), iocb->nr - iocb->idx);
+        goto done;
+    }
 
-    range = &iocb->range[iocb->idx++];
+    range = &iocb->range[iocb->idx];
     slba = le64_to_cpu(range->slba);
     nlb = le32_to_cpu(range->nlb);
 
-    trace_pci_nvme_dsm_deallocate(slba, nlb);
+    if (!iocb->into) {
+        trace_pci_nvme_dsm_deallocate(slba, nlb);
 
-    if (nlb > n->dmrsl) {
-        trace_pci_nvme_dsm_single_range_limit_exceeded(nlb, n->dmrsl);
-        goto next;
+        if (nlb > n->dmrsl) {
+            trace_pci_nvme_dsm_single_range_limit_exceeded(nlb, n->dmrsl);
+            iocb->idx++;
+            goto next;
+        }
+
+        if (nvme_check_bounds(ns, slba, nlb)) {
+            trace_pci_nvme_err_invalid_lba_range(slba, nlb,
+                                                 ns->id_ns.nsze);
+            iocb->idx++;
+            goto next;
+        }
     }
 
-    if (nvme_check_bounds(ns, slba, nlb)) {
-        trace_pci_nvme_err_invalid_lba_range(slba, nlb,
-                                             ns->id_ns.nsze);
-        goto next;
+    iocb->slba = slba + iocb->into;
+    offset = nvme_l2b(ns, iocb->slba);
+    iocb->nlb = MIN(nlb - iocb->into,
+                    (QEMU_ALIGN_DOWN(offset, NVME_DSM_PIECE) + NVME_DSM_PIECE -
+                     offset) >> ns->lbaf.ds);
+    iocb->into += iocb->nlb;
+    if (iocb->into == nlb) {
+        iocb->into = 0;
+        iocb->idx++;
     }
 
-    iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, nvme_l2b(ns, slba),
-                                   nvme_l2b(ns, nlb),
+    iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, offset,
+                                   nvme_l2b(ns, iocb->nlb),
                                    nvme_dsm_md_cb, iocb);
     return;
 
@@ -2941,6 +2971,8 @@ static uint16_t nvme_dsm(NvmeCtrl *n, NvmeRequest *req)
         iocb->range = g_new(NvmeDsmRange, nr);
         iocb->nr = nr;
         iocb->idx = 0;
+        iocb->into = 0;
+        iocb->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         status = nvme_h2c(n, (uint8_t *)iocb->range, sizeof(NvmeDsmRange) * nr,
                           req);

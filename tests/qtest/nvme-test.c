@@ -11,6 +11,7 @@
 #include <glib/gstdio.h>
 #include "qemu/bswap.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "libqtest.h"
 #include "libqtest-single.h"
@@ -1668,6 +1669,50 @@ static void nvmetest_largest_command(void *obj, void *data,
     flush_test_end(&t);
 }
 
+/*
+ * A drive that takes 8 s for each 256 MiB that it frees, by the host's clock, as
+ * QEMU makes the throttle group before it knows of the test. The guest's clock
+ * goes twice as fast here. The guest's deallocation of eight ranges of 1 GiB
+ * has its answer within the first of them, and the drive works on.
+ */
+#define TRIM_NSID 2
+#define TRIM_RANGES 8
+#define TRIM_DRIVE \
+    "-object throttle-group,id=trim-group,x-iops-write=1,x-iops-size=33554432 " \
+    "-drive id=drv1,if=none,discard=unmap,driver=throttle," \
+    "throttle-group=trim-group,file.driver=null-co,file.read-zeroes=on " \
+    "-device nvme-ns,drive=drv1,bus=nvme0,nsid=2"
+
+static void nvmetest_trim_slow(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    int seconds = 0;
+
+    flush_test_start(&t, obj, alloc);
+    for (int i = 0; i < TRIM_RANGES; i++) {
+        uint64_t range = t.buf + i * sizeof(NvmeDsmRange);
+
+        qtest_writel(t.qts, range + offsetof(NvmeDsmRange, nlb),
+                     1 * GiB / 512);
+        qtest_writeq(t.qts, range + offsetof(NvmeDsmRange, slba), 0);
+    }
+    nvme_submit(&t.sq[0], NVME_CMD_DSM, 1, TRIM_NSID, t.buf, TRIM_RANGES - 1,
+                NVME_DSMGMT_AD, 0);
+    while (!nvme_cqe_pending(&t.cq[0])) {
+        g_assert_cmpint(++seconds, <=, 30);
+        qtest_clock_step(t.qts, NANOSECONDS_PER_SECOND);
+        g_usleep(500 * 1000);
+    }
+    g_assert_cmpint(seconds, >=, 10);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+
+    io_send(&t, &t.sq[0], NVME_CMD_READ, TRIM_NSID, 2);
+    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    io_send(&t, &t.sq[0], NVME_CMD_FLUSH, TRIM_NSID, 3);
+    io_done(&t.sq[0], 3, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1758,6 +1803,12 @@ static void nvme_register_nodes(void)
     qos_add_test("flush-saved", "nvme", nvmetest_flush_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=flush-saved",
+    });
+
+    qos_add_test("trim-slow", "nvme", nvmetest_trim_slow,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = TRIM_DRIVE,
     });
 
     qos_add_test("largest-command", "nvme", nvmetest_largest_command,
