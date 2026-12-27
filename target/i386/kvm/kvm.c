@@ -864,11 +864,14 @@ static void kvm_queue_exception(CPUX86State *env,
  *    counts the time of a disk's command by its TSC;
  *  - after a stop a save was made in, where the VM runs on in this QEMU, as
  *    after a save that was refused or given up (kvm_tsc_mig_notify);
- *  - after a load, from the TSC it gave (kvm_hold_loaded_tsc).
- * On a busy host each of the last two can take over a second, and a guest that
- * counted it gives up waits it had only begun, some of which it does not take
- * up again: macOS plays no more video in a process whose wait for a frame ended
- * so. A device that tells the guest of each stop has it set its clock.
+ *  - after a load, from the TSC it gave (kvm_hold_loaded_tsc);
+ *  - after any stop, where a device has the guest set its time of day then
+ *    (vm_clocks_hold): another guest's would be behind by a user's pause for
+ *    good, so there the TSC counts it.
+ * On a busy host a save's stop and a load can each take over a second, and a
+ * guest that counted it gives up waits it had only begun, some of which it does
+ * not take up again: macOS plays no more video in a process whose wait for a
+ * frame ended so.
  */
 static struct kvm_device_attr kvm_tsc_offset_attr(uint64_t *offset);
 static int kvm_put_tscdeadline_msr(X86CPU *cpu);
@@ -910,7 +913,8 @@ static void kvm_hold_tsc(bool running, RunState state)
                             kvm_get_one_msr(X86_CPU(first_cpu), MSR_IA32_TSC,
                                             &tsc_at_stop) >= 0;
         tsc_held = tsc_at_stop_known && (state == RUN_STATE_IO_ERROR ||
-                                         state == RUN_STATE_SAVE_VM) ?
+                                         state == RUN_STATE_SAVE_VM ||
+                                         vm_clocks_held()) ?
                    TSC_HELD : TSC_RUNS_ON;
         return;
     }

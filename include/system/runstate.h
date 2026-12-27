@@ -155,6 +155,16 @@ void vm_clocks_stop(void);
  */
 void vm_add_settle_notifier(Notifier *notifier);
 
+/**
+ * vm_clocks_hold: a device whose driver sets the guest's time of day as the VM
+ * runs after a stop says so: the guest's clocks are then to stand still over
+ * every stop, where the accelerator can have them do so
+ */
+void vm_clocks_hold(void);
+
+/** vm_clocks_held: whether vm_clocks_hold() was called */
+bool vm_clocks_held(void);
+
 int vm_stop_force_state(RunState state);
 int vm_shutdown(void);
 void vm_set_suspended(bool suspended);

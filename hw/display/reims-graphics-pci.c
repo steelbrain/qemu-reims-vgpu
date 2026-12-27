@@ -294,6 +294,7 @@ struct ReimsGraphicsPCIState {
     RvgGraphicsDevice *device;
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
     Notifier host_wake; /* the guest's clock at the host's wake */
+    QEMUTimer *whole_second; /* and at the host's next whole second */
     NotifierWithReturn mig_notifier;
     NotifierWithReturn precopy_notifier;
     bool mig_notifier_added;
@@ -2745,6 +2746,8 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
         notifier_remove(&s->host_wake);
+        timer_free(s->whole_second);
+        s->whole_second = NULL;
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         head = &s->heads[i];
@@ -2958,6 +2961,28 @@ static bool reims_graphics_disk_full(void)
 }
 
 /*
+ * A second of the host's clock begins, and of the machine's with it: a guest
+ * that sets its clock from the machine's now is right to milliseconds. One
+ * whose VM is stopped is told as it runs.
+ */
+static void reims_graphics_pci_whole_second(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    if (runstate_is_running()) {
+        rvg_graphics_device_resumed(s->device);
+    }
+}
+
+static void reims_graphics_pci_await_second(ReimsGraphicsPCIState *s)
+{
+    int64_t second = qemu_clock_get_ns(QEMU_CLOCK_HOST) /
+                     NANOSECONDS_PER_SECOND + 1;
+
+    timer_mod(s->whole_second, second * NANOSECONDS_PER_SECOND);
+}
+
+/*
  * At QEMU's quit, once the main loop ended and vm_shutdown stopped the VM for
  * good, its vCPUs paused, with the BQL held: the device is torn down while
  * QEMU still runs, so that the library's release of its last device, which
@@ -2987,8 +3012,11 @@ static bool reims_graphics_disk_full(void)
  * put and before the vCPUs start; a guest with nothing to read finds its rings
  * empty. Each run gives the guest the input its windows had while the VM did
  * not run (reims_graphics_input_resume). A run after a stop has the library
- * tell the guest to set its clock, as its counter may not have counted the
- * stop; a load told it itself.
+ * tell the guest to set its clock, as its counter does not count the stop where
+ * the accelerator can have it stand still (vm_clocks_hold()); a load told it
+ * itself. The guest reads the machine's clock for that, which counts whole
+ * seconds, so it is told once more as the next one begins
+ * (reims_graphics_pci_whole_second()).
  *
  * A VM stopped because a write found the host's disk full, which QEMU holds
  * (werror=enospc, a drive's default), looks at its window like a guest that
@@ -3021,6 +3049,7 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         } else {
             rvg_graphics_device_resumed(s->device);
         }
+        reims_graphics_pci_await_second(s);
         return;
     }
     if (state == RUN_STATE_IO_ERROR && vm_waits()) {
@@ -3061,6 +3090,7 @@ static void reims_graphics_pci_host_woke(Notifier *notifier, void *data)
 
     if (runstate_is_running()) {
         rvg_graphics_device_resumed(s->device);
+        reims_graphics_pci_await_second(s);
     }
 }
 
@@ -3884,6 +3914,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         head->con = qemu_graphic_console_create(
             DEVICE(dev), i, &reims_graphics_pci_console_ops, head);
     }
+    vm_clocks_hold();
+    s->whole_second = timer_new_ns(QEMU_CLOCK_HOST,
+                                   reims_graphics_pci_whole_second, s);
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
     s->host_wake.notify = reims_graphics_pci_host_woke;

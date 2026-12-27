@@ -434,6 +434,7 @@ static bool vm_waiting;
  */
 static bool vm_wait_cut;
 static bool vm_clocks_do_stop;
+static bool vm_clocks_do_hold;
 
 static int vm_halt(RunState state, bool send_stop)
 {
@@ -458,6 +459,16 @@ static int vm_halt(RunState state, bool send_stop)
 void vm_clocks_stop(void)
 {
     vm_clocks_do_stop = true;
+}
+
+void vm_clocks_hold(void)
+{
+    vm_clocks_do_hold = true;
+}
+
+bool vm_clocks_held(void)
+{
+    return vm_clocks_do_hold;
 }
 
 bool vm_waits(void)

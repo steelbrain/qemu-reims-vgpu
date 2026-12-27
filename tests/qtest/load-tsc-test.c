@@ -2,7 +2,7 @@
  * A saved VM's TSC over a load, and over the stop of a save that is given up:
  * KVM lets it run on while the guest stands still, on a busy host for a second
  * and more. The guest has to find its TSC where the save took it, the same on
- * every CPU.
+ * every CPU. A pause it counts, but beside a device that has it set its clock.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -190,6 +190,41 @@ static void test_save_given_up(gconstpointer runs)
     unlink(state);
 }
 
+/*
+ * A pause with no save in it. The guest's TSC counts it, but for a VM with a
+ * device whose driver has the guest set its time of day as it runs again.
+ */
+static void test_pause(gconstpointer device)
+{
+    g_autofree char *run = g_strdup_printf(
+        "echo quit | '%s' -accel kvm -S -nodefaults -display none -m 32 %s"
+        " -monitor stdio > /dev/null 2>&1", qtest_qemu_binary(NULL),
+        (const char *)device);
+    QTestState *s;
+    uint64_t hz, saved;
+
+    if (system(run) != 0) {
+        g_test_skip("the device does not start here");
+        return;
+    }
+    s = start(device);
+    hz = await_guest(s);
+    qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
+    saved = qtest_readq(s, LATEST);
+    qtest_writeq(s, GAP, 0);
+    g_usleep(STANDS_S * G_USEC_PER_SEC);
+    qtest_qmp_assert_success(s, "{ 'execute': 'cont' }");
+    if (*(const char *)device) {
+        check_goes_on(s, saved, hz);
+    } else {
+        while (qtest_readq(s, LATEST) == saved) {
+            g_usleep(10 * 1000);
+        }
+        g_assert_cmpuint(qtest_readq(s, GAP), >=, hz * STANDS_S / 2);
+    }
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     uint8_t image[1 * MiB] = {};
@@ -213,6 +248,12 @@ int main(int argc, char **argv)
                         test_save_given_up);
     qtest_add_data_func("/load-tsc/save-given-up/runs", "",
                         test_save_given_up);
+    qtest_add_data_func("/load-tsc/pause/counted", "", test_pause);
+    if (qtest_has_device("reims-graphics-pci")) {
+        qtest_add_data_func("/load-tsc/pause/held",
+                            "-display none -device reims-graphics-pci",
+                            test_pause);
+    }
     ret = g_test_run();
     unlink(disk);
     g_free(disk);
