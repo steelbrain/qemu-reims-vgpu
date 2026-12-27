@@ -1927,6 +1927,11 @@ static void virtio_blk_ioeventfd_stop_vq_bh(void *opaque)
     virtio_queue_host_notifier_read(host_notifier);
 }
 
+/* Context: BH in IOThread */
+static void virtio_blk_nothing_bh(void *opaque)
+{
+}
+
 /* Context: BQL held */
 static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
 {
@@ -1985,6 +1990,16 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
 
     /* Wait for virtio_blk_dma_restart_bh() and in flight I/O to complete */
     blk_drain(s->conf.conf.blk);
+
+    /*
+     * A request is counted as complete before its interrupt is raised: that is
+     * put off until the IOThread is through with the batch. Wait for it, as
+     * nobody listens to the guest notifiers any more once they are cleaned up,
+     * and the guest would wait for that request forever.
+     */
+    for (i = 0; i < nvqs; i++) {
+        aio_wait_bh_oneshot(s->vq_aio_context[i], virtio_blk_nothing_bh, NULL);
+    }
 
     /*
      * Try to switch bs back to the QEMU main loop. If other users keep the
