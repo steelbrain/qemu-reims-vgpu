@@ -44,6 +44,7 @@
 
 #define USBCMD_RS               (1 << 0)
 #define USBCMD_HCRST            (1 << 1)
+#define USBCMD_EWE              (1 << 10)
 #define USBSTS_HCH              (1 << 0)
 #define USBSTS_HCE              (1 << 12)
 #define PORTSC_CCS              (1 << 0)
@@ -93,6 +94,7 @@
 #define CR_NOOP                 23
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
+#define ER_MFINDEX_WRAP         39
 #define ER_NEC_REPLY            48
 #define CR_NEC_FIRMWARE_REVISION 49
 #define CR_NEC_CHALLENGE_RESPONSE 50
@@ -3305,6 +3307,144 @@ static void test_xhci_host_iso_polled_end(void)
 }
 #endif
 
+/* The next event is a wrap's, and the only one. */
+static void xhci_one_wrap_event(XHCITest *x)
+{
+    uint32_t control;
+
+    g_assert_true(xhci_next_event(x, NULL, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_MFINDEX_WRAP);
+    g_assert_false(xhci_next_event(x, NULL, NULL));
+}
+
+/*
+ * macOS numbers a frame by MFINDEX and the wrap events it has had. An index
+ * past the wrap must not be there to read before the wrap's event is: also
+ * where the guest asked for the events, and got the last, amid a microframe,
+ * after a load, and where the main loop is late. The timers of a stopped
+ * machine don't run while its clock is stepped, which makes them late.
+ */
+static void test_xhci_mfindex_wrap(void)
+{
+    enum { AGAIN, LOADED, LATE, LATER, CASES };
+    const int64_t wrap = 0x4000 * (int64_t)XHCI_MICROFRAME_NS;
+    const int64_t amid = XHCI_MICROFRAME_NS / 2;
+    int64_t now, late;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-kbd");
+
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    qtest_clock_step(x.qts, amid);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    qtest_clock_step(x.qts, wrap - amid - 1);
+    for (i = AGAIN; i < CASES; i++) {
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0x3fff);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        qtest_clock_step(x.qts, 1);
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+        xhci_one_wrap_event(&x);
+
+        now = qtest_clock_step(x.qts, amid);
+        switch (i) {
+        case AGAIN:
+            xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+            break;
+        case LOADED:
+            xhci_save_and_load(&x, "-device usb-kbd");
+            qtest_clock_set(x.qts, now);
+            break;
+        case LATE:
+        case LATER:
+            late = (i == LATE ? 7 : 40) * XHCI_MICROFRAME_NS;
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+            qtest_clock_step(x.qts, wrap - amid + late);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            /* below 16 for a millisecond, and then what it would be */
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 7 : 8);
+            xhci_one_wrap_event(&x);
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+            qtest_clock_step(x.qts, 7 * XHCI_MICROFRAME_NS);
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 14 : 15);
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 15 : 48);
+            /* the next wrap is where it would have been too */
+            qtest_clock_step(x.qts,
+                             wrap - late - 8 * XHCI_MICROFRAME_NS - 1);
+            continue;
+        }
+        qtest_clock_step(x.qts, wrap - amid - 1);
+    }
+
+    /* none for a guest that didn't ask */
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    qtest_clock_step(x.qts, 2 * wrap);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_test_end(&x);
+}
+
+/*
+ * A TD for a frame past a wrap is run at that frame, or at once if the frame
+ * has gone, when the main loop is 5 ms late for the wrap's event: neither those
+ * 5 ms later nor in the next window, two seconds on.
+ */
+static void test_xhci_isoch_late_wrap(void)
+{
+    const int64_t late = 40 * XHCI_MICROFRAME_NS;
+    static const unsigned int frames[] = { 10, 2 };
+    uint32_t mfindex, status, control;
+    uint64_t ring;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(frames); i++) {
+        xhci_test_start(&x, "-audiodev none,id=snd0 "
+                            "-device usb-audio,audiodev=snd0");
+        ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+
+        /* to 2 frames before the wrap */
+        mfindex = xhci_readl(&x, x.runtime + XHCI_MFINDEX);
+        qtest_clock_step(x.qts, (0x4000 - 16 - mfindex) * XHCI_MICROFRAME_NS);
+        xhci_write_trb(&x, ring, xhci_alloc_page(&x), 64,
+                       TRB_TYPE(TR_ISOCH) | TRB_TR_FRAMEID(frames[i]) |
+                       TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+        qtest_clock_step(x.qts, 16 * XHCI_MICROFRAME_NS + late);
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 8);
+        xhci_one_wrap_event(&x);
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+        if (frames[i] == 10) {
+            qtest_clock_step(x.qts, 39 * XHCI_MICROFRAME_NS);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+        }
+        qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+
+        /* usb-audio stalls the TD: its streaming interface is not enabled */
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_STALL_ERROR);
+
+        xhci_test_end(&x);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -3321,6 +3461,7 @@ int main(int argc, char **argv)
     }
     qtest_add_func("/xhci/pci/address-device/dcbaa-read-error",
                    test_xhci_address_device_dcbaa_read_error);
+    qtest_add_func("/xhci/pci/mfindex-wrap", test_xhci_mfindex_wrap);
     qtest_add_func("/xhci/pci/isoch/mfindex-32bit",
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",
@@ -3331,6 +3472,7 @@ int main(int argc, char **argv)
                    test_xhci_isoch_underrun_once);
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
+    qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);
     qtest_add_func("/xhci/pci/stopped-ep-wakeup",
                    test_xhci_stopped_ep_wakeup);
     qtest_add_func("/xhci/pci/bei", test_xhci_bei);

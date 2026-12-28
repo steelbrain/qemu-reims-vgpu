@@ -228,6 +228,8 @@ typedef struct XHCIState {
 
     /* Runtime Registers */
     int64_t mfindex_start;
+    int64_t mfwrap_due; /* when the next wrap's event is, or INT64_MAX */
+    int64_t mfwrap_posted; /* when the last one's was posted */
     QEMUTimer *mfwrap_timer;
     XHCIInterrupter intr[XHCI_MAXINTRS];
 

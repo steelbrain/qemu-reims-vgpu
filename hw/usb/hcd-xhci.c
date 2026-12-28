@@ -48,6 +48,9 @@
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
 
+#define MFINDEX_NS      125000LL
+#define MFINDEX_WRAP_NS (0x4000 * MFINDEX_NS)
+
 #define LEN_CAP         0x40
 #define LEN_OPER        (0x400 + 0x10 * XHCI_MAXPORTS)
 #define LEN_RUNTIME     ((XHCI_MAXINTRS + 1) * 0x20)
@@ -439,41 +442,86 @@ void xhci_set_flag(XHCIState *xhci, enum xhci_flags bit)
     xhci->flags |= (1 << bit);
 }
 
+static bool xhci_engage_reentrancy_guard(XHCIState *xhci)
+{
+    bool prev_engaged = xhci->parent.mem_reentrancy_guard.engaged_in_io;
+
+    xhci->parent.mem_reentrancy_guard.engaged_in_io = true;
+    return prev_engaged;
+}
+
+static void xhci_restore_reentrancy_guard(XHCIState *xhci, bool engaged)
+{
+    xhci->parent.mem_reentrancy_guard.engaged_in_io = engaged;
+}
+
 static uint64_t xhci_mfindex_get(XHCIState *xhci)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    return (now - xhci->mfindex_start) / 125000;
+    return (now - xhci->mfindex_start) / MFINDEX_NS;
+}
+
+/*
+ * The register at now, with the count begun at start and the last wrap's event
+ * posted at posted. macOS takes an index below 16 for one past a wrap whose
+ * event it hasn't handled yet, and no larger one. So a guest has at least a
+ * millisecond for the event: after one that came late, the index counts on
+ * from 8 for that long. Only the register does. What is run at a microframe,
+ * and the next wrap, keep to the clock.
+ */
+static uint32_t xhci_mfindex_shown(int64_t start, int64_t posted, int64_t now)
+{
+    uint32_t mfindex = ((now - start) / MFINDEX_NS) & 0x3fff;
+
+    if (now - posted < 8 * MFINDEX_NS) {
+        mfindex = MIN(mfindex, 8 + (now - posted) / MFINDEX_NS);
+    }
+    return mfindex;
 }
 
 static void xhci_mfwrap_update(XHCIState *xhci)
 {
     const uint32_t bits = USBCMD_RS | USBCMD_EWE;
-    uint32_t mfindex, left;
-    int64_t now;
+    int64_t since;
 
     if ((xhci->usbcmd & bits) == bits) {
-        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        mfindex = ((now - xhci->mfindex_start) / 125000) & 0x3fff;
-        left = 0x4000 - mfindex;
-        timer_mod(xhci->mfwrap_timer, now + left * 125000);
+        since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - xhci->mfindex_start;
+        xhci->mfwrap_due = xhci->mfindex_start +
+            (since / MFINDEX_WRAP_NS + 1) * MFINDEX_WRAP_NS;
+        timer_mod(xhci->mfwrap_timer, xhci->mfwrap_due);
     } else {
+        xhci->mfwrap_due = INT64_MAX;
         timer_del(xhci->mfwrap_timer);
     }
+}
+
+/*
+ * Posts the event of a wrap that MFINDEX has made by now. A guest puts the
+ * count of these events above the index to number the frames, so an index past
+ * the wrap without the event numbers a frame of two seconds ago.
+ */
+static void xhci_mfwrap_post(XHCIState *xhci)
+{
+    XHCIEvent wrap = { ER_MFINDEX_WRAP, CC_SUCCESS };
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool prev_engaged;
+
+    if (now < xhci->mfwrap_due) {
+        return;
+    }
+    prev_engaged = xhci_engage_reentrancy_guard(xhci);
+    xhci_event(xhci, &wrap, 0);
+    xhci->mfwrap_posted = now;
+    xhci_mfwrap_update(xhci);
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static void xhci_mfwrap_timer(void *opaque)
 {
     XHCIState *xhci = opaque;
-    XHCIEvent wrap = { ER_MFINDEX_WRAP, CC_SUCCESS };
-    MemReentrancyGuard *guard = &xhci->parent.mem_reentrancy_guard;
 
-    assert(!guard->engaged_in_io);
-    guard->engaged_in_io = true;
-
-    xhci_event(xhci, &wrap, 0);
-    xhci_mfwrap_update(xhci);
-
-    guard->engaged_in_io = false;
+    assert(!xhci->parent.mem_reentrancy_guard.engaged_in_io);
+    xhci_mfwrap_post(xhci);
 }
 
 static void xhci_die(XHCIState *xhci)
@@ -3190,6 +3238,7 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
 
     switch (reg) {
     case 0x00: /* USBCMD */
+        xhci_mfwrap_post(xhci);
         if ((val & USBCMD_RS) && !(xhci->usbcmd & USBCMD_RS)) {
             xhci_run(xhci);
         } else if (!(val & USBCMD_RS) && (xhci->usbcmd & USBCMD_RS)) {
@@ -3259,7 +3308,9 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
     if (reg < 0x20) {
         switch (reg) {
         case 0x00: /* MFINDEX */
-            ret = xhci_mfindex_get(xhci) & 0x3fff;
+            xhci_mfwrap_post(xhci);
+            ret = xhci_mfindex_shown(xhci->mfindex_start, xhci->mfwrap_posted,
+                                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
             break;
         default:
             trace_usb_xhci_unimplemented("runtime read", reg);
@@ -3479,19 +3530,6 @@ static const MemoryRegionOps xhci_doorbell_ops = {
     .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
-
-static bool xhci_engage_reentrancy_guard(XHCIState *xhci)
-{
-    bool prev_engaged = xhci->parent.mem_reentrancy_guard.engaged_in_io;
-
-    xhci->parent.mem_reentrancy_guard.engaged_in_io = true;
-    return prev_engaged;
-}
-
-static void xhci_restore_reentrancy_guard(XHCIState *xhci, bool engaged)
-{
-    xhci->parent.mem_reentrancy_guard.engaged_in_io = engaged;
-}
 
 static void xhci_attach(USBPort *usbport)
 {
@@ -3766,6 +3804,10 @@ static int usb_xhci_post_load(void *opaque, int version_id)
     uint32_t slot_ctx[4];
     uint32_t ep_ctx[5];
     int slotid, epid, state;
+
+    xhci->mfwrap_posted = -MFINDEX_WRAP_NS;
+    xhci->mfwrap_due = timer_pending(xhci->mfwrap_timer) ?
+        timer_expire_time_ns(xhci->mfwrap_timer) : INT64_MAX;
 
     for (slotid = 1; slotid <= xhci->numslots; slotid++) {
         slot = &xhci->slots[slotid-1];
