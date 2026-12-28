@@ -961,9 +961,20 @@ static void cpu_update_state(void *opaque, bool running, RunState state)
     if (running) {
         env->tsc_valid = false;
     }
-    if (env_cpu(env) == first_cpu) {
-        kvm_hold_tsc(running, state);
+}
+
+/*
+ * The first of a stop's handlers and the last of a run's: a guest counts none
+ * of what the devices do in between, which on a busy host can take longer than
+ * the stop itself.
+ */
+static void kvm_tsc_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        /* What a save made in this stop has. */
+        kvm_synchronize_all_tsc();
     }
+    kvm_hold_tsc(running, state);
 }
 
 unsigned long kvm_arch_vcpu_id(CPUState *cs)
@@ -2645,6 +2656,7 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
     cpu->vmsentry = qemu_add_vm_change_state_handler(cpu_update_state, env);
     if (!kvm_tsc_mig_notifier.notify) {
         migration_add_notifier(&kvm_tsc_mig_notifier, kvm_tsc_mig_notify);
+        qemu_add_vm_change_state_handler_prio(kvm_tsc_vm_state, NULL, INT_MAX);
     }
     if (kvm_tsc_can_stop(cs)) {
         vm_clocks_stop();
