@@ -876,13 +876,17 @@ int qemu_ram_settled_advice(const char *release, bool shared_file)
            ? QEMU_MADV_NOHUGEPAGE : QEMU_MADV_INVALID;
 }
 
-void qemu_ram_settle_shared_file(void *host, size_t size)
+int qemu_ram_shared_file_advice(void)
 {
     struct utsname uts;
-    int advice;
 
-    /* A kernel that does not say its release is taken for one that may. */
-    advice = qemu_ram_settled_advice(uname(&uts) ? NULL : uts.release, true);
+    return qemu_ram_settled_advice(uname(&uts) ? NULL : uts.release, true);
+}
+
+void qemu_ram_settle_shared_file(void *host, size_t size)
+{
+    int advice = qemu_ram_shared_file_advice();
+
     if (advice != QEMU_MADV_INVALID) {
         /* A kernel without transparent huge pages refuses it, and has none. */
         qemu_madvise(host, size, advice);

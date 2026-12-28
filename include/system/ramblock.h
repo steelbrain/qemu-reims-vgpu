@@ -184,6 +184,19 @@ ram_addr_t qemu_ram_get_fd_offset(const RAMBlock *rb);
 ram_addr_t qemu_ram_get_used_length(const RAMBlock *rb);
 ram_addr_t qemu_ram_get_max_length(const RAMBlock *rb);
 bool qemu_ram_is_shared(const RAMBlock *rb);
+
+/**
+ * qemu_ram_kept_from_khugepaged:
+ * @rb: a RAM block
+ *
+ * Returns: whether khugepaged is to keep off @rb while the machine runs, as
+ * the block is a shared mapping of a file in base pages and the host's kernel
+ * may lose bytes of a file as it collapses its pages into huge ones
+ * (qemu_ram_settled_advice()). Such a block has QEMU_MADV_NOHUGEPAGE, every
+ * other one QEMU_MADV_HUGEPAGE. Memory that something else mapped and gave
+ * QEMU (RAM_PREALLOC) is not told here: its giver knows what it is.
+ */
+bool qemu_ram_kept_from_khugepaged(const RAMBlock *rb);
 bool qemu_ram_is_noreserve(const RAMBlock *rb);
 bool qemu_ram_is_uf_zeroable(const RAMBlock *rb);
 void qemu_ram_set_uf_zeroable(RAMBlock *rb);

@@ -473,6 +473,16 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
         }
     }
 #endif
+#ifdef CONFIG_LINUX
+    /*
+     * The prealloc wants huge pages, and makes them before a vCPU or a device
+     * uses the memory, so it may on a kernel where ram_block_add() kept the
+     * block from khugepaged. The advice is taken back below.
+     */
+    if (backend->prealloc && pagesize == qemu_real_host_page_size()) {
+        qemu_madvise(ptr, sz, QEMU_MADV_HUGEPAGE);
+    }
+#endif
     /*
      * Preallocate memory after the NUMA policy has been instantiated.
      * This is necessary to guarantee memory is allocated with

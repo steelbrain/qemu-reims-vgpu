@@ -2041,6 +2041,17 @@ bool qemu_ram_is_shared(const RAMBlock *rb)
     return rb->flags & RAM_SHARED;
 }
 
+bool qemu_ram_kept_from_khugepaged(const RAMBlock *rb)
+{
+#ifdef CONFIG_LINUX
+    return rb->fd >= 0 && qemu_ram_is_shared(rb) &&
+           rb->page_size == qemu_real_host_page_size() &&
+           qemu_ram_shared_file_advice() == QEMU_MADV_NOHUGEPAGE;
+#else
+    return false;
+#endif
+}
+
 bool qemu_ram_is_noreserve(const RAMBlock *rb)
 {
     return rb->flags & RAM_NORESERVE;
@@ -2451,7 +2462,9 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
     if (new_block->host) {
         qemu_ram_setup_dump(new_block->host, new_block->max_length);
-        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
+        qemu_madvise(new_block->host, new_block->max_length,
+                     qemu_ram_kept_from_khugepaged(new_block) ?
+                     QEMU_MADV_NOHUGEPAGE : QEMU_MADV_HUGEPAGE);
         /*
          * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
          * Configure it unless the machine is a qtest server, in which case

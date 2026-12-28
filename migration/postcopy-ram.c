@@ -730,9 +730,16 @@ static int cleanup_range(RAMBlock *rb, void *opaque)
 
     /*
      * We turned off hugepage for the precopy stage with postcopy enabled
-     * we can turn it back on now.
+     * we can turn it back on now. Not where khugepaged may lose bytes of the
+     * block, as the guest runs by now; a block that something else mapped
+     * (RAM_PREALLOC) may be a file's, as a device's memory is, and stays off
+     * on the same kernels.
      */
-    qemu_madvise(host_addr, length, QEMU_MADV_HUGEPAGE);
+    if (!qemu_ram_kept_from_khugepaged(rb) &&
+        !((rb->flags & RAM_PREALLOC) &&
+          qemu_ram_shared_file_advice() == QEMU_MADV_NOHUGEPAGE)) {
+        qemu_madvise(host_addr, length, QEMU_MADV_HUGEPAGE);
+    }
 
     /*
      * We can also turn off userfault now since we should have all the

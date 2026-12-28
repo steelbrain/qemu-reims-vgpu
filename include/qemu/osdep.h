@@ -855,6 +855,15 @@ int qemu_prealloc_mem_collapse(char *area, size_t sz, int max_threads,
 int qemu_ram_settled_advice(const char *release, bool shared_file);
 
 /**
+ * qemu_ram_shared_file_advice:
+ *
+ * Returns: qemu_ram_settled_advice() of a shared file on the kernel QEMU runs
+ * on. A kernel that does not say its release is taken for one that may lose
+ * bytes.
+ */
+int qemu_ram_shared_file_advice(void);
+
+/**
  * qemu_ram_settle_shared_file:
  * @host: a shared mapping of a file that holds memory of a VM's
  * @size: its bytes
