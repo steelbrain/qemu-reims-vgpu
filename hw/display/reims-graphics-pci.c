@@ -156,6 +156,7 @@
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "system/system.h"
+#include "system/tcg.h"
 #include "system/whpx.h"
 #include "block/thread-pool.h"
 #include "hw/nvram/fw_cfg.h"
@@ -3655,13 +3656,15 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     /*
      * The guest's architecture is this QEMU's target: the device answers an
      * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
-     * kinds of Mac differ (isFramebufferReadSupported).
+     * kinds of Mac differ (isFramebufferReadSupported). A guest whose CPU is
+     * emulated takes a fast mouse's motion in fewer, longer moves.
      */
     RvgGraphicsDeviceConfig config = {
         .struct_size = sizeof(config),
         .callbacks = &callbacks,
         .guest_arch = target_aarch64() ? RVG_GUEST_ARCH_ARM64
                                        : RVG_GUEST_ARCH_X86_64,
+        .guest_cpu_emulated = tcg_enabled(),
     };
     g_autoptr(GArray) ranges = g_array_new(false, false,
                                            sizeof(RvgMemoryRange));
