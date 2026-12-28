@@ -23,6 +23,7 @@
 #include "qapi/qapi-builtin-type-infos.h"
 #include "system/system.h"
 #include "system/runstate.h"
+#include "system/guest-clock.h"
 #include "system/ramblock.h"
 #include "system/kvm.h"
 #include "system/kvm_int.h"
@@ -1142,6 +1143,15 @@ bool write_list_to_kvmstate(ARMCPU *cpu, int level)
     return ok;
 }
 
+/*
+ * Whether the virtual counter goes on from a stop rather than count it: as the
+ * CPU's property says, or as the guest sets its clock itself.
+ */
+static bool kvm_arm_adjusts_vtime(ARMCPU *cpu)
+{
+    return cpu->kvm_adjvtime || qemu_guest_sets_clock();
+}
+
 void kvm_arm_cpu_pre_save(ARMCPU *cpu)
 {
     /* KVM virtual time adjustment */
@@ -1162,7 +1172,7 @@ bool kvm_arm_cpu_post_load(ARMCPU *cpu)
     write_list_to_cpustate(cpu);
 
     /* KVM virtual time adjustment */
-    if (cpu->kvm_adjvtime) {
+    if (kvm_arm_adjusts_vtime(cpu)) {
         cpu->kvm_vtime = *kvm_arm_get_cpreg_ptr(cpu, KVM_REG_ARM_TIMER_CNT);
         cpu->kvm_vtime_dirty = true;
     }
@@ -1487,11 +1497,14 @@ static void kvm_arm_vm_state_change(void *opaque, bool running, RunState state)
     ARMCPU *cpu = opaque;
 
     if (running) {
-        if (cpu->kvm_adjvtime) {
+        if (kvm_arm_adjusts_vtime(cpu)) {
             kvm_arm_put_virtual_time(cpu);
+        } else {
+            /* What it was at the stop, of a guest that was reset since */
+            cpu->kvm_vtime_dirty = false;
         }
     } else {
-        if (cpu->kvm_adjvtime) {
+        if (kvm_arm_adjusts_vtime(cpu)) {
             kvm_arm_get_virtual_time(cpu);
         }
     }

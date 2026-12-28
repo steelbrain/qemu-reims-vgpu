@@ -1,6 +1,7 @@
 /*
  * A vmapple VM saved and loaded: what its AES engine and its clock were in the
- * middle of, and its counter, which stands still in between.
+ * middle of; and its counter over a stop and a save, for a guest that sets its
+ * clock itself and for one that does not.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -9,6 +10,9 @@
 #include "qemu/bswap.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
+#ifdef CONFIG_DARWIN
+#include <sys/sysctl.h>
+#endif
 
 #define AES             0x30220000
 #define AES_IRQ_STATUS  (AES + 0x18)
@@ -150,26 +154,28 @@ static void test_avp_rtc(void)
     qtest_quit(s);
 }
 
-/*
- * The counter goes on from the save, so no wait of the guest's runs out over
- * the time in between.
- */
-static void test_counter(void)
+/* Lets the VM's guest count, and stops it: `*saved` is its last count. */
+static void stop(QTestState *s, uint64_t *saved)
 {
-    QTestState *s = start("-accel tcg", "");
-    int64_t running, ran;
-    uint64_t saved, count, hz, went;
+    uint64_t before = qtest_readq(s, COUNT);
 
-    while (!qtest_readq(s, COUNT)) {
-        g_usleep(10 * 1000);
+    while (qtest_readq(s, COUNT) == before) {
+        g_usleep(1000);
     }
-    hz = qtest_readq(s, FREQUENCY);
     qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
-    saved = qtest_readq(s, COUNT);
-    save(s);
-    g_usleep(G_USEC_PER_SEC);
+    *saved = qtest_readq(s, COUNT);
+}
 
-    s = load("-accel tcg");
+/*
+ * Runs the VM, whose guest last counted `saved`, and holds what its counter
+ * gained in between against the second and more that the VM was away for: all
+ * of it where `counts`, else none.
+ */
+static void run(QTestState *s, uint64_t saved, bool counts)
+{
+    uint64_t hz = qtest_readq(s, FREQUENCY), count;
+    int64_t running, ran, went;
+
     g_assert_cmpuint(qtest_readq(s, COUNT), ==, saved);
     running = g_get_monotonic_time();
     qtest_qmp_assert_success(s, "{ 'execute': 'cont' }");
@@ -181,13 +187,138 @@ static void test_counter(void)
     went = (count - saved) * 1000 / (hz / 1000);
     g_test_message("the counter went on by %.6f s in %.6f s", went / 1e6,
                    (ran - running) / 1e6);
+    g_assert_cmpuint(count, >, saved);
+    if (counts) {
+        g_assert_cmpint(went, >=, G_USEC_PER_SEC);
+        return;
+    }
     /*
      * The vCPU may have waited for the host before the stop, past its last
      * count, but not for the second that the VM was away for.
      */
-    g_assert_cmpuint(count, >, saved);
     g_assert_cmpint(went, <, ran - running + G_USEC_PER_SEC / 2);
+}
+
+static void stay_away(void)
+{
+    g_usleep(G_USEC_PER_SEC + G_USEC_PER_SEC / 10);
+}
+
+/*
+ * A guest that said that it sets its clock itself (system/guest-clock.h) has a
+ * counter that goes on from a stop, under every accelerator, until its machine
+ * is reset. Any other guest's counts the stop under HVF and KVM, as its clock
+ * follows it, and never under TCG.
+ */
+static void test_stop_counter(const void *accel)
+{
+    bool counts = !strstr(accel, "tcg");
+    QTestState *s = start(accel, "");
+    uint64_t saved;
+
+    stop(s, &saved);
+    stay_away();
+    run(s, saved, counts);
+
+    qtest_guest_sets_clock(s);
+    stop(s, &saved);
+    stay_away();
+    run(s, saved, false);
+
+    qtest_system_reset(s);
+    stop(s, &saved);
+    stay_away();
+    run(s, saved, counts);
     qtest_quit(s);
+}
+
+/* One that is reset while it is stopped takes nothing over from the stop. */
+static void test_reset_counter(const void *accel)
+{
+    QTestState *s = start(accel, "");
+    uint64_t saved;
+
+    qtest_guest_sets_clock(s);
+    stop(s, &saved);
+    stay_away();
+    qtest_system_reset_nowait(s);
+    qtest_qmp_eventwait(s, "RESET");
+    run(s, saved, !strstr(accel, "tcg"));
+    qtest_quit(s);
+}
+
+/*
+ * Every saved VM's counter goes on from the save, and at the stops after it as
+ * its guest said before it.
+ */
+static void save_counter(const char *accel, bool sets)
+{
+    QTestState *s = start(accel, "");
+    uint64_t saved;
+
+    if (sets) {
+        qtest_guest_sets_clock(s);
+    }
+    stop(s, &saved);
+    save(s);
+    stay_away();
+
+    s = load(accel);
+    run(s, saved, false);
+    stop(s, &saved);
+    stay_away();
+    run(s, saved, !sets && !strstr(accel, "tcg"));
+    qtest_quit(s);
+}
+
+static void test_save_counter(const void *accel)
+{
+    save_counter(accel, false);
+}
+
+static void test_save_counter_set(const void *accel)
+{
+    save_counter(accel, true);
+}
+
+static bool hvf_works(void)
+{
+#ifdef CONFIG_DARWIN
+    /* A Mac that is a VM itself may have no HVF, though its QEMU has. */
+    int has = 0;
+    size_t size = sizeof(has);
+
+    return qtest_has_accel("hvf") &&
+           !sysctlbyname("kern.hv_support", &has, &size, NULL, 0) && has;
+#else
+    return false;
+#endif
+}
+
+static bool kvm_works(void)
+{
+    return !strcmp(qtest_get_arch(), "aarch64") && qtest_has_accel("kvm") &&
+           !access("/dev/kvm", R_OK | W_OK);
+}
+
+static void add_counter_tests(const char *name, const char *accel)
+{
+    static const struct {
+        const char *name;
+        void (*fn)(const void *accel);
+    } tests[] = {
+        { "stop", test_stop_counter },
+        { "reset", test_reset_counter },
+        { "save", test_save_counter },
+        { "save-set", test_save_counter_set },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(tests); i++) {
+        g_autofree char *path = g_strdup_printf("/vmapple/counter/%s/%s", name,
+                                                tests[i].name);
+
+        qtest_add_data_func(path, accel, tests[i].fn);
+    }
 }
 
 int main(int argc, char **argv)
@@ -213,7 +344,13 @@ int main(int argc, char **argv)
     qtest_add_func("/vmapple/save/aes", test_aes);
     qtest_add_func("/vmapple/save/avp-rtc", test_avp_rtc);
     if (qtest_has_accel("tcg")) {
-        qtest_add_func("/vmapple/save/counter", test_counter);
+        add_counter_tests("tcg", "-accel tcg");
+    }
+    if (hvf_works()) {
+        add_counter_tests("hvf", "-accel hvf");
+    }
+    if (kvm_works()) {
+        add_counter_tests("kvm", "-accel kvm");
     }
     ret = g_test_run();
 

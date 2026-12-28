@@ -16,6 +16,7 @@
 #include "system/runstate.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
+#include "system/guest-clock.h"
 #include "system/host-wake.h"
 #include "system/hw_accel.h"
 #include "hvf_arm.h"
@@ -2728,29 +2729,32 @@ static uint64_t hvf_host_asleep(void)
 }
 
 /*
- * Sets the guest's counter as the VM runs, with every vCPU paused, for each
- * vCPU to take before it runs again.
+ * Sets the guest's counter as the VM runs after a stop, or as the host has
+ * woken, with every vCPU paused, for each vCPU to take before it runs again.
  *
- * The counter counts the time the VM was stopped and the time the host slept,
- * neither of which Hypervisor.framework counts by itself, as
- * mach_absolute_time() stands still while the host sleeps. A guest's wall
- * clock is its counter and an offset, and a macOS guest takes its own sleep
- * from the same counter, so no step at a wake would put its clock right. A
- * saved VM's counter goes on from the value it was saved with.
+ * A guest's wall clock is its counter and an offset. Where the guest sets its
+ * clock itself (system/guest-clock.h), the counter goes on from the VM's last
+ * stop, and stands still while the host sleeps, as mach_absolute_time() does:
+ * the guest's waits are by it too, and one moved on by more than a program's
+ * patience ends that program's wait, as a page in Safari does, which gives up
+ * its GPU process after 15 s. For every other guest it counts the time the VM
+ * was stopped and the time the host slept, neither of which
+ * Hypervisor.framework counts by itself. A saved VM's counter goes on from the
+ * value it was saved with, whichever its guest is.
  */
-static void hvf_vtimer_run(HVFVTimer *s)
+static void hvf_vtimer_run(HVFVTimer *s, bool stopped)
 {
+    bool guest_sets = qemu_guest_sets_clock();
     uint64_t asleep = hvf_host_asleep();
     CPUState *cpu;
 
-    if (s->loaded) {
-        s->loaded = false;
-        s->asleep = asleep;
+    if (s->loaded || (stopped && guest_sets)) {
         hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
-    } else if (asleep > s->asleep) {
+    } else if (!guest_sets && asleep > s->asleep) {
         hvf_state->vtimer_offset -= asleep - s->asleep;
-        s->asleep = asleep;
     }
+    s->loaded = false;
+    s->asleep = MAX(asleep, s->asleep);
     cpu_synchronize_all_states();
 
     /*
@@ -2795,7 +2799,7 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
     HVFVTimer *s = opaque;
 
     if (running) {
-        hvf_vtimer_run(s);
+        hvf_vtimer_run(s, true);
     } else {
         s->vtimer_val = hvf_vtimer_val_raw();
     }
@@ -2813,7 +2817,7 @@ static void hvf_host_woke(Notifier *notifier, void *data)
     pause_all_vcpus();
     /* The pause lets go of the BQL, and the VM may have been stopped in it. */
     if (runstate_is_running()) {
-        hvf_vtimer_run(&vtimer);
+        hvf_vtimer_run(&vtimer, false);
         resume_all_vcpus();
     }
 }
