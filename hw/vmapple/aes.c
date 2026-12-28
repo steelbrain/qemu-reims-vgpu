@@ -133,7 +133,7 @@ struct AESState {
     Key key[2];
     IV iv[4];
     bool is_encrypt;
-    QCryptoCipherMode block_mode;
+    uint32_t block_mode; /* QCryptoCipherMode */
 };
 
 static void aes_update_irq(AESState *s)
@@ -566,6 +566,66 @@ static void aes_reset(Object *obj, ResetType type)
     aes_update_irq(s);
 }
 
+/*
+ * A command is carried out as its last word comes, so between two of the
+ * guest's accesses the engine holds this and nothing under way. The interrupt
+ * controller saves the level of the engine's line.
+ */
+static bool aes_post_load(void *opaque, int version_id, Error **errp)
+{
+    AESState *s = opaque;
+
+    if (s->fifo_idx > MAX_FIFO_SIZE) {
+        error_setg(errp, "%s: %u words in a FIFO of %u", TYPE_APPLE_AES,
+                   s->fifo_idx, MAX_FIFO_SIZE);
+        return false;
+    }
+    return true;
+}
+
+static const VMStateDescription vmstate_aes_key = {
+    .name = "apple-aes/key",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(key_len, Key),
+        VMSTATE_UINT8_ARRAY(key, Key, 32),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_aes_iv = {
+    .name = "apple-aes/iv",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(iv, IV, 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_aes = {
+    .name = TYPE_APPLE_AES,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load_errp = aes_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(status, AESState),
+        VMSTATE_UINT32(q_status, AESState),
+        VMSTATE_UINT32(irq_status, AESState),
+        VMSTATE_UINT32(irq_enable, AESState),
+        VMSTATE_UINT32(watermark, AESState),
+        VMSTATE_UINT32(flag_info, AESState),
+        VMSTATE_UINT32_ARRAY(fifo, AESState, MAX_FIFO_SIZE),
+        VMSTATE_UINT32(fifo_idx, AESState),
+        VMSTATE_STRUCT_ARRAY(key, AESState, 2, 1, vmstate_aes_key, Key),
+        VMSTATE_STRUCT_ARRAY(iv, AESState, 4, 1, vmstate_aes_iv, IV),
+        VMSTATE_BOOL(is_encrypt, AESState),
+        VMSTATE_UINT32(block_mode, AESState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void aes_init(Object *obj)
 {
     AESState *s = APPLE_AES(obj);
@@ -617,6 +677,7 @@ static void aes_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = aes_realize;
+    dc->vmsd = &vmstate_aes;
     rc->phases.hold = aes_reset;
 }
 

@@ -1,0 +1,137 @@
+/*
+ * A vmapple VM saved and loaded: what its AES engine was in the middle of.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "libqtest.h"
+#include "qobject/qdict.h"
+
+#define AES             0x30220000
+#define AES_IRQ_STATUS  (AES + 0x18)
+#define AES_IRQ_ENABLE  (AES + 0x1c)
+#define AES_FLAG_INFO   (AES + 0x30)
+#define AES_FIFO        (AES + 0x200)
+#define RAM             0x100000000ULL
+
+static char *bios;
+static char *state;
+
+static QTestState *start(const char *accel, const char *more)
+{
+    return qtest_initf("%s -machine vmapple -m 64 -bios %s -nodefaults "
+                       "-display none "
+                       "-drive if=pflash,unit=0,format=raw,file=null-co:// "
+                       "-drive if=pflash,unit=1,format=raw,file=null-co:// %s",
+                       accel, bios, more);
+}
+
+static void await_migration(QTestState *s)
+{
+    for (;;) {
+        QDict *rsp = qtest_qmp_assert_success_ref(
+            s, "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(rsp, "status");
+        bool done = !g_strcmp0(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+}
+
+static void save(QTestState *s)
+{
+    g_autofree char *uri = g_strdup_printf("file:%s", state);
+
+    qtest_qmp_assert_success(s, "{ 'execute': 'migrate',"
+                             "  'arguments': { 'uri': %s } }", uri);
+    await_migration(s);
+    qtest_quit(s);
+}
+
+static QTestState *load(const char *accel)
+{
+    g_autofree char *more = g_strdup_printf("-S -incoming file:%s", state);
+    QTestState *s = start(accel, more);
+
+    await_migration(s);
+    return s;
+}
+
+/* AES-128-ECB of the block 00 11 22 ... ff, FIPS 197's example C.1 */
+static void test_aes(void)
+{
+    static const uint8_t key[16] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    };
+    static const uint8_t plain[16] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    };
+    static const uint8_t cipher[16] = {
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+        0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+    };
+    uint64_t from = RAM + 0x1000, to = RAM + 0x2000;
+    uint8_t got[16];
+    QTestState *s = start("", "");
+
+    qtest_memwrite(s, from, plain, sizeof(plain));
+    qtest_writel(s, AES_IRQ_ENABLE, 0x24);
+    /* The key: encrypt, ECB, 128 bits, the words that follow */
+    qtest_writel(s, AES_FIFO, 0x1u << 28 | 1u << 20);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(s, AES_FIFO, ldl_le_p(key + i * 4));
+    }
+    /* A flag, which raises the interrupt and stays */
+    qtest_writel(s, AES_FIFO, 0x8u << 28 | 1u << 27 | 0x5a);
+    g_assert_cmphex(qtest_readl(s, AES_IRQ_STATUS), ==, 0x20);
+    /* Half of a DATA command */
+    qtest_writel(s, AES_FIFO, 0x5u << 28 | sizeof(plain));
+    qtest_writel(s, AES_FIFO, (from >> 32) << 16 | to >> 32);
+    save(s);
+
+    s = load("");
+    g_assert_cmphex(qtest_readl(s, AES_IRQ_STATUS), ==, 0x20);
+    g_assert_cmphex(qtest_readl(s, AES_IRQ_ENABLE), ==, 0x24);
+    g_assert_cmphex(qtest_readl(s, AES_FLAG_INFO), ==, 0x5a);
+    /* The other half */
+    qtest_writel(s, AES_FIFO, from);
+    qtest_writel(s, AES_FIFO, to);
+    qtest_memread(s, to, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), cipher, sizeof(cipher));
+    g_assert_cmphex(qtest_readl(s, AES_IRQ_STATUS), ==, 0x20);
+    qtest_quit(s);
+}
+
+int main(int argc, char **argv)
+{
+    int fd, ret;
+
+    g_test_init(&argc, &argv, NULL);
+
+    if (!qtest_has_machine("vmapple")) {
+        g_test_skip("this QEMU has no vmapple machine");
+        return g_test_run();
+    }
+    fd = g_file_open_tmp("qtest-vmapple-save-XXXXXX", &bios, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    state = g_strdup_printf("%s.state", bios);
+
+    qtest_add_func("/vmapple/save/aes", test_aes);
+    ret = g_test_run();
+
+    unlink(bios);
+    unlink(state);
+    g_free(bios);
+    g_free(state);
+    return ret;
+}
