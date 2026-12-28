@@ -37,6 +37,7 @@
 #include "trace.h"
 #include "hw/core/sysbus.h"
 #include "hw/vmapple/vmapple.h"
+#include "migration/vmstate.h"
 #include "qemu/bitops.h"
 #include "qemu/cutils.h"
 #include "qemu/log.h"
@@ -171,12 +172,28 @@ static void vmapple_rtc_init(Object *obj)
         qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
 }
 
+/*
+ * The offset stays out of it: a VM that is loaded finds the host's time of day
+ * here, as after a boot.
+ */
+static const VMStateDescription vmstate_vmapple_rtc = {
+    .name = TYPE_VMAPPLE_RTC,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(ctrl, VMAppleRTCState),
+        VMSTATE_UINT64(int_en, VMAppleRTCState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void vmapple_rtc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->desc = "VMApple RTC";
+    dc->vmsd = &vmstate_vmapple_rtc;
     rc->phases.hold = vmapple_rtc_reset;
 }
 

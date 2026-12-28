@@ -1,5 +1,6 @@
 /*
- * A vmapple VM saved and loaded: what its AES engine was in the middle of.
+ * A vmapple VM saved and loaded: what its AES engine and its clock were in the
+ * middle of.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -14,6 +15,10 @@
 #define AES_IRQ_ENABLE  (AES + 0x1c)
 #define AES_FLAG_INFO   (AES + 0x30)
 #define AES_FIFO        (AES + 0x200)
+#define AVP_RTC         0x30240000
+#define AVP_RTC_COUNTER (AVP_RTC + 0x00)
+#define AVP_RTC_CTRL    (AVP_RTC + 0x18)
+#define AVP_RTC_INT_EN  (AVP_RTC + 0x20)
 #define RAM             0x100000000ULL
 
 static char *bios;
@@ -111,6 +116,25 @@ static void test_aes(void)
     qtest_quit(s);
 }
 
+static void test_avp_rtc(void)
+{
+    QTestState *s = start("", "");
+    int64_t now;
+
+    qtest_writeq(s, AVP_RTC_CTRL, 1);
+    qtest_writeq(s, AVP_RTC_INT_EN, 6);
+    save(s);
+
+    s = load("");
+    g_assert_cmphex(qtest_readq(s, AVP_RTC_CTRL), ==, 1);
+    g_assert_cmphex(qtest_readq(s, AVP_RTC_INT_EN), ==, 6);
+    /* It is the host's time of day, whatever the save's was. */
+    now = g_get_real_time();
+    g_assert_cmpint(ABS((int64_t)qtest_readq(s, AVP_RTC_COUNTER) - now), <,
+                    60 * G_USEC_PER_SEC);
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     int fd, ret;
@@ -127,6 +151,7 @@ int main(int argc, char **argv)
     state = g_strdup_printf("%s.state", bios);
 
     qtest_add_func("/vmapple/save/aes", test_aes);
+    qtest_add_func("/vmapple/save/avp-rtc", test_avp_rtc);
     ret = g_test_run();
 
     unlink(bios);
