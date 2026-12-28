@@ -3871,6 +3871,50 @@ static void test_xhci_usb_audio_volume(void)
     g_assert_cmpint(n, ==, found);
 }
 
+/*
+ * usb-audio plays on after a save and a load: at the volume the guest had set,
+ * and with its stream still the one the guest chose, which it can end. It
+ * could not be saved at all.
+ */
+static void test_xhci_usb_audio_save(void)
+{
+    static const uint8_t get_interface[8] = { 0x81, 10, 0, 0, 1, 0, 1 };
+    static const uint8_t get_config[8] = { 0x80, 8, 0, 0, 0, 0, 1 };
+    static const uint8_t end[8] = { 0x01, 11, 0, 0, 1 };
+    const int want = lround(SOUND_LEVEL * pow(10, -12 / 20.0));
+    g_autofree char *args = NULL;
+    char *path[2];
+    uint8_t got[1];
+    int level[2], i;
+    UsbSound u;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+    path[0] = sound_file();
+    path[1] = sound_file();
+    sound_start(&x, &u, path[0]);
+    sound_set_volume(&x, &u, -12 * 256);
+    sound_play(&x, &u, 20);
+    args = sound_args(path[1]);
+    xhci_save_and_load(&x, args);
+    sound_play(&x, &u, 20);
+    g_assert_cmpint(sound_get_volume(&x, &u, 0x81, 1), ==, -12 * 256);
+    g_assert_cmpuint(xhci_control_in(&x, &u.c, get_config, got, 64), ==, 1);
+    g_assert_cmpuint(got[0], ==, 1);
+    g_assert_cmpuint(xhci_control_in(&x, &u.c, get_interface, got, 64), ==, 1);
+    g_assert_cmpuint(got[0], ==, 1);
+    bt_control(&x, &u.c, end, NULL, 0);
+    xhci_test_end(&x);
+    for (i = 0; i < 2; i++) {
+        g_assert_cmpuint(sound_levels(path[i], level, ARRAY_SIZE(level)), ==,
+                         1);
+        g_assert_cmpfloat(abs(level[0] - want), <=, SOUND_LEVEL / 255.0);
+        g_free(path[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -3946,6 +3990,7 @@ int main(int argc, char **argv)
 #endif
 
     qtest_add_func("/xhci/pci/usb-audio/volume", test_xhci_usb_audio_volume);
+    qtest_add_func("/xhci/pci/usb-audio/save", test_xhci_usb_audio_save);
     qtest_add_func("/xhci/pci/long-td", test_xhci_long_td);
     qtest_add_func("/xhci/pci/endless-ring", test_xhci_endless_ring);
 #ifdef CONFIG_LINUX

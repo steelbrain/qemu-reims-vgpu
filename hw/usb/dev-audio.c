@@ -661,7 +661,7 @@ struct USBAudioState {
 
     /* state */
     struct {
-        enum usb_audio_altset altset;
+        int32_t altset; /* an enum usb_audio_altset */
         struct audsettings as;
         SWVoiceOut *voice;
         Volume vol;
@@ -995,9 +995,45 @@ static void usb_audio_reinit(USBDevice *dev, unsigned channels)
     audio_be_set_active_out(s->audio_be, s->out.voice, 0);
 }
 
+static int usb_audio_post_load(void *opaque, int version_id)
+{
+    USBAudioState *s = opaque;
+    int ret, i;
+
+    ret = usb_desc_post_load(&s->dev);
+    if (ret < 0) {
+        return ret;
+    }
+    if (s->out.altset != ALTSET_OFF &&
+        s->out.altset != s->dev.altsetting[1]) {
+        return -EINVAL;
+    }
+    for (i = 0; i < USBAUDIO_MAX_CHANNELS(s); i++) {
+        s->out.vol.vol[i] = usb_audio_volume_factor(s->out.vol_db[i]);
+    }
+    audio_be_set_volume_out(s->audio_be, s->out.voice, &s->out.vol);
+    return usb_audio_set_output_altset(s, s->out.altset);
+}
+
+/*
+ * What waits to be played, 32 ms at most, isn't saved: it belongs to the
+ * moment the guest was stopped at, and the guest sends the stream on.
+ */
 static const VMStateDescription vmstate_usb_audio = {
     .name = TYPE_USB_AUDIO,
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = usb_audio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_USB_DEVICE(dev, USBAudioState),
+        VMSTATE_INT32(dev.configuration, USBAudioState),
+        VMSTATE_INT32_ARRAY(dev.altsetting, USBAudioState,
+                            USB_MAX_INTERFACES),
+        VMSTATE_INT32(out.altset, USBAudioState),
+        VMSTATE_BOOL(out.vol.mute, USBAudioState),
+        VMSTATE_INT16_ARRAY(out.vol_db, USBAudioState, AUDIO_MAX_CHANNELS),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static const Property usb_audio_properties[] = {

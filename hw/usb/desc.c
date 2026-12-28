@@ -521,6 +521,42 @@ void usb_desc_attach(USBDevice *dev)
     usb_desc_setdefaults(dev);
 }
 
+/*
+ * Takes up the configuration and the alternate settings a loaded state gives
+ * the device, dev->configuration and dev->altsetting. The device's
+ * set_interface isn't called: its own state has what follows from them.
+ */
+int usb_desc_post_load(USBDevice *dev)
+{
+    int i;
+
+    dev->config = NULL;
+    dev->ninterfaces = 0;
+    memset(dev->ifaces, 0, sizeof(dev->ifaces));
+
+    if (dev->configuration) {
+        for (i = 0; i < dev->device->bNumConfigurations; i++) {
+            if (dev->device->confs[i].bConfigurationValue ==
+                dev->configuration) {
+                dev->config = dev->device->confs + i;
+                dev->ninterfaces = dev->config->bNumInterfaces;
+            }
+        }
+        if (!dev->config) {
+            return -EINVAL;
+        }
+    }
+    for (i = 0; i < dev->ninterfaces; i++) {
+        dev->ifaces[i] = usb_desc_find_interface(dev, i,
+                                                 dev->altsetting[i]);
+        if (!dev->ifaces[i]) {
+            return -EINVAL;
+        }
+    }
+    usb_desc_ep_init(dev);
+    return 0;
+}
+
 void usb_desc_set_string(USBDevice *dev, uint8_t index, const char *str)
 {
     USBDescString *s;
