@@ -30,6 +30,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/usb/usb.h"
@@ -572,6 +573,27 @@ static const USBDesc desc_audio_multi = {
 #define LOUDNESS_CONTROL                0x0a
 
 /*
+ * The volume control's range, in the 1/256 dB of USB Audio 1.0 (5.2.2.4.3.2).
+ * Full volume leaves the samples as they are. A guest spreads its volume
+ * slider over the whole range, so the range is what the slider is to do: at
+ * the -128 to 8 dB that a device can name, macOS puts a quarter of its slider
+ * at -60 dB. The least is silence, as the backends' volume, of 255 steps, has
+ * nothing under -48 dB.
+ */
+#define VOLUME_MIN              (-48 * 256)
+#define VOLUME_MAX              0
+#define VOLUME_RES              0x80
+
+/* The factor of the samples, of 255, for a volume of VOL / 256 dB. */
+static uint8_t usb_audio_volume_factor(int16_t vol)
+{
+    if (vol <= VOLUME_MIN) {
+        return 0;
+    }
+    return lround(255 * pow(10, MIN(vol, VOLUME_MAX) / (256.0 * 20)));
+}
+
+/*
  * buffering
  */
 
@@ -643,6 +665,7 @@ struct USBAudioState {
         struct audsettings as;
         SWVoiceOut *voice;
         Volume vol;
+        int16_t vol_db[AUDIO_MAX_CHANNELS]; /* the guest's, in 1/256 dB */
         struct streambuf buf;
         uint32_t channels;
     } out;
@@ -705,9 +728,6 @@ static int usb_audio_set_output_altset(USBAudioState *s, int altset)
     return 0;
 }
 
-/*
- * Note: we arbitrarily map the volume control range onto -inf..+8 dB
- */
 #define ATTRIB_ID(cs, attrib, idif)     \
     (((cs) << 24) | ((attrib) << 16) | (idif))
 
@@ -727,30 +747,25 @@ static int usb_audio_get_control(USBAudioState *s, uint8_t attrib,
         break;
     case ATTRIB_ID(VOLUME_CONTROL, CR_GET_CUR, 0x0200):
         if (cn < USBAUDIO_MAX_CHANNELS(s)) {
-            uint16_t vol = (s->out.vol.vol[cn] * 0x8800 + 127) / 255 + 0x8000;
-            data[0] = vol;
-            data[1] = vol >> 8;
+            stw_le_p(data, s->out.vol_db[cn]);
             ret = 2;
         }
         break;
     case ATTRIB_ID(VOLUME_CONTROL, CR_GET_MIN, 0x0200):
         if (cn < USBAUDIO_MAX_CHANNELS(s)) {
-            data[0] = 0x01;
-            data[1] = 0x80;
+            stw_le_p(data, VOLUME_MIN);
             ret = 2;
         }
         break;
     case ATTRIB_ID(VOLUME_CONTROL, CR_GET_MAX, 0x0200):
         if (cn < USBAUDIO_MAX_CHANNELS(s)) {
-            data[0] = 0x00;
-            data[1] = 0x08;
+            stw_le_p(data, VOLUME_MAX);
             ret = 2;
         }
         break;
     case ATTRIB_ID(VOLUME_CONTROL, CR_GET_RES, 0x0200):
         if (cn < USBAUDIO_MAX_CHANNELS(s)) {
-            data[0] = 0x88;
-            data[1] = 0x00;
+            stw_le_p(data, VOLUME_RES);
             ret = 2;
         }
         break;
@@ -776,20 +791,15 @@ static int usb_audio_set_control(USBAudioState *s, uint8_t attrib,
         break;
     case ATTRIB_ID(VOLUME_CONTROL, CR_SET_CUR, 0x0200):
         if (cn < USBAUDIO_MAX_CHANNELS(s)) {
-            uint16_t vol = data[0] + (data[1] << 8);
+            int16_t vol = lduw_le_p(data);
 
             if (s->debug) {
                 fprintf(stderr, "usb-audio: cn %d vol %04x\n", cn,
                         (uint16_t)vol);
             }
 
-            vol -= 0x8000;
-            vol = (vol * 255 + 0x4400) / 0x8800;
-            if (vol > 255) {
-                vol = 255;
-            }
-
-            s->out.vol.vol[cn] = vol;
+            s->out.vol_db[cn] = vol;
+            s->out.vol.vol[cn] = usb_audio_volume_factor(vol);
             set_vol = true;
             ret = 0;
         }
@@ -954,7 +964,8 @@ static void usb_audio_realize(USBDevice *dev, Error **errp)
     s->out.altset        = ALTSET_OFF;
     s->out.vol.mute      = false;
     for (i = 0; i < USBAUDIO_MAX_CHANNELS(s); ++i) {
-        s->out.vol.vol[i] = 240; /* 0 dB */
+        s->out.vol_db[i] = VOLUME_MAX;
+        s->out.vol.vol[i] = usb_audio_volume_factor(VOLUME_MAX);
     }
 
     usb_audio_reinit(dev, 2);

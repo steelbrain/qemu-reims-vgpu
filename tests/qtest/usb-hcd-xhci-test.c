@@ -14,6 +14,7 @@
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
 #include "qobject/qdict.h"
+#include <math.h>
 #ifndef _WIN32
 #include <poll.h>
 #include <sys/socket.h>
@@ -126,6 +127,7 @@
 
 #define XHCI_RING_TRBS          64
 #define XHCI_MICROFRAME_NS      125000
+#define MS                      (8 * XHCI_MICROFRAME_NS)
 /* in the PCI hole of the pc machine, nothing is mapped there */
 #define XHCI_UNASSIGNED_ADDR    0xf0000000
 
@@ -3191,8 +3193,6 @@ static void test_xhci_host_long_transfer_reset(void)
     host_bulk_end(&h);
 }
 
-#define MS  (8 * XHCI_MICROFRAME_NS)
-
 /*
  * Go on until QEMU looks for transfers that are done from `min` to `max` times
  * in 100 ms. What a call on the device has begun ends in the host's time, not
@@ -3700,6 +3700,177 @@ static void __attribute__((constructor(101))) own_run(void)
 }
 #endif
 
+/* usb-audio's stream: 1 ms of 48 kHz stereo of 16 bits a frame */
+#define SOUND_FRAMES 48
+#define SOUND_BYTES  (4 * SOUND_FRAMES)
+/* what each part of it plays, a level to tell apart from the silence */
+#define SOUND_LEVEL  16000
+
+typedef struct UsbSound {
+    BtControl c;
+    uint64_t ring, data;
+    unsigned int trb;
+} UsbSound;
+
+static char *sound_file(void)
+{
+    char *path = NULL;
+    int fd = g_file_open_tmp("qtest-sound.XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    return path;
+}
+
+/* The device on a backend that writes what it plays to `path` */
+static char *sound_args(const char *path)
+{
+    return g_strdup_printf("-audiodev wav,id=wav,path=%s,out.frequency=48000 "
+                           "-device usb-audio,bus=xhci.0,audiodev=wav", path);
+}
+
+/* Start with the device, configured and its stereo stream set */
+static void sound_start(XHCITest *x, UsbSound *u, const char *path)
+{
+    static const uint8_t configure[8] = { 0x00, 9, 1 };
+    static const uint8_t stream[8] = { 0x01, 11, 1, 0, 1 };
+    g_autofree char *args = sound_args(path);
+    g_autofree int16_t *pcm = g_new(int16_t, SOUND_BYTES / 2);
+    int i;
+
+    xhci_test_start(x, args);
+    *u = (UsbSound) {
+        .c.ring = qtest_readq(x->qts, x->dev_ctx + 0x28) & ~0xfull,
+        .data = xhci_alloc_page(x),
+    };
+    bt_control(x, &u->c, configure, NULL, 0);
+    bt_control(x, &u->c, stream, NULL, 0);
+    u->ring = xhci_configure_ep(x, 2, EP_TYPE_ISOCH_OUT, 3, SOUND_BYTES);
+    for (i = 0; i < SOUND_BYTES / 2; i++) {
+        stw_le_p(&pcm[i], SOUND_LEVEL);
+    }
+    qtest_memwrite(x->qts, u->data, pcm, SOUND_BYTES);
+}
+
+/* Play `ms` of the level, and then nothing until the device has played it. */
+static void sound_play(XHCITest *x, UsbSound *u, unsigned int ms)
+{
+    uint32_t status;
+    int i;
+
+    for (i = 0; i < ms; i++) {
+        g_assert_cmpuint(u->trb, <, 4096 / 16);
+        xhci_write_trb(x, u->ring + 16 * u->trb++, u->data, SOUND_BYTES,
+                       TRB_TYPE(TR_ISOCH) | TRB_TR_SIA | TRB_C);
+    }
+    xhci_writel(x, x->doorbell + 4 * x->slot, 2);
+    for (i = 0; i < ms + 60; i++) {
+        qtest_clock_step(x->qts, MS);
+    }
+    while (xhci_next_event(x, &status, NULL)) {
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_UNDERRUN);
+    }
+}
+
+/* SET_CUR of the volume of both channels, `volume` in 1/256 dB */
+static void sound_set_volume(XHCITest *x, UsbSound *u, int volume)
+{
+    uint8_t data[2];
+    int channel;
+
+    stw_le_p(data, volume);
+    for (channel = 1; channel <= 2; channel++) {
+        const uint8_t setup[8] = { 0x21, 0x01, channel, 2, 0, 2, 2, 0 };
+
+        bt_control(x, &u->c, setup, data, 2);
+    }
+}
+
+/* GET_CUR, GET_MIN, GET_MAX or GET_RES of a channel's volume */
+static int sound_get_volume(XHCITest *x, UsbSound *u, uint8_t request,
+                            unsigned int channel)
+{
+    const uint8_t setup[8] = { 0xa1, request, channel, 2, 0, 2, 2, 0 };
+    uint8_t data[2];
+
+    g_assert_cmpuint(xhci_control_in(x, &u->c, setup, data, 64), ==, 2);
+    return ldsw_le_p(data);
+}
+
+/*
+ * The levels a file of the backend's holds one after another, each for 5 ms
+ * at least, its silence left out. Removes the file.
+ */
+static unsigned int sound_levels(const char *path, int *level, unsigned int n)
+{
+    g_autofree char *file = NULL;
+    unsigned int found = 0, run = 0;
+    int last = 0;
+    size_t len, i;
+
+    g_assert_true(g_file_get_contents(path, &file, &len, NULL));
+    unlink(path);
+    for (i = 44; i + 4 <= len; i += 4) {
+        int v = ldsw_le_p(file + i);
+
+        run = v == last ? run + 1 : 1;
+        last = v;
+        if (run == 5 * SOUND_FRAMES && v) {
+            g_assert_cmpuint(found, <, n);
+            level[found++] = v;
+        }
+    }
+    return found;
+}
+
+/*
+ * usb-audio plays its samples by the decibels the guest sets: 6.02 dB down is
+ * half of them, and 0 dB, the most there is, all. It took the number for a
+ * linear scale, so 60 dB down played half as well. The least is silence, and
+ * the guest reads back what it set.
+ */
+static void test_xhci_usb_audio_volume(void)
+{
+    static const int decibels[] = { 0, -6, -12, -24, -36, -47, -48, -3 };
+    int level[ARRAY_SIZE(decibels)], least, most, i, n = 0;
+    g_autofree char *path = NULL;
+    unsigned int found;
+    UsbSound u;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+    path = sound_file();
+    sound_start(&x, &u, path);
+    least = sound_get_volume(&x, &u, 0x82, 1);
+    most = sound_get_volume(&x, &u, 0x83, 1);
+    g_assert_cmpint(least, ==, -48 * 256);
+    g_assert_cmpint(most, ==, 0);
+    g_assert_cmpint(sound_get_volume(&x, &u, 0x84, 1), >, 0);
+    g_assert_cmpint(sound_get_volume(&x, &u, 0x81, 1), ==, most);
+    for (i = 0; i < ARRAY_SIZE(decibels); i++) {
+        sound_set_volume(&x, &u, decibels[i] * 256);
+        g_assert_cmpint(sound_get_volume(&x, &u, 0x81, 2), ==,
+                        decibels[i] * 256);
+        sound_play(&x, &u, 20);
+    }
+    xhci_test_end(&x);
+    found = sound_levels(path, level, ARRAY_SIZE(level));
+    for (i = 0; i < ARRAY_SIZE(decibels); i++) {
+        double want = SOUND_LEVEL * pow(10, decibels[i] / 20.0);
+
+        if (decibels[i] * 256 == least) {
+            continue;
+        }
+        g_assert_cmpint(n, <, found);
+        /* a volume is one of 255 steps */
+        g_assert_cmpfloat(fabs(level[n++] - want), <=,
+                          SOUND_LEVEL / 255.0 / 2 + 2);
+    }
+    g_assert_cmpint(n, ==, found);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -3774,6 +3945,7 @@ int main(int argc, char **argv)
                    test_xhci_reims_bt_reset_ends_wait);
 #endif
 
+    qtest_add_func("/xhci/pci/usb-audio/volume", test_xhci_usb_audio_volume);
     qtest_add_func("/xhci/pci/long-td", test_xhci_long_td);
     qtest_add_func("/xhci/pci/endless-ring", test_xhci_endless_ring);
 #ifdef CONFIG_LINUX
