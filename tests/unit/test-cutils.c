@@ -3721,48 +3721,6 @@ static void test_qemu_linux_release_meets_floor(void)
     g_assert_false(qemu_linux_release_meets_floor(NULL));
 }
 
-/*
- * The first Linux whose khugepaged loses none of a file's bytes is 7.3.5: an
- * older release, one without its patch number and one that does not parse are
- * taken for ones that may.
- */
-static void test_qemu_linux_release_collapses_files_safely(void)
-{
-    static const struct {
-        const char *release;
-        bool safe;
-    } cases[] = {
-        { "6.18.59", false },
-        { "7.2", false },
-        { "7.2.8-arch1-1", false },
-        { "7.2.12", false },
-        { "7.3", false },
-        { "7.3.0-rc5", false },
-        { "7.3.1-2-cachyos", false },
-        { "7.3.4", false },
-        { "7.3.5", true },
-        { "7.3.8-1-cachyos", true },
-        { "7.3.10", true },
-        { "7.4", true },
-        { "7.4.0", true },
-        { "8.0.1", true },
-        { "", false },
-        { "garbage", false },
-        { "7", false },
-        { "7.3.", false },
-        { "7.3.x", false },
-        { "v7.3.5", false },
-    };
-
-    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
-        g_test_message("%s", cases[i].release);
-        g_assert_cmpint(
-            qemu_linux_release_collapses_files_safely(cases[i].release),
-            ==, cases[i].safe);
-    }
-    g_assert_false(qemu_linux_release_collapses_files_safely(NULL));
-}
-
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4139,8 +4097,6 @@ int main(int argc, char **argv)
 
     g_test_add_func("/cutils/linux_release_meets_floor",
                     test_qemu_linux_release_meets_floor);
-    g_test_add_func("/cutils/linux_release_collapses_files_safely",
-                    test_qemu_linux_release_collapses_files_safely);
 
     return g_test_run();
 }

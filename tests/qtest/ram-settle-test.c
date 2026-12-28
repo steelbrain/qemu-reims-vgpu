@@ -1,9 +1,8 @@
 /*
  * No shared file that is a VM's memory is left to khugepaged while the VM
- * runs, on a host whose kernel may lose bytes of a file as it collapses its
- * pages into a huge one (qemu_ram_settled_advice(), Linux before 7.3.5). On a
- * later kernel each has the advice to use huge pages. Memory that is no file's
- * has that on both.
+ * runs, whatever its kernel, as a collapse of a file's pages into a huge one may
+ * lose bytes of it (qemu_ram_settle_shared_file()). Memory that is no file's has
+ * the advice to use huge pages.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -11,7 +10,6 @@
 #include "qemu/osdep.h"
 #include <sys/mman.h>
 #include "libqtest.h"
-#include "qemu/madvise.h"
 #include "qemu/units.h"
 #include "qobject/qdict.h"
 
@@ -67,13 +65,11 @@ static void check_mapping(QTestState *s, unsigned kib, const char *name,
                           bool shared_file)
 {
     g_autofree char *flags = field(s, kib, name, "VmFlags:");
-    bool kept = shared_file &&
-                qemu_ram_shared_file_advice() == QEMU_MADV_NOHUGEPAGE;
 
     g_test_message("%s: %s", name ?: "anonymous", flags);
     g_assert_nonnull(flags);
-    g_assert_cmpint(strstr(flags, " nh ") != NULL, ==, kept);
-    g_assert_cmpint(strstr(flags, " hg ") != NULL, ==, !kept);
+    g_assert_cmpint(strstr(flags, " nh ") != NULL, ==, shared_file);
+    g_assert_cmpint(strstr(flags, " hg ") != NULL, ==, !shared_file);
 }
 
 /* Whether this host makes a huge page of a memfd's pages when asked to */

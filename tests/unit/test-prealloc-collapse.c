@@ -2,13 +2,11 @@
  * A shared file's prealloc and its collapse into huge pages on the same
  * threads, a band each (util/oslib-posix.c, Linux's): qemu_prealloc_band()
  * and qemu_prealloc_mem_collapse(); and the advice that keeps a running VM's
- * memory from khugepaged, qemu_ram_settled_advice() and
- * qemu_ram_settle_shared_file().
+ * memory from khugepaged, qemu_ram_settle_shared_file().
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
-#include <sys/utsname.h>
 #include "qemu/madvise.h"
 #include "qemu/memfd.h"
 #include "qemu/units.h"
@@ -131,29 +129,6 @@ static void test_collapse_memfd(void)
     close(fd);
 }
 
-/*
- * Before Linux 7.3.5 a shared file's memory is kept from khugepaged, and no
- * other memory; from 7.3.5 on nothing is said about either.
- */
-static void test_settled_advice(void)
-{
-    static const char *const may_lose[] = { "7.2.8", "7.3.1-2", "7.3.4", NULL };
-    static const char *const safe[] = { "7.3.5", "7.3.8-1", "7.4.0", "8.1" };
-
-    for (size_t i = 0; i < ARRAY_SIZE(may_lose); i++) {
-        g_assert_cmpint(qemu_ram_settled_advice(may_lose[i], true), ==,
-                        QEMU_MADV_NOHUGEPAGE);
-        g_assert_cmpint(qemu_ram_settled_advice(may_lose[i], false), ==,
-                        QEMU_MADV_INVALID);
-    }
-    for (size_t i = 0; i < ARRAY_SIZE(safe); i++) {
-        g_assert_cmpint(qemu_ram_settled_advice(safe[i], true), ==,
-                        QEMU_MADV_INVALID);
-        g_assert_cmpint(qemu_ram_settled_advice(safe[i], false), ==,
-                        QEMU_MADV_INVALID);
-    }
-}
-
 /* What smaps says in its field @key for the mapping that starts at @at. */
 static char *smaps_field(const void *at, const char *key)
 {
@@ -178,18 +153,15 @@ static char *smaps_field(const void *at, const char *key)
 
 /*
  * Settled after its prealloc, as a VM's RAM is, a memfd keeps every byte and
- * every huge page, and khugepaged has no leave to make another where this
- * host's kernel may lose bytes by it.
+ * every huge page, and khugepaged has no leave to make another.
  */
 static void test_settle_memfd(void)
 {
     const size_t sz = 16 * MiB, unit = 2 * MiB;
     g_autofree char *before = NULL, *after = NULL, *flags = NULL;
     QemuPreallocCollapsed did;
-    struct utsname uts;
     Error *err = NULL;
     char *res, *area;
-    bool kept;
     int fd;
 
     if (qemu_real_host_page_size() != 4096) {
@@ -229,11 +201,9 @@ static void test_settle_memfd(void)
     g_assert_nonnull(before);
     g_assert_cmpstr(after, ==, before);
 
-    g_assert_cmpint(uname(&uts), ==, 0);
-    kept = qemu_ram_settled_advice(uts.release, true) == QEMU_MADV_NOHUGEPAGE;
     g_assert_nonnull(flags);
-    g_assert_cmpint(strstr(flags, "nh") != NULL, ==, kept);
-    g_assert_cmpint(strstr(flags, "hg") != NULL, ==, !kept);
+    g_assert_nonnull(strstr(flags, "nh"));
+    g_assert_null(strstr(flags, "hg"));
     for (size_t i = 0; i < sz; i += 512) {
         g_assert_cmpint(area[i], ==, (char)(i / 512 * 7));
     }
@@ -245,7 +215,6 @@ out:
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
-    g_test_add_func("/prealloc-collapse/settled-advice", test_settled_advice);
     g_test_add_func("/prealloc-collapse/settle-memfd", test_settle_memfd);
     g_test_add_func("/prealloc-collapse/bands", test_bands);
     g_test_add_func("/prealloc-collapse/memfd", test_collapse_memfd);

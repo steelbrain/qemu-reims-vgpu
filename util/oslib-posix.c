@@ -46,7 +46,6 @@
 
 #ifdef CONFIG_LINUX
 #include <sys/syscall.h>
-#include <sys/utsname.h>
 #endif
 
 #ifdef __FreeBSD__
@@ -870,27 +869,10 @@ int qemu_prealloc_mem_collapse(char *area, size_t sz, int max_threads,
 #endif
 
 #ifdef CONFIG_LINUX
-int qemu_ram_settled_advice(const char *release, bool shared_file)
-{
-    return shared_file && !qemu_linux_release_collapses_files_safely(release)
-           ? QEMU_MADV_NOHUGEPAGE : QEMU_MADV_INVALID;
-}
-
-int qemu_ram_shared_file_advice(void)
-{
-    struct utsname uts;
-
-    return qemu_ram_settled_advice(uname(&uts) ? NULL : uts.release, true);
-}
-
 void qemu_ram_settle_shared_file(void *host, size_t size)
 {
-    int advice = qemu_ram_shared_file_advice();
-
-    if (advice != QEMU_MADV_INVALID) {
-        /* A kernel without transparent huge pages refuses it, and has none. */
-        qemu_madvise(host, size, advice);
-    }
+    /* A kernel without transparent huge pages refuses it, and has none. */
+    qemu_madvise(host, size, QEMU_MADV_NOHUGEPAGE);
 }
 #endif
 

@@ -3890,9 +3890,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                                "reims-graphics-pci.region", size, base);
 #ifdef CONFIG_LINUX
     /*
-     * A memfd of the library's, like the guest's RAM: khugepaged keeps off it
-     * where it may lose bytes. Nothing fills it first, so on such a host its
-     * pages are base pages.
+     * A memfd of the library's, like the guest's RAM: khugepaged keeps off it,
+     * as it may lose bytes. Nothing fills it first, so its pages are base
+     * pages.
      */
     qemu_ram_settle_shared_file(base, size);
 #endif

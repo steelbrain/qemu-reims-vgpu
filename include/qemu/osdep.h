@@ -843,34 +843,15 @@ int qemu_prealloc_mem_collapse(char *area, size_t sz, int max_threads,
 
 #ifdef CONFIG_LINUX
 /**
- * qemu_ram_settled_advice:
- * @release: the host's Linux release, as uname(2) gives it
- * @shared_file: whether the memory is a shared mapping of a file, a memfd's
- *
- * The advice a VM's memory takes before a vCPU or a device uses it:
- * QEMU_MADV_NOHUGEPAGE for a file's on a kernel whose khugepaged may lose bytes
- * of it (qemu_linux_release_collapses_files_safely()), else QEMU_MADV_INVALID,
- * none, as it keeps the QEMU_MADV_HUGEPAGE that every RAM block has.
- */
-int qemu_ram_settled_advice(const char *release, bool shared_file);
-
-/**
- * qemu_ram_shared_file_advice:
- *
- * Returns: qemu_ram_settled_advice() of a shared file on the kernel QEMU runs
- * on. A kernel that does not say its release is taken for one that may lose
- * bytes.
- */
-int qemu_ram_shared_file_advice(void);
-
-/**
  * qemu_ram_settle_shared_file:
  * @host: a shared mapping of a file that holds memory of a VM's
  * @size: its bytes
  *
  * Keep khugepaged from collapsing the file's pages into huge ones while the VM
- * runs, on a host whose kernel may lose bytes by it (qemu_ram_settled_advice()).
- * To be called once the memory is preallocated, where it is, and before a vCPU
+ * runs, on every kernel: a collapse beside the memory's use has lost bytes of
+ * it by more than one fault of Linux's, the last mended in 7.3.9
+ * (5cac0245ebe6: reclaim let go of a page before it flushed the TLB, and a
+ * collapse copied the page while other CPUs still wrote to it). To be called once the memory is preallocated, where it is, and before a vCPU
  * or a device uses it. The mapping's huge pages stay, and KVM maps them at
  * 2 MiB as before. A page faulted in after it is a base page, and a huge page
  * whose mapping goes, to swap, comes back as base pages.

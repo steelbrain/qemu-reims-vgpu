@@ -190,9 +190,9 @@ bool qemu_ram_is_shared(const RAMBlock *rb);
  * @rb: a RAM block
  *
  * Returns: whether khugepaged is to keep off @rb while the machine runs, as
- * the block is a shared mapping of a file in base pages and the host's kernel
- * may lose bytes of a file as it collapses its pages into huge ones
- * (qemu_ram_settled_advice()). Such a block has QEMU_MADV_NOHUGEPAGE, every
+ * the block is a shared mapping of a file in base pages, of which a kernel may
+ * lose bytes as it collapses them into huge ones
+ * (qemu_ram_settle_shared_file()). Such a block has QEMU_MADV_NOHUGEPAGE, every
  * other one QEMU_MADV_HUGEPAGE. Memory that something else mapped and gave
  * QEMU (RAM_PREALLOC) is not told here: its giver knows what it is.
  */

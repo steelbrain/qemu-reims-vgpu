@@ -476,8 +476,8 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
 #ifdef CONFIG_LINUX
     /*
      * The prealloc wants huge pages, and makes them before a vCPU or a device
-     * uses the memory, so it may on a kernel where ram_block_add() kept the
-     * block from khugepaged. The advice is taken back below.
+     * uses the memory, so it may where ram_block_add() kept the block from
+     * khugepaged. The advice is taken back below.
      */
     if (backend->prealloc && pagesize == qemu_real_host_page_size()) {
         qemu_madvise(ptr, sz, QEMU_MADV_HUGEPAGE);
@@ -504,8 +504,8 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
 #ifdef CONFIG_LINUX
     /*
      * Filled, and no vCPU or device uses it yet: no huge page is made of its
-     * pages from here on where the host's kernel may lose bytes by that. (With
-     * a prealloc-context the fill can come later, in base pages then.)
+     * pages from here on, as a kernel may lose bytes by that. (With a
+     * prealloc-context the fill can come later, in base pages then.)
      */
     if (backend->share && memory_region_get_fd(&backend->mr) >= 0 &&
         pagesize == qemu_real_host_page_size()) {

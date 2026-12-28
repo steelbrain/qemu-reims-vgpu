@@ -2045,8 +2045,7 @@ bool qemu_ram_kept_from_khugepaged(const RAMBlock *rb)
 {
 #ifdef CONFIG_LINUX
     return rb->fd >= 0 && qemu_ram_is_shared(rb) &&
-           rb->page_size == qemu_real_host_page_size() &&
-           qemu_ram_shared_file_advice() == QEMU_MADV_NOHUGEPAGE;
+           rb->page_size == qemu_real_host_page_size();
 #else
     return false;
 #endif

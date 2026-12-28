@@ -52,45 +52,20 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 
-/*
- * Whether @release's leading "MAJOR.MINOR.PATCH" is @maj.@min.@patch or later,
- * a release with no PATCH counting as its first (0); false where it does not
- * start with two numbers and a dot between them.
- */
-static bool linux_release_from(const char *release, unsigned long maj,
-                               unsigned long min, unsigned long patch)
+bool qemu_linux_release_meets_floor(const char *release)
 {
-    unsigned long is[3] = { 0 };
-    const unsigned long from[3] = { maj, min, patch };
+    unsigned long maj, min;
     char *end;
 
     if (!release || !qemu_isdigit(release[0])) {
         return false;
     }
-    is[0] = strtoul(release, &end, 10);
+    maj = strtoul(release, &end, 10);
     if (end[0] != '.' || !qemu_isdigit(end[1])) {
         return false;
     }
-    is[1] = strtoul(end + 1, &end, 10);
-    if (end[0] == '.' && qemu_isdigit(end[1])) {
-        is[2] = strtoul(end + 1, NULL, 10);
-    }
-    for (int i = 0; i < 3; i++) {
-        if (is[i] != from[i]) {
-            return is[i] > from[i];
-        }
-    }
-    return true;
-}
-
-bool qemu_linux_release_meets_floor(const char *release)
-{
-    return linux_release_from(release, 7, 2, 0);
-}
-
-bool qemu_linux_release_collapses_files_safely(const char *release)
-{
-    return linux_release_from(release, 7, 3, 5);
+    min = strtoul(end + 1, &end, 10);
+    return maj > 7 || (maj == 7 && min >= 2);
 }
 
 void strpadcpy(char *buf, int buf_size, const char *str, char pad)
