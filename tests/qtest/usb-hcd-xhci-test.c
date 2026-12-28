@@ -1165,14 +1165,31 @@ typedef struct TabletReport {
     uint8_t buttons;
     uint16_t x, y;
     int8_t wheel;
+    /* usb-vmapple-tablet's, of a smooth scroll */
+    uint16_t phases;
 } TabletReport;
 
 /* An event as the window gives it: both axes, a button's change, one sync */
 typedef struct TabletEvent {
     enum { TABLET_MOVE, TABLET_PRESS, TABLET_RELEASE, TABLET_RELEASE_IN_PLACE,
-           TABLET_WHEEL_UP, TABLET_WHEEL_DOWN } kind;
+           TABLET_WHEEL_UP, TABLET_WHEEL_DOWN,
+           /* A smooth scroll of @y pixels up, a gesture's first, next, last */
+           TABLET_SCROLL_BEGAN, TABLET_SCROLL_CHANGED, TABLET_SCROLL_ENDED
+    } kind;
     uint16_t x, y;
 } TabletEvent;
+
+static void tablet_send_scroll(XHCITest *x, const TabletEvent *e)
+{
+    const char *phase = e->kind == TABLET_SCROLL_BEGAN ? "began" :
+                        e->kind == TABLET_SCROLL_CHANGED ? "changed" : "ended";
+
+    qtest_qmp_assert_success(x->qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'scroll', 'data': {'axis': 'y', 'value': %d,"
+        " 'phase': %s, 'momentum': 'none'}}]}}",
+        e->y * 256, phase);
+}
 
 static void tablet_send(XHCITest *x, const TabletEvent *e)
 {
@@ -1194,6 +1211,11 @@ static void tablet_send(XHCITest *x, const TabletEvent *e)
             "{'type': 'abs', 'data': {'axis': 'y', 'value': %d}},"
             "{'type': 'btn', 'data': {'button': 'left', 'down': %i}}]}}",
             e->x, e->y, e->kind == TABLET_PRESS);
+        break;
+    case TABLET_SCROLL_BEGAN:
+    case TABLET_SCROLL_CHANGED:
+    case TABLET_SCROLL_ENDED:
+        tablet_send_scroll(x, e);
         break;
     case TABLET_RELEASE_IN_PLACE:
         qtest_qmp_assert_success(x->qts,
@@ -1331,6 +1353,186 @@ static void test_xhci_tablet_events_between_reads(void)
         g_assert_false(xhci_next_event(&x, NULL, NULL));
         g_assert_cmpuint(td, <, max_tds);
     }
+
+    xhci_test_end(&x);
+}
+
+/* The guest's next read of usb-vmapple-tablet, and that no other comes */
+static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
+                                const TabletReport *want)
+{
+    uint32_t status;
+    uint8_t r[20];
+
+    g_assert_cmpuint(xhci_transfer_event(x, &status), ==, trb);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    qtest_memread(x->qts, buf, r, sizeof(r));
+    g_assert_cmpuint(r[1], ==, want->buttons);
+    g_assert_cmpuint(lduw_le_p(&r[2]), ==, want->x);
+    g_assert_cmpuint(lduw_le_p(&r[4]), ==, want->y);
+    g_assert_cmpint(ldsw_le_p(&r[6]), ==, want->wheel);
+    g_assert_cmpuint(lduw_le_p(&r[18]), ==, want->phases);
+    g_assert_false(xhci_next_event(x, NULL, NULL));
+}
+
+/*
+ * The same of usb-vmapple-tablet, Virtualization.framework's, which gives a
+ * scroll step a report of its own and then, before the pointer moves again,
+ * one that returns the scroll fields to 0. However many moves come between
+ * two reads, they are one report. Changes of the buttons still fill the queue:
+ * the guest then reads those it holds, in order, and after them the pointer as
+ * it is.
+ */
+static void test_xhci_vmapple_tablet_events_between_reads(void)
+{
+    static const struct {
+        const char *what;
+        struct {
+            /* so many moves of 10 pixels each, up to the event's own place */
+            unsigned int moves;
+            TabletEvent event;
+        } events[6];
+        unsigned int nr_events;
+        TabletReport reports[6];
+        unsigned int nr_reports;
+    } cases[] = {
+        { "moves: the last place",
+          { { 40, { TABLET_MOVE, 1100, 1200 } } }, 1,
+          { { 0, 1100, 1200, 0 } }, 1 },
+        { "a press after moves goes with the next read, where it was made",
+          { { 40, { TABLET_PRESS, 1300, 1400 } },
+            { 40, { TABLET_MOVE, 2300, 2400 } } }, 2,
+          { { 1, 1300, 1400, 0 }, { 1, 2300, 2400, 0 } }, 2 },
+        { "a drag's end: its last place, then the release at its own",
+          { { 40, { TABLET_MOVE, 1500, 1600 } },
+            { 0, { TABLET_RELEASE, 1520, 1620 } },
+            { 40, { TABLET_MOVE, 2900, 2901 } } }, 3,
+          { { 1, 1500, 1600, 0 }, { 0, 1520, 1620, 0 },
+            { 0, 2900, 2901, 0 } }, 3 },
+        { "a double click between moves: four changes in order",
+          { { 40, { TABLET_PRESS, 1101, 1102 } },
+            { 0, { TABLET_RELEASE, 1103, 1104 } },
+            { 0, { TABLET_PRESS, 1105, 1106 } },
+            { 0, { TABLET_RELEASE, 1107, 1108 } } }, 4,
+          { { 1, 1101, 1102, 0 }, { 0, 1103, 1104, 0 }, { 1, 1105, 1106, 0 },
+            { 0, 1107, 1108, 0 } }, 4 },
+        { "scroll steps stay apart from the moves around them",
+          { { 40, { TABLET_MOVE, 1700, 1800 } }, { 0, { TABLET_WHEEL_UP } },
+            { 0, { TABLET_WHEEL_DOWN } },
+            { 40, { TABLET_MOVE, 1900, 2000 } } }, 4,
+          { { 0, 1700, 1800, 0 }, { 0, 1700, 1800, 1 }, { 0, 1700, 1800, -1 },
+            { 0, 1700, 1800, 0 }, { 0, 1900, 2000, 0 } }, 5 },
+        { "so do a gesture's reports, each with its phase",
+          { { 40, { TABLET_MOVE, 2000, 2100 } },
+            { 0, { TABLET_SCROLL_BEGAN, .y = 20 } },
+            { 0, { TABLET_SCROLL_CHANGED, .y = 40 } },
+            { 0, { TABLET_SCROLL_ENDED } },
+            { 40, { TABLET_MOVE, 2200, 2300 } } }, 5,
+          { { 0, 2000, 2100, 0 }, { 0, 2000, 2100, 1, 2 << 2 },
+            { 0, 2000, 2100, 2, 3 << 2 }, { 0, 2000, 2100, 0, 4 << 2 },
+            { 0, 2000, 2100, 0 }, { 0, 2200, 2300, 0 } }, 6 },
+    };
+    /* a read each 1 ms */
+    const unsigned int interval = 3, max_tds = 60, queue = 16;
+    const TabletEvent first = { TABLET_MOVE, 9, 9 };
+    TabletReport first_report = { 0, 9, 9, 0 };
+    const TabletReport last_report = { 0, 2500, 2600, 0 };
+    uint64_t ring, data;
+    uint32_t status;
+    uint8_t r[20];
+    unsigned int td = 0;
+    XHCITest x;
+    int i, j, k;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, interval, sizeof(r));
+    data = xhci_alloc_page(&x);
+    for (i = 0; i < max_tds; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data + 32 * i, sizeof(r),
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    }
+    /* The first read makes the tablet the pointer, and has nothing. */
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    qtest_clock_step(x.qts, ((2U << interval) + 3) * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_transfer_event(&x, &status), ==, ring);
+    qtest_memread(x.qts, data + 32 * td++, r, sizeof(r));
+    for (i = 1; i < sizeof(r); i++) {
+        g_assert_cmpuint(r[i], ==, 0);
+    }
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_test_message("%s", cases[i].what);
+        /*
+         * The waiting read takes this at once, and the next has its time. A
+         * drag goes on where the case before pressed.
+         */
+        tablet_send(&x, &first);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &first_report);
+        td++;
+
+        for (j = 0; j < cases[i].nr_events; j++) {
+            const TabletEvent *event = &cases[i].events[j].event;
+
+            for (k = cases[i].events[j].moves; k; k--) {
+                const TabletEvent move = {
+                    TABLET_MOVE, event->x - 10 * k, event->y - 10 * k
+                };
+
+                tablet_send(&x, &move);
+            }
+            tablet_send(&x, event);
+        }
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        for (j = 0; j < cases[i].nr_reports; j++) {
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+            vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td,
+                                &cases[i].reports[j]);
+            td++;
+        }
+        first_report.buttons = cases[i].reports[j - 1].buttons;
+        /* nothing is left */
+        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * 2);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        g_assert_cmpuint(td, <, max_tds);
+    }
+
+    g_test_message("a full queue: its changes, and then the pointer as it is");
+    tablet_send(&x, &first);
+    vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &first_report);
+    td++;
+    for (i = 0; i < queue + 2; i++) {
+        const TabletEvent click = {
+            i % 2 ? TABLET_RELEASE : TABLET_PRESS, 100 + i, 200 + i
+        };
+
+        tablet_send(&x, &click);
+    }
+    for (k = 40; k >= 0; k--) {
+        const TabletEvent move = {
+            TABLET_MOVE, last_report.x - 10 * k, last_report.y - 10 * k
+        };
+
+        tablet_send(&x, &move);
+    }
+    for (i = 0; i < queue; i++) {
+        const TabletReport change = { !(i % 2), 100 + i, 200 + i, 0 };
+
+        qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &change);
+        td++;
+    }
+    qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+    vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &last_report);
+    td++;
+    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * 2);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+    g_assert_cmpuint(td, <, max_tds);
 
     xhci_test_end(&x);
 }
@@ -2667,6 +2869,8 @@ int main(int argc, char **argv)
                    test_xhci_command_completion_fields);
     qtest_add_func("/xhci/pci/tablet/events-between-reads",
                    test_xhci_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/events-between-reads",
+                   test_xhci_vmapple_tablet_events_between_reads);
     qtest_add_func("/xhci/pci/kbd/report-descriptor",
                    test_xhci_kbd_report_descriptor);
     qtest_add_func("/xhci/pci/kbd/layout", test_xhci_kbd_layout);

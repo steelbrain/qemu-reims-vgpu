@@ -117,6 +117,8 @@ struct USBVMAppleTabletState {
     uint32_t queue_count;
     /* The last report queued, which the guest reads last */
     VMAppleTabletReport last;
+    /* It is a plain move; see vmapple_tablet_joins().  Not migrated */
+    bool last_moves;
     /* Reports were dropped, the queue being full; see vmapple_tablet_push() */
     bool overflow;
     /* The phases of the last scroll report dropped that had some */
@@ -326,12 +328,40 @@ static void vmapple_tablet_enqueue(USBVMAppleTabletState *s,
 }
 
 /*
- * Queue @r, after a report that returns the scroll fields to 0 if needed.
+ * Whether @r takes the place of the last report queued, by usb-tablet's rule
+ * (hid_tablet_event_joins()).  Only an unread move is taken over: a report
+ * that moves the pointer, and neither changes the buttons nor scrolls.  A
+ * move takes it over, and so does a press, as it brings its own place and
+ * then goes with the guest's next read.  With a button held the move is a
+ * drag, and stays in front of a release: macOS posts a report's change of the
+ * buttons before its move, so a release that took the drag over would leave
+ * the program without the drag's last place.  Nothing joins a change of the
+ * buttons, which keeps its place and its turn, a scroll report, or the
+ * report that returns the scroll fields to 0, whose pointer macOS ignores.
+ *
+ * The host's mouse may report 1000 times a second or more, and the guest
+ * reads once a millisecond at best.  With a report for each move, moves that
+ * came faster than the guest read them would fill the queue: the guest would
+ * read 16 old places one after the other, and then jump over those that the
+ * full queue had dropped.
+ */
+static bool vmapple_tablet_joins(const USBVMAppleTabletState *s,
+                                 const VMAppleTabletReport *r)
+{
+    return s->queue_count && s->last_moves &&
+           !vmapple_tablet_report_scrolls(r) &&
+           (r->buttons == s->last.buttons || !s->last.buttons);
+}
+
+/*
+ * Queue @r, after a report that returns the scroll fields to 0 if needed, or
+ * put it in the place of the move queued last.
  *
  * A full queue drops @r, and every report after it until the guest has read
  * the queue empty, which then gets what the guest missed, from
- * vmapple_tablet_resync().  Merging @r into the last report queued instead
- * would lose it where the two differ in kind: macOS ignores the pointer and
+ * vmapple_tablet_resync().  What fills it are changes of the buttons and
+ * scroll reports.  Merging those into the last report queued instead would
+ * lose @r where the two differ in kind: macOS ignores the pointer and
  * buttons of a scroll report, and then sees no change in a pointer report
  * that repeats them, so a button released while the queue is full would
  * stay held.
@@ -341,9 +371,17 @@ static void vmapple_tablet_push(USBVMAppleTabletState *s,
 {
     bool settle = vmapple_tablet_report_scrolls(&s->last) &&
                   !vmapple_tablet_report_scrolls(r);
+    bool moves = !vmapple_tablet_report_scrolls(r) &&
+                 r->buttons == s->last.buttons;
 
     trace_usb_vmapple_tablet_report(r->buttons, r->x, r->y, r->wheel, r->pan,
                                     r->scroll_y, r->scroll_x, r->phases);
+    if (!s->overflow && vmapple_tablet_joins(s, r)) {
+        s->queue_count--;
+        vmapple_tablet_enqueue(s, r);
+        s->last_moves = moves;
+        return;
+    }
     if (s->overflow ||
         s->queue_count + settle >= VMAPPLE_TABLET_QUEUE_LENGTH) {
         trace_usb_vmapple_tablet_queue_full();
@@ -363,6 +401,7 @@ static void vmapple_tablet_push(USBVMAppleTabletState *s,
         vmapple_tablet_enqueue(s, &zero);
     }
     vmapple_tablet_enqueue(s, r);
+    s->last_moves = moves;
 }
 
 /*
@@ -620,6 +659,7 @@ static void usb_vmapple_tablet_handle_reset(USBDevice *dev)
     s->owed_phases = 0;
     /* The first report the guest reads, which it takes as a scroll */
     vmapple_tablet_enqueue(s, &nothing);
+    s->last_moves = false;
     s->idle = 0;
     s->multiplier = 0;
     s->smooth = 0;
@@ -783,6 +823,7 @@ static int usb_vmapple_tablet_post_load(void *opaque, int version_id)
         s->queue_count > VMAPPLE_TABLET_QUEUE_LENGTH) {
         return -EINVAL;
     }
+    s->last_moves = false;
     return 0;
 }
 
