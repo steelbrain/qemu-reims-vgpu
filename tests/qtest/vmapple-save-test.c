@@ -1,6 +1,6 @@
 /*
  * A vmapple VM saved and loaded: what its AES engine and its clock were in the
- * middle of.
+ * middle of, and its counter, which stands still in between.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -20,6 +20,21 @@
 #define AVP_RTC_CTRL    (AVP_RTC + 0x18)
 #define AVP_RTC_INT_EN  (AVP_RTC + 0x20)
 #define RAM             0x100000000ULL
+
+/* What the guest writes, 64 bits each */
+#define COUNT           RAM
+#define FREQUENCY       (RAM + 8)
+
+/* The firmware: writes the counter to memory, for ever. */
+static const uint32_t firmware[] = {
+    0xd2c00022, /*        mov x2, #0x100000000 */
+    0xd53be009, /*        mrs x9, cntfrq_el0 */
+    0xf9000449, /*        str x9, [x2, #8] */
+    0xd5033fdf, /* next:  isb */
+    0xd53be048, /*        mrs x8, cntvct_el0 */
+    0xf9000048, /*        str x8, [x2] */
+    0x17fffffd, /*        b next */
+};
 
 static char *bios;
 static char *state;
@@ -135,6 +150,46 @@ static void test_avp_rtc(void)
     qtest_quit(s);
 }
 
+/*
+ * The counter goes on from the save, so no wait of the guest's runs out over
+ * the time in between.
+ */
+static void test_counter(void)
+{
+    QTestState *s = start("-accel tcg", "");
+    int64_t running, ran;
+    uint64_t saved, count, hz, went;
+
+    while (!qtest_readq(s, COUNT)) {
+        g_usleep(10 * 1000);
+    }
+    hz = qtest_readq(s, FREQUENCY);
+    qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
+    saved = qtest_readq(s, COUNT);
+    save(s);
+    g_usleep(G_USEC_PER_SEC);
+
+    s = load("-accel tcg");
+    g_assert_cmpuint(qtest_readq(s, COUNT), ==, saved);
+    running = g_get_monotonic_time();
+    qtest_qmp_assert_success(s, "{ 'execute': 'cont' }");
+    do {
+        g_usleep(1000);
+        count = qtest_readq(s, COUNT);
+    } while (count == saved);
+    ran = g_get_monotonic_time();
+    went = (count - saved) * 1000 / (hz / 1000);
+    g_test_message("the counter went on by %.6f s in %.6f s", went / 1e6,
+                   (ran - running) / 1e6);
+    /*
+     * The vCPU may have waited for the host before the stop, past its last
+     * count, but not for the second that the VM was away for.
+     */
+    g_assert_cmpuint(count, >, saved);
+    g_assert_cmpint(went, <, ran - running + G_USEC_PER_SEC / 2);
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     int fd, ret;
@@ -147,11 +202,19 @@ int main(int argc, char **argv)
     }
     fd = g_file_open_tmp("qtest-vmapple-save-XXXXXX", &bios, NULL);
     g_assert_cmpint(fd, >=, 0);
+    for (int i = 0; i < ARRAY_SIZE(firmware); i++) {
+        uint32_t word = cpu_to_le32(firmware[i]);
+
+        g_assert_cmpint(write(fd, &word, sizeof(word)), ==, sizeof(word));
+    }
     close(fd);
     state = g_strdup_printf("%s.state", bios);
 
     qtest_add_func("/vmapple/save/aes", test_aes);
     qtest_add_func("/vmapple/save/avp-rtc", test_avp_rtc);
+    if (qtest_has_accel("tcg")) {
+        qtest_add_func("/vmapple/save/counter", test_counter);
+    }
     ret = g_test_run();
 
     unlink(bios);
