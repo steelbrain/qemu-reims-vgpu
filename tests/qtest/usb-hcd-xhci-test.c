@@ -18,6 +18,10 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#ifdef CONFIG_LINUX
+#include <sched.h>
+#include <sys/mount.h>
+#endif
 #endif
 
 /* capability registers */
@@ -2071,6 +2075,28 @@ static void test_xhci_kbd_layout(void)
     }
 }
 
+/* The socket of the service that shares the host's adapter (reims-vgpu). */
+#define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
+#define BT_SERVICE     BT_SERVICE_DIR "/guests"
+
+/*
+ * Whether a test may start the Bluetooth adapter.  It links to the service at
+ * the guest's first packet, which starts the service where the host has it:
+ * the guest would then have the host's own adapter, and its address.
+ * own_run() gives the tests a /run without it.
+ */
+static bool bt_test_supported(void)
+{
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return false;
+    }
+    if (!access(BT_SERVICE_DIR, F_OK)) {
+        g_test_skip("The host's own Bluetooth would answer");
+        return false;
+    }
+    return true;
+}
+
 /*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
@@ -2114,7 +2140,7 @@ static void test_xhci_reims_bt(void)
     XHCITest x;
     int i;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -2192,7 +2218,7 @@ static void test_xhci_reims_bt_host_address(void)
     g_autofree char *path = NULL;
     int i;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -2257,7 +2283,7 @@ static void test_xhci_reims_bt_long_transfers(void)
     int i;
 
     QEMU_BUILD_BUG_ON((uint64_t)TRBS * TRB_BYTES <= UINT32_MAX);
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -2307,9 +2333,6 @@ static void test_xhci_reims_bt_long_transfers(void)
 }
 
 #ifndef _WIN32
-/* The socket of the service that shares the host's adapter (reims-vgpu). */
-#define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
-#define BT_SERVICE     BT_SERVICE_DIR "/guests"
 /*
  * An address a host made up for its machine (locally administered). With an
  * adapter's own, the device first asks the service whether it has that one.
@@ -2319,8 +2342,7 @@ static void test_xhci_reims_bt_long_transfers(void)
 /*
  * Listens where the service does, so that the test gives the adapter its
  * packets, in their order. -1, and the test is skipped, where the directory
- * cannot be made: it needs a /run of the test's own (unshare -Urm, then a
- * tmpfs there).
+ * cannot be made: it needs the /run of the tests' own.
  */
 static int bt_service_listen(void)
 {
@@ -2427,7 +2449,7 @@ static void test_xhci_reims_bt_data_after_events(void)
     int listener, link, i;
     XHCITest x;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
     listener = bt_service_listen();
@@ -2502,7 +2524,7 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
     uint8_t end;
     XHCITest x;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
     listener = bt_service_listen();
@@ -3444,6 +3466,42 @@ static void test_xhci_isoch_late_wrap(void)
         xhci_test_end(&x);
     }
 }
+
+#ifdef CONFIG_LINUX
+static bool write_proc(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY);
+    bool ok = fd >= 0 && write(fd, text, strlen(text)) == strlen(text);
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    return ok;
+}
+
+/*
+ * An empty /run of the tests' own, in namespaces for the user and the mounts,
+ * which take no privilege.  No test then reaches a service of the host's
+ * there, and a test can stand in for one.  A host that allows no such
+ * namespaces keeps its /run.  The kernel gives one to a process of a single
+ * thread alone, so this runs before the constructor that starts RCU's.
+ */
+static void __attribute__((constructor(101))) own_run(void)
+{
+    g_autofree char *uid = g_strdup_printf("%u %u 1", getuid(), getuid());
+    g_autofree char *gid = g_strdup_printf("%u %u 1", getgid(), getgid());
+
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0 ||
+        !write_proc("/proc/self/setgroups", "deny") ||
+        !write_proc("/proc/self/uid_map", uid) ||
+        !write_proc("/proc/self/gid_map", gid) ||
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, NULL) < 0) {
+        g_printerr("# The tests have no /run of their own: %s\n",
+                   strerror(errno));
+    }
+}
+#endif
 
 int main(int argc, char **argv)
 {
