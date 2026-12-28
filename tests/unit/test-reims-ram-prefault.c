@@ -73,7 +73,7 @@ static void test_a_range_over_1_mib_is_taken_from_it(void)
     assert_next(&ram, 2 * MiB, 2 * MiB);
 }
 
-static void test_a_large_guest_has_8_gib_taken(void)
+static void test_a_large_guest_has_all_its_ram_taken(void)
 {
     ReimsRamPrefault ram = { 0 };
     unsigned slices;
@@ -81,13 +81,13 @@ static void test_a_large_guest_has_8_gib_taken(void)
     reims_ram_prefault_map(&ram, 1 * MiB, 2 * GiB - 1 * MiB);
     reims_ram_prefault_map(&ram, 4 * GiB, 30 * GiB);
     reims_ram_prefault_map(&ram, 64 * GiB, 1 * GiB);
-    g_assert_cmpuint(take_all(&ram, &slices), ==, 8 * GiB);
+    g_assert_cmpuint(take_all(&ram, &slices), ==, 33 * GiB - 1 * MiB);
 
-    /* The low RAM mapped again: its own share again, and no more. */
+    /* The low RAM mapped again: it is taken again, and nothing else. */
     reims_ram_prefault_unmap(&ram, 1 * MiB, 2 * GiB - 1 * MiB);
     reims_ram_prefault_map(&ram, 0xf0000, 2 * GiB - 0xf0000);
     g_assert_cmpuint(take_all(&ram, &slices), ==, 2 * GiB - 1 * MiB);
-    g_assert_cmpuint(reims_ram_prefault_mapped(&ram), ==, 8 * GiB);
+    g_assert_cmpuint(reims_ram_prefault_mapped(&ram), ==, 33 * GiB - 1 * MiB);
 }
 
 /*
@@ -201,7 +201,7 @@ int main(int argc, char **argv)
     g_test_add_func("/reims-ram-prefault/floor",
                     test_a_range_over_1_mib_is_taken_from_it);
     g_test_add_func("/reims-ram-prefault/large",
-                    test_a_large_guest_has_8_gib_taken);
+                    test_a_large_guest_has_all_its_ram_taken);
     g_test_add_func("/reims-ram-prefault/mapped-again",
                     test_ram_mapped_again_is_taken_from_its_start);
     g_test_add_func("/reims-ram-prefault/remap-fails-a-call",

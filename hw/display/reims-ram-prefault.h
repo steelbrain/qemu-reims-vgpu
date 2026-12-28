@@ -12,8 +12,11 @@
  * call, and only while no piece of the pool waits.
  *
  * What it takes stays within what the guest takes by itself:
- * - no page outside the machine's RAM, and no more than
- *   REIMS_RAM_PREFAULT_MAX of a larger guest's, which touches less of it;
+ * - no page outside the machine's RAM. All of that is taken, however much it
+ *   is: macOS gives out its RAM from the top down and takes fresh pages before
+ *   those it has freed, so a guest of 16 GiB had touched 15.3 of them 30 s
+ *   after its Dock was there, with 9.6 GiB free by its own count (measured,
+ *   macOS 26.7.2);
  * - nothing below 1 MiB, whose mapping the chipset changes as the firmware
  *   starts;
  * - nothing once the host has less than a quarter of its memory available,
@@ -34,8 +37,6 @@
 
 /* The most a call takes, at an address of its multiple. */
 #define REIMS_RAM_PREFAULT_SLICE (2 * MiB)
-/* The most of a guest's RAM that is taken. */
-#define REIMS_RAM_PREFAULT_MAX (8 * GiB)
 /* Where the RAM taken starts. */
 #define REIMS_RAM_PREFAULT_FLOOR (1 * MiB)
 /* A PC has two ranges of RAM; a machine with more has the first ones taken. */
@@ -64,7 +65,7 @@ typedef struct ReimsRamPrefaultSlice {
     uint64_t map;
 } ReimsRamPrefaultSlice;
 
-/* The bytes of the ranges mapped, within the bounds above. */
+/* The bytes of the ranges mapped, from the floor up. */
 static inline uint64_t reims_ram_prefault_mapped(const ReimsRamPrefault *ram)
 {
     uint64_t bytes = 0;
@@ -89,13 +90,8 @@ static inline void reims_ram_prefault_map(ReimsRamPrefault *ram, uint64_t gpa,
     if (ram->ended || gpa >= end || ram->count == REIMS_RAM_PREFAULT_RANGES) {
         return;
     }
-    size = MIN(end - gpa,
-               REIMS_RAM_PREFAULT_MAX - reims_ram_prefault_mapped(ram));
-    if (size == 0) {
-        return;
-    }
     ram->ranges[ram->count].gpa = gpa;
-    ram->ranges[ram->count].size = size;
+    ram->ranges[ram->count].size = end - gpa;
     ram->ranges[ram->count].done = 0;
     ram->ranges[ram->count].map = ++ram->maps;
     ram->count++;
