@@ -35,6 +35,7 @@ DECLARE_INSTANCE_CHECKER(VirtIOSerialPCI, VIRTIO_SERIAL_PCI,
 struct VirtIOSerialPCI {
     VirtIOPCIProxy parent_obj;
     VirtIOSerial vdev;
+    bool ascending_capabilities;
 };
 
 static void virtio_serial_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
@@ -67,6 +68,10 @@ static void virtio_serial_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
     }
 
     qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
+
+    if (dev->ascending_capabilities && qdev_is_realized(vdev)) {
+        pci_link_capabilities_ascending(&vpci_dev->pci_dev);
+    }
 }
 
 static const Property virtio_serial_pci_properties[] = {
@@ -74,6 +79,8 @@ static const Property virtio_serial_pci_properties[] = {
                     VIRTIO_PCI_FLAG_USE_IOEVENTFD_BIT, true),
     DEFINE_PROP_UINT32("vectors", VirtIOPCIProxy, nvectors, 2),
     DEFINE_PROP_UINT32("class", VirtIOPCIProxy, class_code, 0),
+    DEFINE_PROP_BOOL("x-ascending-capabilities", VirtIOSerialPCI,
+                     ascending_capabilities, false),
 };
 
 static void virtio_serial_pci_class_init(ObjectClass *klass, const void *data)

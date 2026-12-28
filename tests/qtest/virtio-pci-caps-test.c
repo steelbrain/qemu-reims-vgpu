@@ -3,9 +3,9 @@
  *
  * x-ascending-capabilities: macOS 27's virtio PCI transport revisits PCI_CFG
  * and NOTIFY forever on a capability list whose links go down in address, so
- * vmapple turns the property on for virtio-net-pci and virtio-sound-pci: each
- * capability keeps its contents and offset, and the list links them in address
- * order.
+ * vmapple turns the property on for virtio-net-pci, virtio-serial-pci and
+ * virtio-sound-pci: each capability keeps its contents and offset, and the list
+ * links them in address order.
  *
  * Queue sizes: the driver works out the used ring's place from the start of the
  * queue's memory in two ways, which part where that memory does not start on a
@@ -127,11 +127,15 @@ int main(int argc, char **argv)
     static const CapsDevice sound = { "virtio-sound-pci", ",audiodev=snd", 4 };
     static const CapsDevice net = { "virtio-net-pci", "", 2 };
     static const CapsDevice blk = { "virtio-blk-pci", ",drive=disk", 1 };
+    /* Two queues for each port, and two for control */
+    static const CapsDevice serial = { "virtio-serial-pci", ",max_ports=2", 6 };
 
     g_test_init(&argc, &argv, NULL);
     qtest_add_data_func("/virtio-pci-caps/sound/ascending", &sound,
                         test_ascending);
     qtest_add_data_func("/virtio-pci-caps/net/ascending", &net,
+                        test_ascending);
+    qtest_add_data_func("/virtio-pci-caps/serial/ascending", &serial,
                         test_ascending);
     qtest_add_data_func("/virtio-pci-caps/sound/queue-sizes", &sound,
                         test_queue_sizes);
@@ -139,6 +143,8 @@ int main(int argc, char **argv)
     qtest_add_data_func("/virtio-pci-caps/net/queue-sizes", &net,
                         test_queue_sizes);
     qtest_add_data_func("/virtio-pci-caps/blk/queue-sizes", &blk,
+                        test_queue_sizes);
+    qtest_add_data_func("/virtio-pci-caps/serial/queue-sizes", &serial,
                         test_queue_sizes);
     return g_test_run();
 }
