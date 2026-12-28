@@ -22,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/queue.h"
@@ -482,17 +483,18 @@ static uint32_t xhci_mfindex_shown(int64_t start, int64_t posted, int64_t now)
 static void xhci_mfwrap_update(XHCIState *xhci)
 {
     const uint32_t bits = USBCMD_RS | USBCMD_EWE;
-    int64_t since;
+    int64_t since, due = INT64_MAX;
 
     if ((xhci->usbcmd & bits) == bits) {
         since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - xhci->mfindex_start;
-        xhci->mfwrap_due = xhci->mfindex_start +
+        due = xhci->mfindex_start +
             (since / MFINDEX_WRAP_NS + 1) * MFINDEX_WRAP_NS;
-        timer_mod(xhci->mfwrap_timer, xhci->mfwrap_due);
+        timer_mod(xhci->mfwrap_timer, due);
     } else {
-        xhci->mfwrap_due = INT64_MAX;
         timer_del(xhci->mfwrap_timer);
     }
+    /* for xhci_mfindex_read(): after the start and the last wrap's event */
+    qatomic_store_release(&xhci->mfwrap_due, due);
 }
 
 /*
@@ -511,7 +513,7 @@ static void xhci_mfwrap_post(XHCIState *xhci)
     }
     prev_engaged = xhci_engage_reentrancy_guard(xhci);
     xhci_event(xhci, &wrap, 0);
-    xhci->mfwrap_posted = now;
+    qatomic_set(&xhci->mfwrap_posted, now);
     xhci_mfwrap_update(xhci);
     xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
@@ -988,7 +990,8 @@ static void xhci_run(XHCIState *xhci)
 {
     trace_usb_xhci_run();
     xhci->usbsts &= ~USBSTS_HCH;
-    xhci->mfindex_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&xhci->mfindex_start,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static void xhci_stop(XHCIState *xhci)
@@ -3001,7 +3004,8 @@ static void xhci_reset(DeviceState *dev)
         xhci->intr[i].ev_buffer_get = 0;
     }
 
-    xhci->mfindex_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&xhci->mfindex_start,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     xhci_mfwrap_update(xhci);
 }
 
@@ -3306,16 +3310,8 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
     uint32_t ret = 0;
 
     if (reg < 0x20) {
-        switch (reg) {
-        case 0x00: /* MFINDEX */
-            xhci_mfwrap_post(xhci);
-            ret = xhci_mfindex_shown(xhci->mfindex_start, xhci->mfwrap_posted,
-                                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-            break;
-        default:
-            trace_usb_xhci_unimplemented("runtime read", reg);
-            break;
-        }
+        /* MFINDEX is xhci_mfindex_ops' */
+        trace_usb_xhci_unimplemented("runtime read", reg);
     } else {
         int v = (reg - 0x20) / 0x20;
 
@@ -3439,6 +3435,48 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
     }
 }
 
+/*
+ * MFINDEX, the runtime registers' first. A guest ties its own clock to the
+ * bus's frames with it, and the main loop may hold the BQL for milliseconds,
+ * so a vCPU reads it without. The read changes nothing, but where the index
+ * has wrapped and the wrap's event is still to be posted: that takes the BQL.
+ */
+static uint64_t xhci_mfindex_read(void *ptr, hwaddr reg, unsigned size)
+{
+    XHCIState *xhci = ptr;
+    int64_t due = qatomic_load_acquire(&xhci->mfwrap_due);
+    int64_t start = qatomic_read(&xhci->mfindex_start);
+    int64_t posted = qatomic_read(&xhci->mfwrap_posted);
+    int64_t now;
+    uint32_t ret;
+
+    /*
+     * The next wrap's time is written last. So a new one here comes with the
+     * start and the last event's time it was written with, and a new start is
+     * before now.
+     */
+    smp_rmb();
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now >= due) {
+        BQL_LOCK_GUARD();
+        xhci_mfwrap_post(xhci);
+        start = xhci->mfindex_start;
+        posted = xhci->mfwrap_posted;
+        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+    ret = xhci_mfindex_shown(start, posted, now);
+
+    trace_usb_xhci_runtime_read(reg, ret);
+    return ret;
+}
+
+static void xhci_mfindex_write(void *ptr, hwaddr reg, uint64_t val,
+                               unsigned size)
+{
+    trace_usb_xhci_runtime_write(reg, val);
+    trace_usb_xhci_unimplemented("runtime write", reg);
+}
+
 static uint64_t xhci_doorbell_read(void *ptr, hwaddr reg,
                                    unsigned size)
 {
@@ -3520,6 +3558,14 @@ static const MemoryRegionOps xhci_runtime_ops = {
     .write = xhci_runtime_write,
     .valid.min_access_size = 4,
     .valid.max_access_size = sizeof(dma_addr_t),
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static const MemoryRegionOps xhci_mfindex_ops = {
+    .read = xhci_mfindex_read,
+    .write = xhci_mfindex_write,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
@@ -3745,6 +3791,10 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
                           "operational", 0x400);
     memory_region_init_io(&xhci->mem_runtime, OBJECT(dev), &xhci_runtime_ops,
                            xhci, "runtime", LEN_RUNTIME);
+    memory_region_init_io(&xhci->mem_mfindex, OBJECT(dev), &xhci_mfindex_ops,
+                          xhci, "mfindex", 4);
+    memory_region_enable_lockless_io(&xhci->mem_mfindex);
+    memory_region_add_subregion(&xhci->mem_runtime, 0, &xhci->mem_mfindex);
     memory_region_init_io(&xhci->mem_doorbell, OBJECT(dev), &xhci_doorbell_ops,
                            xhci, "doorbell", LEN_DOORBELL);
 
@@ -3774,6 +3824,8 @@ static void usb_xhci_unrealize(DeviceState *dev)
         xhci_disable_slot(xhci, i + 1);
     }
 
+    /* a vCPU may be at a read of MFINDEX, waiting for the BQL */
+    qatomic_set(&xhci->mfwrap_due, INT64_MAX);
     if (xhci->mfwrap_timer) {
         timer_free(xhci->mfwrap_timer);
         xhci->mfwrap_timer = NULL;
@@ -3785,6 +3837,7 @@ static void usb_xhci_unrealize(DeviceState *dev)
     memory_region_del_subregion(&xhci->mem, &xhci->mem_cap);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_oper);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_runtime);
+    memory_region_del_subregion(&xhci->mem_runtime, &xhci->mem_mfindex);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_doorbell);
 
     for (i = 0; i < xhci->numports; i++) {
@@ -3805,9 +3858,10 @@ static int usb_xhci_post_load(void *opaque, int version_id)
     uint32_t ep_ctx[5];
     int slotid, epid, state;
 
-    xhci->mfwrap_posted = -MFINDEX_WRAP_NS;
-    xhci->mfwrap_due = timer_pending(xhci->mfwrap_timer) ?
-        timer_expire_time_ns(xhci->mfwrap_timer) : INT64_MAX;
+    qatomic_set(&xhci->mfwrap_posted, -MFINDEX_WRAP_NS);
+    qatomic_store_release(&xhci->mfwrap_due,
+                          timer_pending(xhci->mfwrap_timer) ?
+                          timer_expire_time_ns(xhci->mfwrap_timer) : INT64_MAX);
 
     for (slotid = 1; slotid <= xhci->numslots; slotid++) {
         slot = &xhci->slots[slotid-1];

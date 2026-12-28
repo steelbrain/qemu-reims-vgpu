@@ -3467,6 +3467,203 @@ static void test_xhci_isoch_late_wrap(void)
     }
 }
 
+/*
+ * MFINDEX, which a vCPU reads without the big lock: it counts microframes
+ * whether the controller runs or not, 14 bits of them, from 0 at a run and at
+ * a reset, and a write changes nothing. What is beside it reads as before.
+ */
+static void test_xhci_mfindex(void)
+{
+    uint32_t before;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-kbd");
+
+    before = xhci_readl(&x, x.runtime + XHCI_MFINDEX);
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+    xhci_writel(&x, x.runtime + XHCI_MFINDEX, 0x1234);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+    qtest_clock_step(x.qts, 0x4000 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+
+    /* 64 bits at once, over the end of the register's own region */
+    g_assert_cmphex(qpci_io_readq(x.hc.dev, x.hc.bar,
+                                  x.runtime + XHCI_MFINDEX), ==,
+                    (before + 100) & 0x3fff);
+    g_assert_cmphex(xhci_readl(&x, x.runtime + XHCI_ERSTSZ), ==, 1);
+
+    /* stopped, and in a reset */
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCH);
+    qtest_clock_step(x.qts, 10 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 110) & 0x3fff);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_HCRST);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+    qtest_clock_step(x.qts, 7 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 7);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+
+    xhci_test_end(&x);
+}
+
+/*
+ * A firmware whose one vCPU reads MFINDEX for good. Where an index is below the
+ * last, it looks for the next wrap's event in the event ring.
+ */
+static const uint8_t mfindex_reader[] = {
+    0xfa, /* cli */
+    0x2e, 0x66, 0x0f, 0x01, 0x16, 0x4f, 0x00, /* lgdtl %cs:gdtr */
+    0x0f, 0x20, 0xc0, /* mov %cr0, %eax */
+    0x0c, 0x01, /* or $1, %al */
+    0x0f, 0x22, 0xc0, /* mov %eax, %cr0 */
+    0x66, 0xea, 0x18, 0x00, 0x0f, 0x00, 0x08, 0x00, /* ljmpl $8, $flat */
+    0xb8, 0x10, 0x00, 0x00, 0x00, /* flat: mov $16, %eax */
+    0x8e, 0xd8, /* mov %eax, %ds */
+    0xbf, 0x00, 0x80, 0x00, 0x00, /* mov $words, %edi */
+    0x8b, 0x37, /* mov (%edi), %esi */
+    0x8b, 0x5f, 0x04, /* mov 4(%edi), %ebx */
+    0x31, 0xd2, /* xor %edx, %edx */
+    0x8b, 0x06, /* next: mov (%esi), %eax */
+    0xff, 0x47, 0x08, /* incl 8(%edi) */
+    0x3b, 0x47, 0x14, /* cmp 20(%edi), %eax */
+    0x76, 0x03, /* jbe 1f */
+    0x89, 0x47, 0x14, /* mov %eax, 20(%edi) */
+    0x39, 0xd0, /* 1: cmp %edx, %eax */
+    0x73, 0x0f, /* jae 3f */
+    0xf6, 0x43, 0x0c, 0x01, /* testb $TRB_C, 12(%ebx) */
+    0x75, 0x03, /* jnz 2f */
+    0xff, 0x47, 0x10, /* incl 16(%edi) */
+    0xff, 0x47, 0x0c, /* 2: incl 12(%edi) */
+    0x83, 0xc3, 0x10, /* add $16, %ebx */
+    0x89, 0xc2, /* 3: mov %eax, %edx */
+    0xeb, 0xdc, /* jmp next */
+    0x17, 0x00, /* gdtr: .word 23 */
+    0x58, 0x00, 0x0f, 0x00, /* .long gdt */
+    0x0f, 0x1f, 0x00,
+    /*
+     * gdt: none, code, data. Both are marked as accessed: a CPU under KVM
+     * would try for good to mark them in the ROM.
+     */
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0,
+    0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0,
+};
+
+#define READER_WORDS    0x8000
+#define READER_MFINDEX  (READER_WORDS + 0)
+#define READER_EVENT    (READER_WORDS + 4)
+#define READER_READS    (READER_WORDS + 8)
+#define READER_WRAPS    (READER_WORDS + 12)
+#define READER_NO_EVENT (READER_WORDS + 16)
+#define READER_LARGEST  (READER_WORDS + 20)
+
+/* The machine of xhci_test_init(), stopped, with that firmware. */
+static bool xhci_reader_init(XHCITest *x)
+{
+    g_autofree uint8_t *rom = g_malloc0(64 * KiB);
+    g_autofree char *path = NULL, *args = NULL;
+    static const uint8_t reset[] = { 0xea, 0, 0, 0, 0xf0 }; /* ljmp */
+    int fd;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return false;
+    }
+    if (!qtest_has_accel("tcg") && !qtest_has_accel("kvm")) {
+        g_test_skip("No accelerator that runs a vCPU");
+        return false;
+    }
+    memcpy(rom, mfindex_reader, sizeof(mfindex_reader));
+    memcpy(rom + 64 * KiB - 16, reset, sizeof(reset));
+    fd = g_file_open_tmp("qtest-xhci.XXXXXX", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(write(fd, rom, 64 * KiB), ==, 64 * KiB);
+    close(fd);
+
+    args = g_strdup_printf("-device usb-kbd -accel kvm -accel tcg -S -bios %s",
+                           path);
+    xhci_test_init(x, args);
+    unlink(path);
+    qtest_memset(x->qts, READER_WORDS, 0, 24);
+    qtest_writel(x->qts, READER_MFINDEX,
+                 x->hc.bar.addr + x->runtime + XHCI_MFINDEX);
+    qtest_writel(x->qts, READER_EVENT, x->event_ring + 16 * x->event_idx);
+    return true;
+}
+
+/*
+ * A vCPU that reads MFINDEX without the big lock, and more often than the main
+ * loop looks at its timers, sees no wrap before the wrap's event: also where
+ * the machine is stopped and goes on all the while.
+ */
+static void test_xhci_mfindex_wrap_vcpu(void)
+{
+    XHCITest x;
+    int i;
+
+    if (!xhci_reader_init(&x)) {
+        return;
+    }
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    for (i = 0; qtest_readl(x.qts, READER_WRAPS) < 3; i++) {
+        g_assert_cmpint(i, <, 60 * 1000);
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+        g_usleep(1000);
+        if (i % 2) {
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+        }
+    }
+    g_assert_cmpuint(qtest_readl(x.qts, READER_NO_EVENT), ==, 0);
+    g_assert_cmpuint(qtest_readl(x.qts, READER_LARGEST), ==, 0x3fff);
+    g_test_message("%u reads", qtest_readl(x.qts, READER_READS));
+
+    xhci_test_end(&x);
+}
+
+/*
+ * The controller is reset and run again, 5000 times, while a vCPU reads
+ * MFINDEX. Each time it counts from 0, so no read gives a second or more: one
+ * that took the time the count began for later than the present would.
+ */
+static void test_xhci_mfindex_reset_vcpu(void)
+{
+    XHCITest x;
+    int64_t start;
+    int i;
+
+    if (!xhci_reader_init(&x)) {
+        return;
+    }
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+    start = g_get_monotonic_time();
+    for (i = 0; i < 5000; i++) {
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_HCRST);
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+        if (g_get_monotonic_time() - start > 900 * 1000) {
+            break; /* a host this late would count a second by itself */
+        }
+        start = g_get_monotonic_time();
+    }
+    qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+    g_assert_cmpuint(qtest_readl(x.qts, READER_READS), >, 0);
+    if (i == 5000) {
+        g_assert_cmpuint(qtest_readl(x.qts, READER_LARGEST), <, 0x2000);
+    }
+
+    xhci_test_end(&x);
+}
+
 #ifdef CONFIG_LINUX
 static bool write_proc(const char *path, const char *text)
 {
@@ -3519,7 +3716,11 @@ int main(int argc, char **argv)
     }
     qtest_add_func("/xhci/pci/address-device/dcbaa-read-error",
                    test_xhci_address_device_dcbaa_read_error);
+    qtest_add_func("/xhci/pci/mfindex", test_xhci_mfindex);
     qtest_add_func("/xhci/pci/mfindex-wrap", test_xhci_mfindex_wrap);
+    qtest_add_func("/xhci/pci/mfindex-wrap/vcpu", test_xhci_mfindex_wrap_vcpu);
+    qtest_add_func("/xhci/pci/mfindex-reset/vcpu",
+                   test_xhci_mfindex_reset_vcpu);
     qtest_add_func("/xhci/pci/isoch/mfindex-32bit",
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",

@@ -188,6 +188,7 @@ typedef struct XHCIState {
     MemoryRegion mem_cap;
     MemoryRegion mem_oper;
     MemoryRegion mem_runtime;
+    MemoryRegion mem_mfindex;
     MemoryRegion mem_doorbell;
 
     /* properties */
@@ -227,6 +228,7 @@ typedef struct XHCIState {
     uint32_t numports;
 
     /* Runtime Registers */
+    /* atomic, all three: MFINDEX is read without the BQL */
     int64_t mfindex_start;
     int64_t mfwrap_due; /* when the next wrap's event is, or INT64_MAX */
     int64_t mfwrap_posted; /* when the last one's was posted */
