@@ -359,14 +359,71 @@ static bool vmapple_tablet_joins(const USBVMAppleTabletState *s,
            (r->buttons == s->last.buttons || !s->last.buttons);
 }
 
+static bool vmapple_tablet_adds(int64_t a, int64_t b, int64_t most)
+{
+    return a * b >= 0 && ABS(a + b) <= most;
+}
+
+/*
+ * Add how far the wheel turned in @r to a scroll report that waits for the
+ * guest, and say whether one took it.
+ *
+ * Between moves each step of the wheel takes three places in the queue: the
+ * move, the step, and the report that returns the scroll fields to 0.  A guest
+ * that reads more slowly than they come, as one whose CPUs are emulated, would
+ * soon have the queue full, and lose clicks and scrolling.  macOS scrolls a
+ * fixed distance for a step, so it goes as far for a sum.  It scrolls where the
+ * pointer was at the first step of the sum.
+ *
+ * A step stays on its side of each change of the buttons, and of a gesture,
+ * whose reports have phases.  One that turns the wheel back stays apart, as
+ * does one that would take a sum past its field.
+ */
+static bool vmapple_tablet_scroll_joins(USBVMAppleTabletState *s,
+                                        const VMAppleTabletReport *r)
+{
+    uint32_t i;
+
+    if (r->phases || !vmapple_tablet_report_scrolls(r)) {
+        return false;
+    }
+    for (i = s->queue_count; i--; ) {
+        VMAppleTabletReport *q = &s->queue[(s->queue_head + i) %
+                                           VMAPPLE_TABLET_QUEUE_LENGTH];
+
+        if (q->buttons != r->buttons || q->phases) {
+            return false;
+        }
+        if (!vmapple_tablet_report_scrolls(q)) {
+            continue;
+        }
+        if (!vmapple_tablet_adds(q->wheel, r->wheel, INT16_MAX) ||
+            !vmapple_tablet_adds(q->pan, r->pan, INT16_MAX) ||
+            !vmapple_tablet_adds(q->scroll_y, r->scroll_y, INT32_MAX) ||
+            !vmapple_tablet_adds(q->scroll_x, r->scroll_x, INT32_MAX)) {
+            return false;
+        }
+        q->wheel += r->wheel;
+        q->pan += r->pan;
+        q->scroll_y += r->scroll_y;
+        q->scroll_x += r->scroll_x;
+        if (i == s->queue_count - 1) {
+            s->last = *q;
+        }
+        return true;
+    }
+    return false;
+}
+
 /*
  * Queue @r, after a report that returns the scroll fields to 0 if needed, or
- * put it in the place of the move queued last.
+ * put it in the place of the move queued last, or into a scroll report that
+ * waits.
  *
  * A full queue drops @r, and every report after it until the guest has read
  * the queue empty, which then gets what the guest missed, from
- * vmapple_tablet_resync().  What fills it are changes of the buttons and
- * scroll reports.  Merging those into the last report queued instead would
+ * vmapple_tablet_resync().  What fills it are changes of the buttons and the
+ * reports of gestures.  Merging those into the last report queued instead would
  * lose @r where the two differ in kind: macOS ignores the pointer and
  * buttons of a scroll report, and then sees no change in a pointer report
  * that repeats them, so a button released while the queue is full would
@@ -386,6 +443,9 @@ static void vmapple_tablet_push(USBVMAppleTabletState *s,
         s->queue_count--;
         vmapple_tablet_enqueue(s, r);
         s->last_moves = moves;
+        return;
+    }
+    if (!s->overflow && vmapple_tablet_scroll_joins(s, r)) {
         return;
     }
     if (s->overflow ||

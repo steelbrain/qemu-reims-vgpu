@@ -1761,6 +1761,103 @@ static void test_xhci_vmapple_tablet_held_move(void)
     }
 }
 
+/* Smooth scrolling without a gesture, by @value 1/256 pixel */
+static void tablet_send_distance(XHCITest *x, int64_t value)
+{
+    qtest_qmp_assert_success(x->qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'scroll', 'data': {'axis': 'y', 'value': %" PRId64 ","
+        " 'phase': 'none', 'momentum': 'none'}}]}}", value);
+}
+
+/*
+ * The wheel turns and the pointer moves, faster than the guest reads, and in
+ * the middle of it a button is pressed and released. The guest is told of both,
+ * each at its own place, and of every step, on its side of them. It reads
+ * nothing meanwhile, or now and then, or nothing while it scrolls by distances
+ * whose sum is past a report's fields.
+ */
+enum { TABLET_UNREAD, TABLET_READ_SLOWLY, TABLET_FAR };
+
+static void test_xhci_vmapple_tablet_scroll_click(const void *data_)
+{
+    enum { MOVES = 60, PRESS = 20, RELEASE = 40 };
+    int how = GPOINTER_TO_INT(data_);
+    /*
+     * 1562.5 steps, 204800000 of the smooth field's units, of which 20 are
+     * past the field and take two reports; a tenth of it from the press
+     * on, so that the queue holds them all
+     */
+    const int64_t far[3] = { 8000000, 800000, 800000 };
+    /* before the press, with the button held, and after the release */
+    int64_t wheel[3] = { 0 }, smooth[3] = { 0 };
+    unsigned int td = 1, part = 0;
+    uint64_t ring, data;
+    int empty = 0;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    data = xhci_alloc_page(&x);
+    ring = vmapple_tablet_reads(&x, data);
+    for (i = 0; i < MOVES; i++) {
+        const TabletEvent up = { TABLET_WHEEL_UP };
+        const TabletEvent at = {
+            i == PRESS ? TABLET_PRESS :
+            i == RELEASE ? TABLET_RELEASE : TABLET_MOVE, 100 + i, 200 + i
+        };
+
+        tablet_send(&x, &at);
+        if (how == TABLET_FAR) {
+            tablet_send_distance(&x, far[(i >= PRESS) + (i >= RELEASE)]);
+        } else {
+            tablet_send(&x, &up);
+        }
+        if (how == TABLET_READ_SLOWLY && i % 5 == 4) {
+            qtest_clock_step(x.qts, 1000 * 1000);
+        }
+    }
+    while (empty < 3) {
+        uint64_t trb = qtest_readq(x.qts, x.event_ring + 16 * x.event_idx);
+        uint8_t r[20];
+
+        if (!xhci_next_event(&x, NULL, NULL)) {
+            qtest_clock_step(x.qts, 1000 * 1000);
+            empty++;
+            continue;
+        }
+        empty = 0;
+        g_assert_cmpuint(td, <, 32);
+        g_assert_cmpuint(trb, ==, ring + 16 * td);
+        qtest_memread(x.qts, data + 32 * td, r, sizeof(r));
+        td++;
+        if ((r[1] & 1) != part % 2) {
+            part++;
+            g_assert_cmpuint(part, <, 3);
+            i = part == 1 ? PRESS : RELEASE;
+            g_assert_cmpuint(lduw_le_p(&r[2]), ==, 100 + i);
+            g_assert_cmpuint(lduw_le_p(&r[4]), ==, 200 + i);
+        }
+        wheel[part] += ldsw_le_p(&r[6]);
+        smooth[part] += (int32_t)ldl_le_p(&r[10]);
+        i = lduw_le_p(&r[2]) - 100;
+    }
+    g_assert_cmpuint(part, ==, 2);
+    g_assert_cmpint(i, ==, MOVES - 1);
+    for (i = 0; i < 3; i++) {
+        /* a step is 20 pixels, or 2 lines of the smooth field */
+        g_assert_cmpint(wheel[i], ==,
+                        how == TABLET_FAR ? 20 * far[i] / 5120 : 20);
+        g_assert_cmpint(smooth[i], ==,
+                        how == TABLET_FAR ? 20 * far[i] * 256 / 10 :
+                                            20 * 2 * 65536);
+    }
+    xhci_test_end(&x);
+}
+
 typedef struct BtControl {
     uint64_t ring;
     unsigned int trb;
@@ -3252,6 +3349,15 @@ int main(int argc, char **argv)
                    test_xhci_vmapple_tablet_moves_at_once);
     qtest_add_func("/xhci/pci/vmapple-tablet/held-move",
                    test_xhci_vmapple_tablet_held_move);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/unread",
+                        GINT_TO_POINTER(TABLET_UNREAD),
+                        test_xhci_vmapple_tablet_scroll_click);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/read-slowly",
+                        GINT_TO_POINTER(TABLET_READ_SLOWLY),
+                        test_xhci_vmapple_tablet_scroll_click);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/far",
+                        GINT_TO_POINTER(TABLET_FAR),
+                        test_xhci_vmapple_tablet_scroll_click);
     qtest_add_func("/xhci/pci/kbd/report-descriptor",
                    test_xhci_kbd_report_descriptor);
     qtest_add_func("/xhci/pci/kbd/layout", test_xhci_kbd_layout);
