@@ -91,6 +91,7 @@
 #include "qemu/audio.h"
 #include "system/cpus.h"
 #include "system/cpu-timers.h"
+#include "system/guest-clock.h"
 #include "exec/icount.h"
 #include "migration/colo.h"
 #include "migration/postcopy-ram.h"
@@ -3794,6 +3795,7 @@ void qemu_init(int argc, char **argv)
 
     qemu_init_main_loop(&error_fatal);
     cpu_timers_init();
+    qemu_guest_clock_init();
 
     user_register_global_props();
     replay_configure(icount_opts);

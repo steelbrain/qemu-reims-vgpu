@@ -24,6 +24,7 @@
 #include "hw/core/cpu.h"
 #include "qemu/accel.h"
 #include "system/cpu-timers.h"
+#include "system/guest-clock.h"
 #include "qemu/config-file.h"
 #include "qemu/option.h"
 #include "qemu/error-report.h"
@@ -118,6 +119,14 @@ IrqInterceptState irq_intercept_state;
  *  < OK VALUE
  *
  * Advance the clock to NS nanoseconds (do nothing if it's already past).
+ *
+ * .. code-block:: none
+ *
+ *  > guest_sets_clock on|off
+ *  < OK
+ *
+ * Say for the guest whether it sets its clock itself (system/guest-clock.h),
+ * as its device does.
  *
  * PIO and memory access:
  * """"""""""""""""""""""
@@ -771,6 +780,10 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
         new_ns = qemu_clock_advance_virtual_time(ns);
         qtest_sendf(chr, "%s %"PRIi64"\n",
                     new_ns == ns ? "OK" : "FAIL", new_ns);
+    } else if (strcmp(words[0], "guest_sets_clock") == 0) {
+        g_assert(words[1]);
+        qemu_set_guest_sets_clock(strcmp(words[1], "on") == 0);
+        qtest_send(chr, "OK\n");
     } else if (strcmp(words[0], "qom-tests") == 0) {
         GSList *list, *l;
 

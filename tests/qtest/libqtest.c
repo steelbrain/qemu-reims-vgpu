@@ -1231,6 +1231,12 @@ int64_t qtest_clock_set(QTestState *s, int64_t val)
     return qtest_clock_rsp(s);
 }
 
+void qtest_guest_sets_clock(QTestState *s)
+{
+    qtest_sendf(s, "guest_sets_clock on\n");
+    qtest_rsp(s);
+}
+
 void qtest_irq_intercept_out(QTestState *s, const char *qom_path)
 {
     qtest_sendf(s, "irq_intercept_out %s\n", qom_path);

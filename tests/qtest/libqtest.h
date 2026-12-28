@@ -784,6 +784,14 @@ int64_t qtest_clock_step(QTestState *s, int64_t step);
 int64_t qtest_clock_set(QTestState *s, int64_t val);
 
 /**
+ * qtest_guest_sets_clock:
+ * @s: QTestState instance to operate on.
+ *
+ * Say for the guest that it sets its clock itself, as its device does.
+ */
+void qtest_guest_sets_clock(QTestState *s);
+
+/**
  * qtest_big_endian:
  * @s: QTestState instance to operate on.
  *

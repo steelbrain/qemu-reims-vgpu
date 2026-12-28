@@ -147,6 +147,7 @@
 #include "system/accel-irq.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
+#include "system/guest-clock.h"
 #include "system/host-wake.h"
 #include "system/hvf.h"
 #include "system/kvm.h"
@@ -1502,6 +1503,16 @@ static bool reims_graphics_route_doorbell_cb(void *ctx, uint64_t route,
 
 #endif /* CONFIG_EVENTFD */
 
+/*
+ * The library's guest_sets_clock: on the vCPU inside a write of the guest's to
+ * a register, which holds no lock, or inside our reset, under the BQL.
+ */
+static void reims_graphics_guest_sets_clock_cb(void *ctx, bool sets)
+{
+    BQL_LOCK_GUARD();
+    qemu_set_guest_sets_clock(sets);
+}
+
 /* The teardown's, under the BQL: every route goes, and none is taken after. */
 static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
 {
@@ -2746,6 +2757,8 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
         notifier_remove(&s->host_wake);
+        /* Nothing tells the guest of a stop or a sleep any more. */
+        qemu_set_guest_sets_clock(false);
         timer_free(s->whole_second);
         s->whole_second = NULL;
     }
@@ -3632,6 +3645,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
+        .guest_sets_clock = reims_graphics_guest_sets_clock_cb,
     };
     /* Each display's window, its callbacks' ctx the display's head. */
     RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
