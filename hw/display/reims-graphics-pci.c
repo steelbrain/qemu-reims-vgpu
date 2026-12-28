@@ -3888,6 +3888,14 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     base = rvg_graphics_device_region(s->device, &size);
     memory_region_init_ram_ptr(&s->region, OBJECT(dev),
                                "reims-graphics-pci.region", size, base);
+#ifdef CONFIG_LINUX
+    /*
+     * A memfd of the library's, like the guest's RAM: khugepaged keeps off it
+     * where it may lose bytes. Nothing fills it first, so on such a host its
+     * pages are base pages.
+     */
+    qemu_ram_settle_shared_file(base, size);
+#endif
     vmstate_register_ram(&s->region, DEVICE(dev));
     s->region_registered = true;
     pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_REGION,
@@ -3909,6 +3917,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                            "reims-graphics-pci.scanouts-bar", size);
         memory_region_init_ram_ptr(&s->scanouts, OBJECT(dev),
                                    "reims-graphics-pci.scanouts", size, base);
+#ifdef CONFIG_LINUX
+        qemu_ram_settle_shared_file(base, size);
+#endif
         memory_region_set_enabled(&s->scanouts, false);
         memory_region_add_subregion(&s->scanouts_bar, 0, &s->scanouts);
         pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_SCANOUTS,

@@ -393,6 +393,7 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
     uint64_t sz;
     size_t pagesize;
     bool async = !phase_check(PHASE_LATE_BACKENDS_CREATED);
+    int collapsed = 1; /* 0 where the prealloc is done */
 
     if (!bc->alloc) {
         return;
@@ -478,18 +479,29 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
      * specified NUMA policy in place.
      */
 #if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
-    if (host_memory_backend_prealloc_collapse(backend, ptr, sz, pagesize,
-                                              errp) != 1) {
+    collapsed = host_memory_backend_prealloc_collapse(backend, ptr, sz,
+                                                      pagesize, errp);
+    if (collapsed < 0) {
         return;
     }
 #endif
-    if (backend->prealloc && !qemu_prealloc_mem(memory_region_get_fd(&backend->mr),
-                                                ptr, sz,
-                                                backend->prealloc_threads,
-                                                backend->prealloc_context,
-                                                async, errp)) {
+    if (collapsed != 0 && backend->prealloc &&
+        !qemu_prealloc_mem(memory_region_get_fd(&backend->mr), ptr, sz,
+                           backend->prealloc_threads,
+                           backend->prealloc_context, async, errp)) {
         return;
     }
+#ifdef CONFIG_LINUX
+    /*
+     * Filled, and no vCPU or device uses it yet: no huge page is made of its
+     * pages from here on where the host's kernel may lose bytes by that. (With
+     * a prealloc-context the fill can come later, in base pages then.)
+     */
+    if (backend->share && memory_region_get_fd(&backend->mr) >= 0 &&
+        pagesize == qemu_real_host_page_size()) {
+        qemu_ram_settle_shared_file(ptr, sz);
+    }
+#endif
 }
 
 static bool

@@ -187,6 +187,22 @@ char *size_to_str(uint64_t val);
 bool qemu_linux_release_meets_floor(const char *release);
 
 /**
+ * qemu_linux_release_collapses_files_safely:
+ * @release: a Linux kernel release, as uname(2) gives it ("7.3.3-1-cachyos")
+ *
+ * Returns: whether @release is 7.3.5 or later, the first Linux whose collapse
+ * of a file's pages, a memfd's among them, into a huge page loses none of the
+ * file's bytes while they are in use; false where @release does not start with
+ * two numbers and a dot between them. Before it, a collapse can drop the dirty
+ * bit of pages written meanwhile, so that reclaim throws the bytes away
+ * (mended by 1f54708f40b8 in 7.3.5); udmabuf can pin the page a collapse just
+ * replaced, so that a GPU reads old bytes and what it writes is lost
+ * (6ac69b444b85); and one that fails can leave a CPU a mapping of a page
+ * already freed (8c4adb787f77).
+ */
+bool qemu_linux_release_collapses_files_safely(const char *release);
+
+/**
  * freq_to_str:
  * @freq_hz: frequency to stringify
  *
