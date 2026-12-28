@@ -171,6 +171,12 @@ struct USBHostDevice {
     QEMUTimer                        *back_timer;
     int                              back_tries;
 
+    /*
+     * Its transfers, of every kind, that usb_host_submit took and whose
+     * callback has not run: 0 while it is closed
+     */
+    unsigned int                     inflight;
+
     /* request queues */
     QTAILQ_HEAD(, USBHostRequest)    requests;
     QTAILQ_HEAD(, USBHostIsoRing)    isorings;
@@ -384,6 +390,50 @@ static uint32_t loglevel;
  */
 static unsigned int events_paused;
 
+/*
+ * Where libusb has no file descriptors for the main loop to watch, as on
+ * Windows, a timer has it look for the transfers that are done: each
+ * millisecond while a device has one in flight, of any kind, and each second
+ * otherwise. NULL elsewhere.
+ */
+static QEMUTimer *poll_timer;
+
+static int64_t usb_host_poll_ns(void)
+{
+    USBHostDevice *s;
+
+    QTAILQ_FOREACH(s, &hostdevs, next) {
+        if (s->inflight) {
+            return NANOSECONDS_PER_SECOND / 1000;
+        }
+    }
+    return NANOSECONDS_PER_SECOND;
+}
+
+/*
+ * Look no later than the transfers in flight ask for. A look that is due
+ * sooner stays: put off at each submit, it would never come while the guest
+ * keeps submitting.
+ */
+static void usb_host_poll_kick(void)
+{
+    if (poll_timer) {
+        timer_mod_anticipate_ns(poll_timer,
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                usb_host_poll_ns());
+    }
+}
+
+static void usb_host_poll(void *opaque)
+{
+    struct timeval tv = { 0, 0 };
+
+    if (!events_paused) {
+        libusb_handle_events_timeout(ctx, &tv);
+    }
+    usb_host_poll_kick();
+}
+
 #ifndef CONFIG_WIN32
 
 static void usb_host_handle_fd(void *opaque)
@@ -424,31 +474,6 @@ static void usb_host_watch_fds(bool watch)
     free(poll);
 }
 
-#else
-
-static QEMUTimer *poll_timer;
-static uint32_t request_count;
-
-static void usb_host_timer_kick(void)
-{
-    int64_t delay_ns;
-
-    delay_ns = request_count
-        ? (NANOSECONDS_PER_SECOND / 1000) /* 1 ms interval with active req */
-        : (NANOSECONDS_PER_SECOND);       /* 1 sec interval otherwise */
-    timer_mod(poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
-}
-
-static void usb_host_timer(void *opaque)
-{
-    struct timeval tv = { 0, 0 };
-
-    if (!events_paused) {
-        libusb_handle_events_timeout(ctx, &tv);
-    }
-    usb_host_timer_kick();
-}
-
 #endif /* !CONFIG_WIN32 */
 
 static void usb_host_events_pause(void)
@@ -475,6 +500,7 @@ static int usb_host_init(void)
 #ifndef CONFIG_WIN32
     const struct libusb_pollfd **poll;
 #endif
+    bool polled = true;
     int rc;
 
     if (ctx) {
@@ -494,10 +520,7 @@ static int usb_host_init(void)
     /* Prefer UsbDk on Windows when installed; falls back to WinUSB. */
     (void)libusb_set_option(ctx, LIBUSB_OPTION_USE_USBDK);
 #endif
-#ifdef CONFIG_WIN32
-    poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_host_timer, NULL);
-    usb_host_timer_kick();
-#else
+#ifndef CONFIG_WIN32
     libusb_set_pollfd_notifiers(ctx, usb_host_add_fd,
                                 usb_host_del_fd,
                                 ctx);
@@ -508,8 +531,13 @@ static int usb_host_init(void)
             usb_host_add_fd(poll[i]->fd, poll[i]->events, ctx);
         }
     }
+    polled = !poll;
     free(poll);
 #endif
+    if (polled) {
+        poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_host_poll, NULL);
+        usb_host_poll_kick();
+    }
     return 0;
 }
 
@@ -657,14 +685,60 @@ static int usb_host_submit_now(struct libusb_transfer *xfer)
     return rc;
 }
 
-/* usb_host_submit_now, or its place in the deferred queue */
+static void usb_host_req_complete_ctrl(struct libusb_transfer *xfer);
+static void usb_host_req_complete_data(struct libusb_transfer *xfer);
+static void usb_host_req_complete_iso(struct libusb_transfer *xfer);
+
+/*
+ * The callback of every transfer: done, failed, canceled, or never sent
+ * (usb_host_xfer_unsent). An isochronous one whose ring is gone knows no
+ * device any more, so it is found by its handle.
+ */
+static void LIBUSB_CALL usb_host_xfer_complete(struct libusb_transfer *xfer)
+{
+    USBHostDevice *s;
+
+    QTAILQ_FOREACH(s, &hostdevs, next) {
+        if (s->dh == xfer->dev_handle) {
+            assert(s->inflight > 0);
+            s->inflight--;
+        }
+    }
+    switch (xfer->type) {
+    case LIBUSB_TRANSFER_TYPE_CONTROL:
+        usb_host_req_complete_ctrl(xfer);
+        break;
+    case LIBUSB_TRANSFER_TYPE_ISOCHRONOUS:
+        usb_host_req_complete_iso(xfer);
+        break;
+    default:
+        usb_host_req_complete_data(xfer);
+        break;
+    }
+}
+
+/*
+ * usb_host_submit_now, or its place in the deferred queue: the one way a
+ * transfer goes to the device. Where this returns 0, the transfer's callback
+ * runs once, and counts it out, unless the device is closed before.
+ */
 static int usb_host_submit(USBHostDevice *s, struct libusb_transfer *xfer)
 {
+    int rc = 0;
+
+    xfer->callback = usb_host_xfer_complete;
+    s->inflight++;
     if (s->deferring) {
         usb_host_defer(s, xfer, false);
-        return 0;
+    } else {
+        rc = usb_host_submit_now(xfer);
     }
-    return usb_host_submit_now(xfer);
+    if (rc) {
+        s->inflight--;
+    } else {
+        usb_host_poll_kick();
+    }
+    return rc;
 }
 
 /*
@@ -773,18 +847,11 @@ static USBHostRequest *usb_host_req_alloc(USBHostDevice *s, USBPacket *p,
         r->buffer = g_malloc(bufsize);
     }
     QTAILQ_INSERT_TAIL(&s->requests, r, next);
-#ifdef CONFIG_WIN32
-    request_count++;
-    usb_host_timer_kick();
-#endif
     return r;
 }
 
 static void usb_host_req_free(USBHostRequest *r)
 {
-#ifdef CONFIG_WIN32
-    request_count--;
-#endif
     QTAILQ_REMOVE(&r->host->requests, r, next);
     /*
      * A cancel can wait for a transfer that completed: one that libusb had
@@ -808,7 +875,7 @@ static USBHostRequest *usb_host_req_find(USBHostDevice *s, USBPacket *p)
     return NULL;
 }
 
-static void LIBUSB_CALL usb_host_req_complete_ctrl(struct libusb_transfer *xfer)
+static void usb_host_req_complete_ctrl(struct libusb_transfer *xfer)
 {
     USBHostRequest *r = xfer->user_data;
     USBHostDevice  *s = r->host;
@@ -895,7 +962,7 @@ static USBHostRequest *usb_host_data_req(USBHostDevice *s, USBPacket *p,
  * piece, or with one that a short packet or an error ended. What it queued
  * behind the transfer waits for that (usb_handle_packet).
  */
-static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
+static void usb_host_req_complete_data(struct libusb_transfer *xfer)
 {
     USBHostRequest *r = xfer->user_data;
     USBHostDevice  *s = r->host;
@@ -964,8 +1031,7 @@ static void usb_host_req_abort(USBHostRequest *r)
 
 /* ------------------------------------------------------------------------ */
 
-static void LIBUSB_CALL
-usb_host_req_complete_iso(struct libusb_transfer *transfer)
+static void usb_host_req_complete_iso(struct libusb_transfer *transfer)
 {
     USBHostIsoXfer *xfer = transfer->user_data;
 
@@ -1045,7 +1111,6 @@ static USBHostIsoRing *usb_host_iso_alloc(USBHostDevice *s, USBEndpoint *ep)
         if (ring->ep->pid == USB_TOKEN_IN) {
             xfer->xfer->endpoint |= USB_DIR_IN;
         }
-        xfer->xfer->callback = usb_host_req_complete_iso;
         xfer->xfer->user_data = xfer;
 
         xfer->xfer->num_iso_packets = packets;
@@ -1712,6 +1777,7 @@ static int usb_host_close(USBHostDevice *s)
     }
     usb_host_attach_kernel(s);
     libusb_close(s->dh);
+    s->inflight = 0; /* libusb runs no callback of a closed device's */
     s->dh = NULL;
     s->dev = NULL;
 
@@ -2523,8 +2589,7 @@ static void usb_host_handle_control(USBDevice *udev, USBPacket *p,
         r->usb3ep0quirk = true;
     }
 
-    libusb_fill_control_transfer(r->xfer, s->dh, r->buffer,
-                                 usb_host_req_complete_ctrl, r,
+    libusb_fill_control_transfer(r->xfer, s->dh, r->buffer, NULL, r,
                                  CONTROL_TIMEOUT);
     rc = usb_host_submit(s, r->xfer);
     if (rc != 0) {
@@ -2593,7 +2658,7 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
 #ifdef HAVE_STREAMS
             libusb_fill_bulk_stream_transfer(r->xfer, s->dh, ep, p->stream,
                                              r->buffer, r->xfer->length,
-                                             usb_host_req_complete_data, r,
+                                             NULL, r,
                                              BULK_TIMEOUT);
 #else
             usb_host_req_free(r);
@@ -2603,7 +2668,7 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
         } else {
             libusb_fill_bulk_transfer(r->xfer, s->dh, ep,
                                       r->buffer, r->xfer->length,
-                                      usb_host_req_complete_data, r,
+                                      NULL, r,
                                       BULK_TIMEOUT);
         }
         break;
@@ -2612,7 +2677,7 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
         ep = p->ep->nr | (r->in ? USB_DIR_IN : 0);
         libusb_fill_interrupt_transfer(r->xfer, s->dh, ep,
                                        r->buffer, r->xfer->length,
-                                       usb_host_req_complete_data, r,
+                                       NULL, r,
                                        INTR_TIMEOUT);
         break;
     case USB_ENDPOINT_XFER_ISOC:

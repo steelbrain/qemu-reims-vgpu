@@ -22,6 +22,12 @@
  * its endpoints' bursts, less one. The byte at offset n of what an endpoint moves
  * is fake_byte(n). Each transfer is logged with its length.
  *
+ * Where the file iso is there, libusb has no file descriptors, as on Windows,
+ * and each look for transfers that are done is logged as "poll". The device's
+ * endpoints are isochronous then. They take as many transfers as the file's
+ * line says, after which the device is gone. A transfer is done at once, or,
+ * where the line says "held" too, once the file let-go is there.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -53,6 +59,14 @@ static struct {
     unsigned int burst;
 } bulk;
 static uint64_t moved;
+
+/* the file iso */
+static struct {
+    bool on;
+    int takes;
+    bool held;
+} iso;
+static GQueue held = G_QUEUE_INIT;
 
 static const uint8_t device_desc[18] = {
     18, LIBUSB_DT_DEVICE, 0x00, 0x02, 0xff, 0, 0, 64,
@@ -128,7 +142,10 @@ static void waits(const char *name, int arg)
 int libusb_init(libusb_context **ctx)
 {
     g_autofree char *file = path("bulk");
+    g_autofree char *iso_file = path("iso");
     g_autofree char *text = NULL;
+    g_autofree char *iso_text = NULL;
+    char then[16];
 
     *ctx = NULL;
     if (pipe(wake) != 0) {
@@ -138,6 +155,14 @@ int libusb_init(libusb_context **ctx)
         g_assert(sscanf(text, "%" SCNd64 " %" SCNd64 " %15s %u", &bulk.memory,
                         &bulk.moves, bulk.then, &bulk.burst) == 4);
         bulk.on = true;
+    }
+    if (g_file_get_contents(iso_file, &iso_text, NULL, NULL)) {
+        g_assert(sscanf(iso_text, "%d %15s", &iso.takes, then) == 2);
+        iso.on = true;
+        iso.held = !strcmp(then, "held");
+        for (int i = 0; i < ARRAY_SIZE(eps); i++) {
+            eps[i].bmAttributes = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
+        }
     }
     pollfd = (struct libusb_pollfd) { .fd = wake[0], .events = POLLIN };
     return 0;
@@ -150,8 +175,12 @@ int libusb_set_option(libusb_context *ctx, enum libusb_option option, ...)
 
 const struct libusb_pollfd **libusb_get_pollfds(libusb_context *ctx)
 {
-    const struct libusb_pollfd **fds = calloc(2, sizeof(*fds));
+    const struct libusb_pollfd **fds;
 
+    if (iso.on) {
+        return NULL;
+    }
+    fds = calloc(2, sizeof(*fds));
     fds[0] = &pollfd;
     return fds;
 }
@@ -332,6 +361,8 @@ void libusb_close(libusb_device_handle *dh)
     enter();
     if (dh == &handle) {
         say("close\n");
+        /* as in libusb, no callback comes of what was in flight */
+        g_queue_clear(&held);
     } else {
         dh->dev->open = NULL;
         g_free(dh);
@@ -405,7 +436,8 @@ int libusb_clear_halt(libusb_device_handle *dh, unsigned char endpoint)
 
 struct libusb_transfer *libusb_alloc_transfer(int iso_packets)
 {
-    return calloc(1, sizeof(struct libusb_transfer));
+    return calloc(1, sizeof(struct libusb_transfer) + iso_packets *
+                     sizeof(struct libusb_iso_packet_descriptor));
 }
 
 void libusb_free_transfer(struct libusb_transfer *xfer)
@@ -460,6 +492,27 @@ static int submit_bulk(struct libusb_transfer *xfer)
     return 0;
 }
 
+/* A transfer of an isochronous endpoint, each of its packets full */
+static int submit_iso(struct libusb_transfer *xfer)
+{
+    if (!iso.takes) {
+        return LIBUSB_ERROR_NO_DEVICE;
+    }
+    iso.takes--;
+    for (int i = 0; i < xfer->num_iso_packets; i++) {
+        struct libusb_iso_packet_descriptor *packet = &xfer->iso_packet_desc[i];
+
+        packet->status = LIBUSB_TRANSFER_COMPLETED;
+        packet->actual_length = packet->length;
+    }
+    if (iso.held) {
+        g_queue_push_tail(&held, xfer);
+    } else {
+        complete(xfer, LIBUSB_TRANSFER_COMPLETED);
+    }
+    return 0;
+}
+
 int libusb_submit_transfer(struct libusb_transfer *xfer)
 {
     int rc = 0;
@@ -471,6 +524,8 @@ int libusb_submit_transfer(struct libusb_transfer *xfer)
                                   (size_t)xfer->length - 8);
         memcpy(xfer->buffer + 8, device_desc, xfer->actual_length);
         complete(xfer, LIBUSB_TRANSFER_COMPLETED);
+    } else if (iso.on) {
+        rc = submit_iso(xfer);
     } else if (bulk.on) {
         rc = submit_bulk(xfer);
     } else {
@@ -500,6 +555,15 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *tv)
     char byte;
 
     enter();
+    if (iso.on) {
+        g_autofree char *file = path("let-go");
+
+        say("poll\n");
+        while (g_file_test(file, G_FILE_TEST_EXISTS) &&
+               (xfer = g_queue_pop_head(&held)) != NULL) {
+            complete(xfer, LIBUSB_TRANSFER_COMPLETED);
+        }
+    }
     leave();
     while ((xfer = g_queue_pop_head(&done)) != NULL) {
         g_assert(read(wake[0], &byte, 1) == 1);

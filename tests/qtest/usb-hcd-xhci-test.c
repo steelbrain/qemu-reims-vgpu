@@ -2793,17 +2793,8 @@ static uint8_t fake_byte(uint64_t n)
     return n ^ n >> 8 ^ n >> 16;
 }
 
-typedef struct HostBulk {
-    XHCITest x;
-    XHCIRingEnd ring;
-    unsigned int epid;
-    uint64_t data, first;
-    uint32_t size;
-} HostBulk;
-
-/* Start with the device, and queue its transfer without the doorbell. */
-static bool host_bulk_start(HostBulk *h, const char *bulk, bool in,
-                            uint32_t size)
+/* Start with the device, whose endpoints the file `name`'s line describes. */
+static bool host_start(XHCITest *x, const char *name, const char *line)
 {
     g_autofree char *file = NULL;
     g_autofree char *log = NULL;
@@ -2820,15 +2811,43 @@ static bool host_bulk_start(HostBulk *h, const char *bulk, bool in,
         g_assert(fake_dir);
         g_setenv("FAKE_LIBUSB_DIR", fake_dir, true);
     }
-    file = fake_path("bulk");
+    file = fake_path(name);
     log = fake_path("log");
-    g_assert(g_file_set_contents(file, bulk, -1, NULL));
+    g_assert(g_file_set_contents(file, line, -1, NULL));
     unlink(log);
 
     g_setenv("LD_PRELOAD", g_getenv("QTEST_FAKE_LIBUSB"), true);
-    xhci_test_start(&h->x, "-device usb-host,id=dev,hostbus=250,hostaddr=120,"
-                           "guest-resets-all=on");
+    xhci_test_start(x, "-device usb-host,id=dev,hostbus=250,hostaddr=120,"
+                       "guest-resets-all=on");
     g_unsetenv("LD_PRELOAD");
+    return true;
+}
+
+static void host_end(XHCITest *x, const char *name)
+{
+    g_autofree char *file = fake_path(name);
+    g_autofree char *log = fake_path("log");
+
+    xhci_test_end(x);
+    unlink(file);
+    unlink(log);
+}
+
+typedef struct HostBulk {
+    XHCITest x;
+    XHCIRingEnd ring;
+    unsigned int epid;
+    uint64_t data, first;
+    uint32_t size;
+} HostBulk;
+
+/* Start with the device, and queue its transfer without the doorbell. */
+static bool host_bulk_start(HostBulk *h, const char *bulk, bool in,
+                            uint32_t size)
+{
+    if (!host_start(&h->x, "bulk", bulk)) {
+        return false;
+    }
     h->epid = in ? 3 : 4;
     h->size = size;
     h->ring = (XHCIRingEnd) {
@@ -2869,12 +2888,7 @@ static unsigned int host_bulk_event(HostBulk *h, uint32_t *moved)
 
 static void host_bulk_end(HostBulk *h)
 {
-    g_autofree char *file = fake_path("bulk");
-    g_autofree char *log = fake_path("log");
-
-    xhci_test_end(&h->x);
-    unlink(file);
-    unlink(log);
+    host_end(&h->x, "bulk");
 }
 
 #define MOVES_ALL "99999999999 short 0"
@@ -3055,6 +3069,143 @@ static void test_xhci_host_long_transfer_reset(void)
     fake_await(TWO_PIECES);
     host_bulk_end(&h);
 }
+
+#define MS  (8 * XHCI_MICROFRAME_NS)
+
+/*
+ * Go on until QEMU looks for transfers that are done from `min` to `max` times
+ * in 100 ms. What a call on the device has begun ends in the host's time, not
+ * the guest's, so not each 100 ms count.
+ */
+static void await_polls(XHCITest *x, unsigned int min, unsigned int max)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    g_autofree char *file = fake_path("log");
+    unsigned int n;
+
+    do {
+        g_autofree char *text = NULL;
+        const char *at;
+
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        unlink(file);
+        qtest_clock_step(x->qts, 100 * MS);
+        g_file_get_contents(file, &text, NULL, NULL);
+        for (n = 0, at = text; at && (at = strstr(at, "poll\n")); at++) {
+            n++;
+        }
+    } while (n < min || n > max);
+}
+
+/*
+ * A control request with no data. It goes to the device after the calls made
+ * on it before, the reset of its port among them.
+ */
+static void host_control(XHCITest *x, BtControl *c, const uint8_t setup[8])
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    uint32_t status;
+
+    xhci_write_trb(x, c->ring + 16 * c->trb++, ldq_le_p(setup), 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_IDT | TRB_C);
+    xhci_write_trb(x, c->ring + 16 * c->trb++, 0, 0, TRB_TYPE(TR_STATUS) |
+                   TRB_TR_DIR_IN | TRB_TR_IOC | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+    while (!(qtest_readl(x->qts, x->event_ring + 16 * x->event_idx + 12) &
+             TRB_C)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        qtest_clock_step(x->qts, MS);
+        g_usleep(1000);
+    }
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+}
+
+/* Start with the device, its alternate setting 1 set. */
+static bool host_iso_start(XHCITest *x, BtControl *c, uint64_t *ring,
+                           const char *iso)
+{
+    static const uint8_t set_interface[8] = { 0x01, 11, 1, 0, 0, 0, 0, 0 };
+
+    if (!host_start(x, "iso", iso)) {
+        return false;
+    }
+    *c = (BtControl) { qtest_readq(x->qts, x->dev_ctx + 0x28) & ~0xfull };
+    host_control(x, c, set_interface);
+    *ring = xhci_configure_ep(x, 3, EP_TYPE_ISOCH_IN, 3, 64);
+    return true;
+}
+
+static void host_iso_queue(XHCITest *x, uint64_t trb)
+{
+    xhci_write_trb(x, trb, xhci_alloc_page(x), 64, TRB_TYPE(TR_ISOCH) |
+                   TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 3);
+}
+
+/*
+ * Where libusb has no file descriptors, QEMU looks for a device's
+ * isochronous transfers each millisecond while there are any, as for others,
+ * and each second once there are none. It looked each second for them alone,
+ * while what it holds of a high speed stream lasts 16 ms.
+ */
+static void test_xhci_host_iso_polled(void)
+{
+    uint32_t status;
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    int i;
+
+    if (!host_iso_start(&x, &c, &ring, "1000000 now")) {
+        return;
+    }
+    await_polls(&x, 0, 1);
+    for (i = 0; i < 4; i++) {
+        host_iso_queue(&x, ring + 16 * i);
+        qtest_clock_step(x.qts, 3 * MS);
+        g_assert_cmphex(xhci_transfer_event(&x, &status), ==, ring + 16 * i);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        g_assert_cmpuint(TRB_GET_PARAM(status), ==, 0);
+        /* the ring is empty again */
+        g_assert_true(xhci_next_event(&x, &status, NULL));
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_OVERRUN);
+    }
+    await_polls(&x, 0, 1);
+    host_end(&x, "iso");
+}
+
+/*
+ * It stops looking each millisecond as well after transfers whose stream the
+ * guest has ended before they are done, and after those of a device that is
+ * gone, of which no more is heard.
+ */
+static void test_xhci_host_iso_polled_end(void)
+{
+    static const uint8_t set_interface[8] = { 0x01, 11, 0, 0, 0, 0, 0, 0 };
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    int gone;
+
+    for (gone = 0; gone < 2; gone++) {
+        g_autofree char *let_go = NULL;
+
+        if (!host_iso_start(&x, &c, &ring, gone ? "2 held" : "999999 held")) {
+            return;
+        }
+        let_go = fake_path("let-go");
+        host_iso_queue(&x, ring);
+        if (!gone) {
+            await_polls(&x, 90, 110);
+            host_control(&x, &c, set_interface);
+            g_assert(g_file_set_contents(let_go, "", -1, NULL));
+        }
+        await_polls(&x, 0, 1);
+        unlink(let_go);
+        host_end(&x, "iso");
+    }
+}
 #endif
 
 int main(int argc, char **argv)
@@ -3127,6 +3278,9 @@ int main(int argc, char **argv)
                    test_xhci_host_long_transfer_cancel);
     qtest_add_func("/xhci/pci/usb-host/long-transfer-reset",
                    test_xhci_host_long_transfer_reset);
+    qtest_add_func("/xhci/pci/usb-host/iso-polled", test_xhci_host_iso_polled);
+    qtest_add_func("/xhci/pci/usb-host/iso-polled-end",
+                   test_xhci_host_iso_polled_end);
 #endif
 
     qtest_start("-device nec-usb-xhci,id=xhci"
