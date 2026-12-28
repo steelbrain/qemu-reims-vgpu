@@ -218,3 +218,11 @@ none`` or the ``scroll`` events of ``input-send-event``, scroll the guest
 point by point, both ways, with the momentum the host gave the gesture. A
 wheel's notch scrolls a fixed 20 pixels there. Other guests see a HID mouse
 with an absolute pointer and two wheels.
+
+The guest has each move of the pointer with its next read, 1000 times a second
+from a fast mouse, and macOS works through each in several processes. Where the
+guest's CPUs are emulated, that costs it frames.
+``-global usb-vmapple-tablet.move-hold-us=4000`` holds a move that has nothing
+behind it until 4 ms after the guest's last read, and the moves that come
+meanwhile join it. Presses, releases and scrolling are never held. By default,
+0, nothing is.

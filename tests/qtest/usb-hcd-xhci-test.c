@@ -1357,8 +1357,8 @@ static void test_xhci_tablet_events_between_reads(void)
     xhci_test_end(&x);
 }
 
-/* The guest's next read of usb-vmapple-tablet, and that no other comes */
-static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
+/* The guest's next read of usb-vmapple-tablet */
+static void vmapple_tablet_next(XHCITest *x, uint64_t trb, uint64_t buf,
                                 const TabletReport *want)
 {
     uint32_t status;
@@ -1372,8 +1372,17 @@ static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
     g_assert_cmpuint(lduw_le_p(&r[4]), ==, want->y);
     g_assert_cmpint(ldsw_le_p(&r[6]), ==, want->wheel);
     g_assert_cmpuint(lduw_le_p(&r[18]), ==, want->phases);
+}
+
+/* The same, and that no other comes */
+static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
+                                const TabletReport *want)
+{
+    vmapple_tablet_next(x, trb, buf, want);
     g_assert_false(xhci_next_event(x, NULL, NULL));
 }
+
+#define VMAPPLE_TABLET_HOLDS "-device usb-vmapple-tablet,move-hold-us=4000"
 
 /*
  * The same of usb-vmapple-tablet, Virtualization.framework's, which gives a
@@ -1381,9 +1390,10 @@ static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
  * one that returns the scroll fields to 0. However many moves come between
  * two reads, they are one report. Changes of the buttons still fill the queue:
  * the guest then reads those it holds, in order, and after them the pointer as
- * it is.
+ * it is. With hold, a move with nothing behind it comes 4 ms after the last
+ * read, and without, the guest's next read has it.
  */
-static void test_xhci_vmapple_tablet_events_between_reads(void)
+static void vmapple_tablet_events_between_reads(bool hold)
 {
     static const struct {
         const char *what;
@@ -1437,6 +1447,7 @@ static void test_xhci_vmapple_tablet_events_between_reads(void)
     const TabletEvent first = { TABLET_MOVE, 9, 9 };
     TabletReport first_report = { 0, 9, 9, 0 };
     const TabletReport last_report = { 0, 2500, 2600, 0 };
+    const unsigned int held = hold ? 4 : 1; /* reads until a plain move comes */
     uint64_t ring, data;
     uint32_t status;
     uint8_t r[20];
@@ -1448,7 +1459,8 @@ static void test_xhci_vmapple_tablet_events_between_reads(void)
         return;
     }
 
-    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    xhci_test_start(&x, hold ? VMAPPLE_TABLET_HOLDS :
+                               "-device usb-vmapple-tablet");
     ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, interval, sizeof(r));
     data = xhci_alloc_page(&x);
     for (i = 0; i < max_tds; i++) {
@@ -1464,6 +1476,9 @@ static void test_xhci_vmapple_tablet_events_between_reads(void)
         g_assert_cmpuint(r[i], ==, 0);
     }
     g_assert_false(xhci_next_event(&x, NULL, NULL));
+    if (hold) {
+        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * held);
+    }
 
     for (i = 0; i < ARRAY_SIZE(cases); i++) {
         g_test_message("%s", cases[i].what);
@@ -1491,13 +1506,20 @@ static void test_xhci_vmapple_tablet_events_between_reads(void)
 
         for (j = 0; j < cases[i].nr_reports; j++) {
             qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+            if (hold && j == cases[i].nr_reports - 1 &&
+                cases[i].events[cases[i].nr_events - 1].event.kind ==
+                TABLET_MOVE) {
+                g_assert_false(xhci_next_event(&x, NULL, NULL));
+                qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) *
+                                        (held - 1));
+            }
             vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td,
                                 &cases[i].reports[j]);
             td++;
         }
         first_report.buttons = cases[i].reports[j - 1].buttons;
         /* nothing is left */
-        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * 2);
+        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * (held + 1));
         g_assert_false(xhci_next_event(&x, NULL, NULL));
         g_assert_cmpuint(td, <, max_tds);
     }
@@ -1527,14 +1549,216 @@ static void test_xhci_vmapple_tablet_events_between_reads(void)
         vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &change);
         td++;
     }
-    qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * held);
     vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &last_report);
     td++;
-    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * 2);
+    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * (held + 1));
     g_assert_false(xhci_next_event(&x, NULL, NULL));
     g_assert_cmpuint(td, <, max_tds);
 
     xhci_test_end(&x);
+}
+
+static void test_xhci_vmapple_tablet_events_between_reads(void)
+{
+    vmapple_tablet_events_between_reads(false);
+}
+
+static void test_xhci_vmapple_tablet_held_between_reads(void)
+{
+    vmapple_tablet_events_between_reads(true);
+}
+
+static void xhci_wait_migrated(QTestState *qts)
+{
+    for (;;) {
+        QDict *info = qtest_qmp_assert_success_ref(qts,
+            "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(info, "status");
+        bool done = status && !strcmp(status, "completed");
+
+        g_assert_true(!status || strcmp(status, "failed"));
+        qobject_unref(info);
+        if (done) {
+            return;
+        }
+        g_usleep(1000);
+    }
+}
+
+/* Save the machine of xhci_test_start(), and go on with it in another QEMU. */
+static void xhci_save_and_load(XHCITest *x, const char *usb_device)
+{
+    g_autofree char *path = NULL, *uri = NULL;
+    QTestState *to;
+    int fd = g_file_open_tmp("qtest-xhci.XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(x->qts, "{ 'execute': 'migrate',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    xhci_wait_migrated(x->qts);
+    to = qtest_initf("-machine pc,pit=off -nodefaults "
+                     "-device qemu-xhci,id=xhci,addr=04.0 %s -incoming defer",
+                     usb_device);
+    qtest_qmp_assert_success(to, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    xhci_wait_migrated(to);
+    unlink(path);
+    qtest_quit(x->qts);
+    x->qts = to;
+    x->bus->qts = to;
+}
+
+static uint64_t vmapple_tablet_reads(XHCITest *x, uint64_t data)
+{
+    uint64_t ring = xhci_configure_ep(x, 3, EP_TYPE_INTR_IN, 3, 20);
+    uint32_t status;
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        xhci_write_trb(x, ring + 16 * i, data + 32 * i, 20,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    }
+    /* The first read makes the tablet the pointer, and has nothing. */
+    xhci_writel(x, x->doorbell + 4 * x->slot, 3);
+    qtest_clock_step(x->qts, 19 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_transfer_event(x, &status), ==, ring);
+    return ring;
+}
+
+/*
+ * As the tablet is by default, no move is held: the guest's next read has it,
+ * so 1000 moves a second are as many reports.
+ */
+static void test_xhci_vmapple_tablet_moves_at_once(void)
+{
+    const int ms = 1000 * 1000;
+    uint64_t ring, data;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    data = xhci_alloc_page(&x);
+    ring = vmapple_tablet_reads(&x, data);
+    for (i = 1; i < 32; i++) {
+        const TabletEvent move = { TABLET_MOVE, 100 + i, 200 + i };
+        const TabletReport at = { 0, 100 + i, 200 + i };
+
+        tablet_send(&x, &move);
+        qtest_clock_step(x.qts, ms);
+        vmapple_tablet_read(&x, ring + 16 * i, data + 32 * i, &at);
+    }
+    xhci_test_end(&x);
+}
+
+/*
+ * With move-hold-us=4000 a move of the pointer with nothing behind it is held
+ * until 4 ms after the guest's last read, and then it comes with no other
+ * input: also when the machine was stopped meanwhile, and when it was saved and
+ * loaded. A press, a release or a scroll step isn't held, and takes the move
+ * before it along. A reset drops what is held.
+ */
+static void test_xhci_vmapple_tablet_held_move(void)
+{
+    enum { RUNS, STOPPED, SAVED, RESET, CASES };
+    static const struct {
+        TabletEvent event;
+        TabletReport first, then;
+    } changes[] = {
+        /* a press is at its own place, so the move needs no report */
+        { { TABLET_PRESS, 410, 411 }, { 1, 410, 411 } },
+        { { TABLET_RELEASE, 420, 421 }, { 1, 400, 401 }, { 0, 420, 421 } },
+        { { TABLET_SCROLL_CHANGED, .y = 20 }, { 0, 400, 401 },
+          { 0, 400, 401, 1, 3 << 2 } },
+    };
+    const TabletEvent a = { TABLET_MOVE, 100, 101 };
+    const TabletEvent b = { TABLET_MOVE, 200, 201 };
+    const TabletEvent c = { TABLET_MOVE, 300, 301 };
+    const TabletEvent d = { TABLET_MOVE, 400, 401 };
+    const TabletReport at_a = { 0, 100, 101 }, at_c = { 0, 300, 301 };
+    const int ms = 1000 * 1000;
+    int how, i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    for (how = RUNS; how < CASES; how++) {
+        unsigned int td = 1;
+        uint64_t ring, data;
+        XHCITest x;
+
+        xhci_test_start(&x, VMAPPLE_TABLET_HOLDS);
+        data = xhci_alloc_page(&x);
+        ring = vmapple_tablet_reads(&x, data);
+        qtest_clock_step(x.qts, 10 * ms);
+
+        /* After a rest it comes at once, and the next is held. */
+        tablet_send(&x, &a);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_a);
+        td++;
+        qtest_clock_step(x.qts, ms);
+        tablet_send(&x, &b);
+        qtest_clock_step(x.qts, ms);
+        tablet_send(&x, &c);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        switch (how) {
+        case RUNS:
+            qtest_clock_step(x.qts, 2 * ms - 1000);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            qtest_clock_step(x.qts, 1000);
+            break;
+        case STOPPED:
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+            qtest_clock_step(x.qts, 2 * ms);
+            break;
+        case SAVED:
+            xhci_save_and_load(&x, VMAPPLE_TABLET_HOLDS);
+            qtest_clock_step(x.qts, 5 * ms);
+            break;
+        case RESET:
+            qtest_system_reset(x.qts);
+            qtest_clock_step(x.qts, 10 * ms);
+            /* The guest's reads are gone too: it writes none of them. */
+            for (i = td; i < 32; i++) {
+                g_assert_cmpuint(qtest_readl(x.qts, data + 32 * i), ==, 0);
+            }
+            xhci_test_end(&x);
+            continue;
+        }
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_c);
+        td++;
+
+        qtest_clock_step(x.qts, 10 * ms);
+        tablet_send(&x, &a);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_a);
+        td++;
+        for (i = 0; i < ARRAY_SIZE(changes); i++) {
+            qtest_clock_step(x.qts, ms);
+            tablet_send(&x, &d);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            tablet_send(&x, &changes[i].event);
+            vmapple_tablet_next(&x, ring + 16 * td, data + 32 * td,
+                                &changes[i].first);
+            td++;
+            qtest_clock_step(x.qts, ms);
+            if (changes[i].event.kind != TABLET_PRESS) {
+                vmapple_tablet_next(&x, ring + 16 * td, data + 32 * td,
+                                    &changes[i].then);
+                td++;
+            }
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+        }
+        qtest_clock_step(x.qts, 10 * ms);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        xhci_test_end(&x);
+    }
 }
 
 typedef struct BtControl {
@@ -2871,6 +3095,12 @@ int main(int argc, char **argv)
                    test_xhci_tablet_events_between_reads);
     qtest_add_func("/xhci/pci/vmapple-tablet/events-between-reads",
                    test_xhci_vmapple_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/held-between-reads",
+                   test_xhci_vmapple_tablet_held_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/moves-at-once",
+                   test_xhci_vmapple_tablet_moves_at_once);
+    qtest_add_func("/xhci/pci/vmapple-tablet/held-move",
+                   test_xhci_vmapple_tablet_held_move);
     qtest_add_func("/xhci/pci/kbd/report-descriptor",
                    test_xhci_kbd_report_descriptor);
     qtest_add_func("/xhci/pci/kbd/layout", test_xhci_kbd_layout);
