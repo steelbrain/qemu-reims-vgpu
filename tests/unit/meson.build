@@ -58,6 +58,8 @@ tests = {
   'test-whpx-mmio': [],
   # all code tested by test-whpx-dirty is inside system/whpx-dirty.h
   'test-whpx-dirty': [],
+  # all code tested by test-arm-gtimer is inside target/arm/gtimer-count.h
+  'test-arm-gtimer': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],

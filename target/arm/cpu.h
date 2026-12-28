@@ -32,6 +32,7 @@
 #include "target/arm/multiprocessing.h"
 #include "hw/arm/arm-security.h"
 #include "target/arm/gtimer.h"
+#include "target/arm/gtimer-count.h"
 #include "target/arm/cpu-sysregs.h"
 #include "target/arm/mmuidx.h"
 #include "hw/intc/arm_gicv5_types.h"
@@ -1222,6 +1223,8 @@ struct ArchCPU {
 
     /* Generic timer counter frequency, in Hz */
     uint64_t gt_cntfrq_hz;
+    /* It in ticks to a time, as TCG counts */
+    GTimerRatio gt_rate;
 };
 
 typedef struct ARMCPUInfo {
@@ -1267,7 +1270,6 @@ void arm_gt_hvtimer_cb(void *opaque);
 void arm_gt_sel2timer_cb(void *opaque);
 void arm_gt_sel2vtimer_cb(void *opaque);
 
-unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
 void gt_rme_post_el_change(ARMCPU *cpu, void *opaque);
 
 #define ARM_AFF0_SHIFT 0

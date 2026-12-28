@@ -2005,6 +2005,11 @@ int delete_gdbstub_hw_watchpoint(vaddr addr, vaddr len, GdbBreakpointType type);
 /* Return the current value of the system counter in ticks */
 uint64_t gt_get_countervalue(CPUARMState *env);
 /*
+ * Set @timer for when the system counter reaches @count: never before, and
+ * as far away as a timer can be where that is past what one takes.
+ */
+void gt_timer_mod(ARMCPU *cpu, QEMUTimer *timer, uint64_t count);
+/*
  * Return the currently applicable offset between the system counter
  * and the counter for the specified timer, as used for direct register
  * accesses.

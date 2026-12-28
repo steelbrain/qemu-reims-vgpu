@@ -454,15 +454,11 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        /*
-         * If the timeout is too long for the signed 64-bit range
-         * of a QEMUTimer, let it expire early.
-         */
-        timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-    } else {
-        timer_mod(cpu->wfxt_timer, nexttick);
-    }
+    /*
+     * If the timeout is too long for the signed 64-bit range
+     * of a QEMUTimer, it expires early.
+     */
+    gt_timer_mod(cpu, cpu->wfxt_timer, nexttick);
     qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -493,7 +489,6 @@ void HELPER(sev)(CPUARMState *env)
  */
 static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t offset)
 {
-    ARMCPU *cpu = env_archcpu(env);
     bool evnten = FIELD_EX32(control, CNTxCTL, EVNTEN);
 
     if (evnten) {
@@ -529,11 +524,7 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
         if (uadd64_overflow(next_tick, offset, &abstick)) {
             abstick = UINT64_MAX;
         }
-        if (abstick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-            return INT64_MAX;
-        } else {
-            return abstick;
-        }
+        return MIN(abstick, INT64_MAX);
     }
 
     return -1;
@@ -692,7 +683,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     if (cpu->wfxt_timer) {
         int64_t next_event = gt_calc_next_event_stream(env);
         if (next_event > 0) {
-            timer_mod(cpu->wfxt_timer, next_event);
+            gt_timer_mod(cpu, cpu->wfxt_timer, next_event);
         }
     }
 
@@ -777,20 +768,12 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        nexttick = INT64_MAX;
-    }
 
     next_event = gt_calc_next_event_stream(env);
     if (next_event > 0 && next_event < nexttick) {
-        timer_mod(cpu->wfxt_timer, next_event);
-    } else {
-        if (nexttick == INT64_MAX) {
-            timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-        } else {
-            timer_mod(cpu->wfxt_timer, nexttick);
-        }
+        nexttick = next_event;
     }
+    gt_timer_mod(cpu, cpu->wfxt_timer, nexttick);
 
     qatomic_set(&env->halt_reason, HALT_WFE);
     cs->exception_index = EXCP_HLT;
