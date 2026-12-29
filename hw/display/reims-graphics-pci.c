@@ -1560,20 +1560,6 @@ static bool reims_graphics_guest_hold_cb(void *ctx, bool hold)
     return lasted;
 }
 
-/*
- * Whether the library may hold the guest. Not on a Mac yet, though its gate is
- * there: no macOS guest has run on a Mac with holds. The library then says in
- * its log what may be lost, as it does where there is no gate.
- */
-static bool reims_graphics_can_hold(void)
-{
-#ifdef CONFIG_DARWIN
-    return false;
-#else
-    return vcpu_gate_can_hold();
-#endif
-}
-
 /* The teardown's, under the BQL: every route goes, and none is taken after. */
 static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
 {
@@ -3763,8 +3749,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
         .guest_sets_clock = reims_graphics_guest_sets_clock_cb,
+        /* Without a gate the library's log says what may be lost. */
         .guest_hold =
-            reims_graphics_can_hold() ? reims_graphics_guest_hold_cb : NULL,
+            vcpu_gate_can_hold() ? reims_graphics_guest_hold_cb : NULL,
     };
     /* Each display's window, its callbacks' ctx the display's head. */
     RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
