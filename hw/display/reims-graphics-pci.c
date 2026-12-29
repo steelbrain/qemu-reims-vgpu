@@ -3229,9 +3229,9 @@ static Notifier reims_graphics_pci_ram_notifier = {
 static bool reims_graphics_pci_ram_hooked;
 
 /*
- * Whether QEMU's cleanup quiesced the library and its answer let the exit go
- * on (reims_graphics_pci_cleanup), so that the exit under way is the
- * cleanup's.
+ * Whether QEMU's cleanup, or a realize that failed, quiesced the library and
+ * its answer let the exit go on (reims_graphics_pci_cleanup,
+ * reims_graphics_pci_realize_failed).
  */
 static bool reims_graphics_pci_cleaned_up;
 
@@ -3297,10 +3297,10 @@ static Notifier reims_graphics_pci_cleanup_notifier = {
 };
 
 /*
- * The exit handler for an exit() that skips QEMU's cleanup (a later device's
+ * The exit handler for an exit() that skips QEMU's cleanup (another device's
  * refused realize, a failed incoming migration): registered once the library
  * made its GPU device, after the driver loaded, so it runs before the
- * driver's own exit handlers registered until then. After the cleanup's true
+ * driver's own exit handlers registered until then. After a quiesce's true
  * answer it does nothing. Otherwise the library still holds its GPU device,
  * which no release let go of, so it ends QEMU with _exit and no quiesce, which
  * the library's runtime does not support inside an exit handler, after QEMU's
@@ -3314,6 +3314,27 @@ static void reims_graphics_pci_at_exit(void)
     if (!reims_graphics_pci_cleaned_up) {
         reims_graphics_pci_end("exit", EXIT_FAILURE);
     }
+}
+
+/*
+ * After a realize that failed with @err once the library was asked for its
+ * device, torn down again: QEMU exits on it, as the device is not
+ * hotpluggable and so named on the command line. The library let go of its
+ * GPU device as far as its own 5 s went. It is quiesced here, before any exit
+ * handler runs, as at the end of QEMU's cleanup. Where it holds no GPU device
+ * the exit goes on; where it still holds one, whether of this device or of one
+ * realized before it, QEMU says @err, which the exit would have said, and ends
+ * with _exit (reims_graphics_pci_end). A refused create registers no exit
+ * handler of the device's that would.
+ */
+static void reims_graphics_pci_realize_failed(Error *err)
+{
+    if (reims_graphics_pci_quiesce("refused realize")) {
+        reims_graphics_pci_cleaned_up = true;
+        return;
+    }
+    error_report("%s", error_get_pretty(err));
+    reims_graphics_pci_end("refused realize", EXIT_FAILURE);
 }
 
 /*
@@ -3632,6 +3653,7 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
 
 static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
 {
+    ERRP_GUARD();
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
     RvgGraphicsCallbacks callbacks = {
         .struct_size = sizeof(callbacks),
@@ -3957,6 +3979,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
 
 fail:
     reims_graphics_pci_teardown(s, false);
+    reims_graphics_pci_realize_failed(*errp);
 }
 
 static void reims_graphics_pci_exit(PCIDevice *dev)

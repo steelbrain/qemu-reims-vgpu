@@ -1,6 +1,6 @@
 /*
- * The reims-graphics device as a saved VM loads and first runs, and the GPU
- * check's object beside a machine.
+ * The reims-graphics device as a saved VM loads and first runs, one the
+ * library refuses, and the GPU check's object beside a machine.
  *
  * The device needs a GPU, and Linux 7.2: where it does not start, its test is
  * skipped.
@@ -129,6 +129,47 @@ static void test_check_beside_machine(void)
     qtest_quit(s);
 }
 
+/*
+ * A device the library refuses ends QEMU, which quiesces the library first:
+ * the exit goes on only where that answers that no GPU device is held, as a
+ * GPU's driver can end the process in its exit handlers beside one. Refused
+ * here with no Vulkan driver to find.
+ */
+static void test_refused_create(void)
+{
+#ifdef CONFIG_LINUX
+    g_autofree char *dir = g_dir_make_tmp("reims-graphics-refused-XXXXXX",
+                                          NULL);
+    g_autofree char *log = g_build_filename(dir, "log", NULL);
+    g_autofree char *run = g_strdup_printf(
+        "VK_DRIVER_FILES='%s/none.json' VK_ICD_FILENAMES='%s/none.json'"
+        " VK_ADD_DRIVER_FILES= '%s' -accel qtest -S " DEVICE
+        " -trace 'reims_graphics_*' > '%s' 2>&1 < /dev/null", dir, dir,
+        qtest_qemu_binary(NULL), log);
+    g_autofree char *said = NULL;
+    int status = system(run);
+    const char *quiesced;
+
+    g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
+    unlink(log);
+    rmdir(dir);
+    if (!strstr(said, "rvg_graphics_device_create: ")) {
+        g_test_message("%s", said);
+        g_test_skip("the library was not asked for a device here");
+        return;
+    }
+    g_assert_true(WIFEXITED(status));
+    g_assert_cmpint(WEXITSTATUS(status), ==, 1);
+    quiesced = strstr(said, "at the refused realize: answered 1");
+    if (!quiesced) {
+        g_test_message("%s", said);
+    }
+    g_assert_nonnull(quiesced);
+#else
+    g_test_skip("the driver is found another way here");
+#endif
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -137,5 +178,6 @@ int main(int argc, char **argv)
     qtest_add_func("/reims-graphics/load/first-run", test_first_run);
     qtest_add_func("/reims-graphics/check/beside-machine",
                    test_check_beside_machine);
+    qtest_add_func("/reims-graphics/refused-create", test_refused_create);
     return g_test_run();
 }
