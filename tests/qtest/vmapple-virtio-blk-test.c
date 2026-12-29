@@ -221,6 +221,33 @@ static void test_barrier_behind_write(void)
 }
 
 /*
+ * A request of a type that the device doesn't know is refused at once, and the
+ * write before it and the barrier behind it are answered as without it.
+ */
+static void test_unknown(void)
+{
+    Disk d = {};
+    uint64_t write, unknown, barrier;
+
+    disk_start(&d, "");
+    hold_write(d.qts, true);
+    write = request_send(&d, VIRTIO_BLK_T_OUT, 512);
+    unknown = request_send(&d, VIRTIO_BLK_T_APPLE_BARRIER + 1, 512);
+    barrier = request_send(&d, VIRTIO_BLK_T_APPLE_BARRIER, 0);
+    g_assert_cmpint(request_wait(d.qts, unknown), ==, VIRTIO_BLK_S_UNSUPP);
+    g_assert_cmphex(qtest_readb(d.qts, write), ==, NO_STATUS);
+    g_assert_cmphex(qtest_readb(d.qts, barrier), ==, NO_STATUS);
+    g_assert_cmpint(request(&d, VIRTIO_BLK_T_APPLE_BARRIER + 1, 0), ==,
+                    VIRTIO_BLK_S_UNSUPP);
+
+    hold_write(d.qts, false);
+    g_assert_cmpint(request_wait(d.qts, barrier), ==, VIRTIO_BLK_S_OK);
+    g_assert_cmpint(qtest_readb(d.qts, write), ==, VIRTIO_BLK_S_OK);
+    g_assert_cmpint(flushes(d.qts), ==, 1);
+    disk_end(&d);
+}
+
+/*
  * The host's disk is full at a write: the VM stops with the write to try
  * again, and a barrier behind it.
  */
@@ -457,5 +484,6 @@ int main(int argc, char **argv)
                    test_barrier_behind_stop);
     qtest_add_func("/vmapple-virtio-blk/barrier-reset", test_barrier_reset);
     qtest_add_func("/vmapple-virtio-blk/barrier-saved", test_barrier_saved);
+    qtest_add_func("/vmapple-virtio-blk/unknown", test_unknown);
     return g_test_run();
 }
