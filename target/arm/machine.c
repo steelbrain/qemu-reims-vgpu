@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "cpregs.h"
 #include "trace.h"
+#include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "system/hvf.h"
 #include "system/tcg.h"
@@ -367,10 +368,23 @@ static bool wfxt_timer_needed(void *opaque)
     return cpu->wfxt_timer;
 }
 
+/* TCG alone has the timer, and what loads the subsection asks for one. */
+static bool wfxt_timer_pre_load(void *opaque, Error **errp)
+{
+    ARMCPU *cpu = opaque;
+
+    if (!cpu->wfxt_timer) {
+        error_setg(errp, "the VM was saved under TCG, and goes on only there");
+        return false;
+    }
+    return true;
+}
+
 static const VMStateDescription vmstate_wfxt_timer = {
     .name = "cpu/wfxt-timer",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load_errp = wfxt_timer_pre_load,
     .needed = wfxt_timer_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(wfxt_timer, ARMCPU),
