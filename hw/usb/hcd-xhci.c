@@ -48,6 +48,12 @@
 #define TD_TRB_LIMIT    (128 * KiB)
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
+/*
+ * How late an isochronous stream may be and still catch up, in microframes:
+ * 128 ms, which is more than a busy host holds the main loop up for. A guest
+ * can have more queued, which after a long stop would go to the device at once.
+ */
+#define ISO_CATCH_UP    (128 * 8)
 
 #define MFINDEX_NS      125000LL
 #define MFINDEX_WRAP_NS (0x4000 * MFINDEX_NS)
@@ -307,6 +313,8 @@ struct XHCIEPContext {
     QEMUTimer *kick_timer;
     /* a Ring Underrun or Overrun event reports this empty ring already */
     bool iso_empty_reported;
+    /* the ring has had a TD ready since the last one was scheduled */
+    bool iso_unbroken;
 
     /*
      * The place of the last Stop Endpoint's completion among the events of
@@ -1384,6 +1392,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
 
     epctx->interval = 1u << MIN((ctx[0] >> 16) & 0xffu, 18u);
     epctx->iso_empty_reported = false;
+    epctx->iso_unbroken = false;
 }
 
 static TRBCCode xhci_enable_ep(XHCIState *xhci, unsigned int slotid,
@@ -1595,6 +1604,7 @@ static TRBCCode xhci_stop_ep(XHCIState *xhci, unsigned int slotid,
 
     xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, NULL, EP_STOPPED);
+    epctx->iso_unbroken = false;
 
     if (epctx->nr_pstreams) {
         xhci_reset_streams(epctx);
@@ -1700,6 +1710,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
         epctx->ring.ccs = dequeue & 1;
     }
     epctx->iso_empty_reported = false;
+    epctx->iso_unbroken = false;
 
     xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
@@ -2071,10 +2082,24 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
                                XHCIEPContext *epctx, uint64_t mfindex)
 {
     if (xfer->trbs[0].control & TRB_TR_SIA) {
+        /*
+         * With SIA (6.4.1.3) a TD is for the interval after the one before
+         * it, for as long as the ring has TDs. Here a timer runs them, which
+         * can be milliseconds late, on Windows most of all. The TDs whose
+         * intervals have gone by then run at once. They used to start over
+         * from the current microframe where the timer was more than 4
+         * intervals late, so that each late timer slowed the stream down.
+         * They do start over after a longer stop, as of a host that slept,
+         * or once the ring has been empty.
+         */
         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
+        uint64_t next = epctx->mfindex_last + epctx->interval;
+
+        /* mfindex goes back to 0 where the guest runs the controller again */
         if (asap >= epctx->mfindex_last &&
-            asap <= epctx->mfindex_last + epctx->interval * 4) {
-            xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
+            asap <= (epctx->iso_unbroken ? next + ISO_CATCH_UP :
+                     epctx->mfindex_last + epctx->interval * 4)) {
+            xfer->mfindex_kick = next;
         } else {
             xfer->mfindex_kick = asap;
         }
@@ -2148,6 +2173,7 @@ static int xhci_submit(XHCIState *xhci, XHCITransfer *xfer, XHCIEPContext *epctx
         xfer->timed_xfer = true;
         mfindex = xhci_mfindex_get(xhci);
         xhci_calc_iso_kick(xhci, xfer, epctx, mfindex);
+        epctx->iso_unbroken = true;
         xhci_check_intr_iso_kick(xhci, xfer, epctx, mfindex);
         if (xfer->running_retry) {
             return -1;
@@ -2304,6 +2330,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     while (1) {
         length = xhci_ring_chain_length(xhci, ring);
         if (length <= 0) {
+            epctx->iso_unbroken = false;
             /*
              * 4.10.3.1: an isochronous ring found empty is reported once,
              * when it runs out of TDs, and not again until TDs were queued
@@ -2368,6 +2395,11 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         }
         if (count++ > TRANSFER_LIMIT) {
             trace_usb_xhci_enforced_limit("transfers");
+            if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
+                /* no doorbell or wakeup need come for the rest of them */
+                timer_mod(epctx->kick_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
             break;
         }
     }

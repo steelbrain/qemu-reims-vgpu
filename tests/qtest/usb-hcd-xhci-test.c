@@ -677,6 +677,89 @@ static void test_xhci_isoch_late_frame_id(void)
     }
 }
 
+static unsigned int xhci_isoch_done(XHCITest *x)
+{
+    uint32_t status, control;
+    unsigned int done = 0;
+
+    while (xhci_next_event(x, &status, &control)) {
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        done += TRB_GET_CCODE(status) == CC_STALL_ERROR;
+    }
+    return done;
+}
+
+/*
+ * Isoch TDs with SIA queued one after the other are for one interval each. A
+ * main loop that comes late runs those whose intervals have gone, and the
+ * next at its own: with timers a few milliseconds late, as on Windows, the
+ * stream ran at a quarter of its rate, since each late timer had it start over
+ * from the current microframe. After a second's stop the stream does start
+ * over, and so it does once the ring has been empty.
+ */
+static void test_xhci_isoch_late_sia(void)
+{
+    /* a stop of a second is not caught up on: the TD that waited, and one */
+    static const struct {
+        unsigned int microframes, done;
+    } late[] = {
+        { 16, 16 }, { 30, 30 }, { 3, 3 }, { 80, 80 }, { 8000, 2 }, { 5, 5 },
+    };
+    unsigned int i, queued = 0;
+    uint64_t ring, data;
+    uint32_t mfindex;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-audiodev none,id=snd0 "
+                        "-device usb-audio,audiodev=snd0");
+    ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+    data = xhci_alloc_page(&x);
+    /* to within a microsecond after the start of a microframe */
+    mfindex = xhci_readl(&x, x.runtime + XHCI_MFINDEX);
+    while (xhci_readl(&x, x.runtime + XHCI_MFINDEX) == mfindex) {
+        qtest_clock_step(x.qts, 1000);
+    }
+
+    /* usb-audio stalls the TDs: its streaming interface is not enabled */
+    for (; queued < 150; queued++) {
+        xhci_write_trb(&x, ring + 16 * queued, data, 64, TRB_TYPE(TR_ISOCH) |
+                       TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+    xhci_isoch_done(&x);
+
+    for (i = 0; i < ARRAY_SIZE(late); i++) {
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+        qtest_clock_step(x.qts, late[i].microframes * XHCI_MICROFRAME_NS);
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+        qtest_clock_step(x.qts, 1000);
+        g_assert_cmpuint(xhci_isoch_done(&x), ==, late[i].done);
+        qtest_clock_step(x.qts, XHCI_MICROFRAME_NS - 3000);
+        g_assert_cmpuint(xhci_isoch_done(&x), ==, 0);
+        qtest_clock_step(x.qts, 2000);
+        g_assert_cmpuint(xhci_isoch_done(&x), ==, 1);
+    }
+
+    /* the rest, and the ring is empty for a while */
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+    xhci_isoch_done(&x);
+    for (i = 0; i < 3; i++, queued++) {
+        xhci_write_trb(&x, ring + 16 * queued, data, 64, TRB_TYPE(TR_ISOCH) |
+                       TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    g_assert_cmpuint(xhci_isoch_done(&x), <=, 1);
+    qtest_clock_step(x.qts, 2 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_isoch_done(&x), >=, 2);
+
+    xhci_test_end(&x);
+}
+
 /*
  * An isoch ring found empty is reported once (Ring Underrun for OUT), not at
  * each doorbell rung on it: macOS rings the doorbell again on the event, and
@@ -4226,6 +4309,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
     qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);
+    qtest_add_func("/xhci/pci/isoch/late-sia", test_xhci_isoch_late_sia);
     qtest_add_func("/xhci/pci/stopped-ep-wakeup",
                    test_xhci_stopped_ep_wakeup);
     qtest_add_func("/xhci/pci/stopped-ep-doorbell",
