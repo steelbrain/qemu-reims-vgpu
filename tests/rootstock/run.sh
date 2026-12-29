@@ -9,6 +9,8 @@ qemu=$1
 shift
 dir=$(mktemp -d)
 trap 'rm -r "$dir"' EXIT
+# What this host doesn't let us try. The end says so.
+left=
 # --emit-relocs shows an absolute address, which would be wrong where it runs.
 build() {
 ${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -DNUMBERS=${3:-1} \
@@ -72,6 +74,8 @@ run -monitor none "$@"
 grep -q "all tests passed" "$dir/log"
 if [ "$(printf '5.17\n%s\n' "$(uname -r)" | sort -V | head -1)" = 5.17 ]; then
     grep -q "a flush by call" "$dir/log"
+else
+    left="$left; a flush by call"
 fi
 # The monitor is told at each start and reset whether mwait leaves the machine.
 told() {
@@ -114,7 +118,13 @@ want=$(((have - 4096) / 4 * 2))
 grep -q "the monitor may use $want MiB" "$dir/log"
 # It has the first part of its heap before the guest has any memory: 512 MiB, or
 # what the host finds in 300 ms.
-grep -q "It has [1-9][0-9]* MiB from the start" "$dir/log"
+if grep -q "It has 0 MiB from the start" "$dir/log" &&
+    [ "$(awk '/zone/ && !/DMA / { for (i = 14; i <= NF; i++) n += $i }
+              END { print n + 0 }' /proc/buddyinfo)" -lt 64 ]; then
+    left="$left; large pages at the start: the host has hardly any free piece of 2 MiB"
+else
+    grep -q "It has [1-9][0-9]* MiB from the start" "$dir/log"
+fi
 # None of the thousands that were asked for is forgotten.
 grep "MiB of the translation file ahead.* 0 asks were too many" "$dir/log"
 # The end of each run of data in the file is looked for once, however many
@@ -385,7 +395,7 @@ EOF
         exit 1
     fi
 else
-    echo "the refusal of a bad clock was not tried"
+    left="$left; the refusal of a bad clock"
 fi
 
 # Reads of the translation file store no time of access, and somebody else's
@@ -422,7 +432,7 @@ if unshare --map-auto --map-root-user chown 1:1 "$dir/time" 2>/dev/null; then
     test $((flags & 01000000)) = 0
     test "$(stat -c %s "$dir/time")" -gt 0
 else
-    echo "the translation file of somebody else was not tried"
+    left="$left; the translation file of somebody else"
 fi
 rm "$dir/time"
 
@@ -525,4 +535,6 @@ if [ "$machine" = virt ]; then
         -device ivshmem-plain,memdev=memory,addr=3 "$@" 2>&1 | tee "$dir/log"
     grep -q "all tests passed" "$dir/log"
 fi
-echo "all checks passed"
+echo "all that was tried in tests/rootstock passed"
+[ -z "$left" ] || echo "not tried: ${left#; }"
+echo "not tried: tests/unit/test-rootstock-*, which a build with --enable-tests has"

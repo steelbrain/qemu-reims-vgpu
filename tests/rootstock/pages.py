@@ -56,6 +56,14 @@ def asked(preload, command, taken=None, defrag=None):
     return [a for a in asks if begin <= a[1] < begin + LOW]
 
 
+def free_blocks():
+    """How many pieces of 2 MiB this host has free, above the lowest 16 MiB"""
+    with open("/proc/buddyinfo") as f:
+        zones = [line.split("zone")[1].split() for line in f]
+    return sum(int(n) << order for zone in zones if zone[0] != "DMA"
+               for order, n in enumerate(zone[10:]))
+
+
 def main():
     preload, folder, command = sys.argv[1], sys.argv[2], sys.argv[3:]
 
@@ -67,6 +75,10 @@ def main():
             if ask[0] == HUGEPAGE and ask[2] == BLOCK:
                 assert then[:3] == (MINCORE,) + ask[1:3], (ask, then)
                 done += then[3]
+        if taken is None and not done and free_blocks() < 64:
+            print("large pages: not tried with this host's own, it has hardly "
+                  "any free piece of 2 MiB")
+            continue
         assert done == taken if taken is not None else done > 0, done
         print(f"large pages: {done} blocks taken, and nothing moved")
 
