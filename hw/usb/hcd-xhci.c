@@ -2143,12 +2143,48 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
     }
 }
 
+/*
+ * Whether interrupter v's event ring takes a TD's events, and leaves some for
+ * others. The guest may be late to read it, and an event that finds the ring
+ * full is lost: macOS then waits for good for the transfer it was to end.
+ */
+static bool xhci_event_ring_has_room(XHCIState *xhci, unsigned int v)
+{
+    XHCIInterrupter *intr;
+    dma_addr_t erdp;
+    unsigned int used;
+
+    if (xhci->numintrs == 1 ||
+        (xhci->intr_mapping_supported && !xhci->intr_mapping_supported(xhci))) {
+        v = 0;
+    }
+    if (v >= xhci->numintrs) {
+        return true;
+    }
+    intr = &xhci->intr[v];
+    erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
+    if (erdp < intr->er_start ||
+        erdp >= intr->er_start + TRB_SIZE * intr->er_size) {
+        return true;
+    }
+    used = (intr->er_ep_idx + intr->er_size -
+            (erdp - intr->er_start) / TRB_SIZE) % intr->er_size;
+    return used < intr->er_size - intr->er_size / 8;
+}
+
 static void xhci_check_intr_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
                                      XHCIEPContext *epctx, uint64_t mfindex)
 {
     if (xfer->mfindex_kick > mfindex) {
         timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        (xfer->mfindex_kick - mfindex) * 125000);
+        xfer->running_retry = 1;
+    } else if (xfer->iso_xfer &&
+               !xhci_event_ring_has_room(xhci,
+                                         TRB_INTR(xfer->trbs[0]))) {
+        /* look again in a millisecond; the stream catches up then */
+        timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                       8 * MFINDEX_NS);
         xfer->running_retry = 1;
     } else {
         epctx->mfindex_last = xfer->mfindex_kick;

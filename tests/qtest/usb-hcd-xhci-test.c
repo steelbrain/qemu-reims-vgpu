@@ -760,6 +760,47 @@ static void test_xhci_isoch_late_sia(void)
     xhci_test_end(&x);
 }
 
+/*
+ * Isoch TDs wait while the event ring has no room for their events, and none
+ * is lost: macOS waited for good for a transfer whose event was.
+ */
+static void test_xhci_isoch_event_ring_full(void)
+{
+    uint64_t ring, data;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-audiodev none,id=snd0 "
+                        "-device usb-audio,audiodev=snd0");
+    ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+    data = xhci_alloc_page(&x);
+    g_assert_cmpuint(x.event_idx + 20, <, XHCI_RING_TRBS);
+
+    /* a guest that has all but 20 of the ring's events yet to read */
+    xhci_writeq(&x, x.runtime + XHCI_ERDP,
+                (x.event_ring + 16 * (x.event_idx + 20)) | ERDP_EHB);
+    /* usb-audio stalls the TDs: its streaming interface is not enabled */
+    for (i = 0; i < 30; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data, 64, TRB_TYPE(TR_ISOCH) |
+                       TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    qtest_clock_step(x.qts, 40 * XHCI_MICROFRAME_NS);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    /* it has read them */
+    xhci_writeq(&x, x.runtime + XHCI_ERDP,
+                (x.event_ring + 16 * x.event_idx) | ERDP_EHB);
+    qtest_clock_step(x.qts, 9 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_isoch_done(&x), ==, 30);
+
+    xhci_test_end(&x);
+}
+
 static void xhci_one_underrun(XHCITest *x)
 {
     uint32_t status, control;
@@ -4327,6 +4368,8 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
+    qtest_add_func("/xhci/pci/isoch/event-ring-full",
+                   test_xhci_isoch_event_ring_full);
     qtest_add_func("/xhci/pci/isoch/underrun", test_xhci_isoch_underrun);
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
