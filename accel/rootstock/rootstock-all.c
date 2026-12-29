@@ -67,6 +67,7 @@
 #include "system/stats.h"
 #include "system/system.h"
 #include "ahead-room.h"
+#include "guest-cpus.h"
 #include "host.h"
 #include "lines.h"
 #include "log-later.h"
@@ -2304,57 +2305,6 @@ static uint64_t monitor_heap_end(uint64_t size)
     "update of the PC's BIOS may cure it"
 
 /*
- * How the board numbers its CPUs in MPIDR_EL1, by which the guest starts them
- * and sends them interrupts. Up to 16 CPUs are the same in both ways.
- */
-static uint32_t cpu_numbers(const MonitorImageHeader *image)
-{
-    bool by_16 = true, in_a_row = true;
-    CPUState *cpu;
-
-    CPU_FOREACH(cpu) {
-        uint64_t number = arm_cpu_mp_affinity(ARM_CPU(cpu));
-
-        by_16 &= number == arm_build_mp_affinity(cpu->cpu_index,
-                                                 GICV3_TARGETLIST_BITS);
-        in_a_row &= number == cpu->cpu_index;
-    }
-    if (by_16) {
-        return MONITOR_CPUS_BY_16;
-    }
-    if (!in_a_row) {
-        error_report("rootstock: the monitor can't number the CPUs as this "
-                     "machine does");
-        exit(1);
-    }
-    if (!(image->own_cpus & MONITOR_NUMBERS_CPUS)) {
-        error_report("rootstock: the monitor '%s' is too old for more than 16 "
-                     "vCPUs on this machine: take a newer one, or fewer vCPUs",
-                     rs->monitor ?: "rootstock.bin");
-        exit(1);
-    }
-    return MONITOR_CPUS_IN_A_ROW;
-}
-
-/*
- * What the guest reads in MIDR_EL1: what the board or the user gave the CPUs, or
- * 0, with which the monitor shows a number of its own.
- */
-static uint32_t cpu_midr(const MonitorImageHeader *image)
-{
-    static bool told;
-    uint32_t midr = GET_IDREG(&ARM_CPU(first_cpu)->isar, MIDR);
-
-    if (midr && !(image->own_cpus & MONITOR_NAMES_CPU) && !told) {
-        told = true;
-        info_report("rootstock: the monitor '%s' gives the guest a CPU number "
-                    "of its own (MIDR_EL1), not this machine's",
-                    rs->monitor ?: "rootstock.bin");
-    }
-    return midr;
-}
-
-/*
  * For a machine at its start or reset. Or, @wider, for the same machine in a new
  * monitor: what QEMU's copies of the registers say is no matter then, and the
  * lines stay as they are, as a device may move one at any time.
@@ -2431,8 +2381,8 @@ static void write_boot(bool wider)
         .firmware = wider ? was.firmware : firmware_span(ram.mr, env->pc),
         .engine = rs->engine,
         .store_len = rs->store_fd < 0 ? 0 : rs->store_size,
-        .cpu_numbers = cpu_numbers(image),
-        .midr = cpu_midr(image),
+        .cpu_numbers = guest_cpu_numbers(image, rs->monitor),
+        .midr = guest_cpu_midr(image, rs->monitor),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
         .wide = wider ? MONITOR_WIDE : MONITOR_MAY_WIDEN,

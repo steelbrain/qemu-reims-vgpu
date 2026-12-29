@@ -48,6 +48,7 @@
 #include "system/runstate.h"
 #include "system/system.h"
 #include "system/vcpu-gate.h"
+#include "guest-cpus.h"
 #include "host.h"
 #include "lines.h"
 #include "log-later.h"
@@ -855,6 +856,8 @@ static void write_boot(bool wider)
         .firmware = wider ? was.firmware : firmware_span(ram.mr, env->pc),
         .store_len = rs->store_len,
         .engine = rs->engine,
+        .cpu_numbers = guest_cpu_numbers(image, rs->monitor),
+        .midr = guest_cpu_midr(image, rs->monitor),
         /* Nothing says whether the platform lets the CPU wait by it. */
         .mwait_leaves = 1,
         .wide = wider ? MONITOR_WIDE : MONITOR_MAY_WIDEN,

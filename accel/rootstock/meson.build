@@ -1,4 +1,5 @@
 specific_ss.add(when: 'CONFIG_ROOTSTOCK', if_true: files(
+  'guest-cpus.c',
   'host.c',
   'log-later.c',
   'whole.c',
