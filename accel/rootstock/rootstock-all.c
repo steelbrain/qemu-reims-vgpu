@@ -3386,6 +3386,7 @@ static void park(void)
         cpu->accel->parked = false;
     }
     own_unpark();
+    rs->park_failed = 0;
     qatomic_set(&rs->park_over, false);
     rs->parks = rs->parks + 1 ?: 1;
     qatomic_set(&shared()->park, rs->parks);

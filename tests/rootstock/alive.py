@@ -10,6 +10,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,30 @@ def slow_machine():
     return machine
 
 
+def parks(machine):
+    """How often the first vCPU has parked, as it says in X0"""
+    text, _ = machine.do("human-monitor-command",
+                         **{"command-line": "info registers"})
+    return int(re.search(r"X00=(\w+)", text)[1], 16)
+
+
+def slow_once():
+    """Behind a good stop its registers are looked at again."""
+    machine = slow_machine()
+    machine.do("stop")
+    machine.do("cont")
+    assert machine.until("vCPU 1 is no longer slow", 20), "".join(machine.said)
+    _, took = machine.do("stop")
+    assert took < 1, took
+    was = parks(machine)
+    machine.do("cont")
+    now = parks(machine)
+    assert now > was, (was, now)
+    machine.do("quit")
+    machine.qemu.wait(5)
+    print("slow: once it is not, nobody sees old registers")
+
+
 def goes_on(path):
     """What was saved there does."""
     machine = Machine(SLOW, "-incoming", f"file:{path}")
@@ -166,6 +191,7 @@ def looked_at():
 def main():
     slow()
     looked_at()
+    slow_once()
     machine = Machine(HANG)
     machine.do("qmp_capabilities")
     assert machine.until("vCPU 1 hangs", 20), "".join(machine.said)
