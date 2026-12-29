@@ -3453,6 +3453,19 @@ static char *reims_graphics_snapshot_refusal_get(Object *obj, Error **errp)
     return g_strdup(why[0] ? why : rvg_status_message(status));
 }
 
+/*
+ * The `snapshot-channels` property's get: true, that a save of the VM may go
+ * over several channels (the migration capability `multifd`). A load of one in
+ * this QEMU ends where a channel does before its time (migration/multifd.c),
+ * and one in a QEMU without the property would wait for it for ever.
+ * reims-ctl, whose suspended VM comes back on the QEMU it ran on, reads it
+ * before it saves the VM.
+ */
+static bool reims_graphics_snapshot_channels_get(Object *obj, Error **errp)
+{
+    return true;
+}
+
 /* A migration, to a file among them, from its setup to its end or failure. */
 static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
                                          MigrationEvent *e, Error **errp)
@@ -3934,6 +3947,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_DOORBELLS,
                      PCI_BASE_ADDRESS_SPACE_MEMORY, &s->doorbells);
 
+    /*
+     * A save over several channels tells of a page of zeroes only that it is
+     * one, and a load leaves the page as it is here where it is the first to
+     * name it (multifd_recv_zero_page_process()). So what the library writes
+     * into the region as it makes the device, its info, the video caps and the
+     * rings' headers, is on pages that are never all zeroes while a guest runs.
+     */
     base = rvg_graphics_device_region(s->device, &size);
     memory_region_init_ram_ptr(&s->region, OBJECT(dev),
                                "reims-graphics-pci.region", size, base);
@@ -4094,6 +4114,8 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
                               reims_graphics_cursor_display_set, NULL, NULL);
     object_class_property_add_str(klass, "snapshot-refusal",
                                   reims_graphics_snapshot_refusal_get, NULL);
+    object_class_property_add_bool(klass, "snapshot-channels",
+                                   reims_graphics_snapshot_channels_get, NULL);
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_graphics_write_counts_set, NULL, NULL);
