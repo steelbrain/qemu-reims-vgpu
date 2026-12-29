@@ -209,6 +209,11 @@ python3 "$here/pages.py" "$dir/pages.so" "$dir" "$qemu" -M "$machine" \
     -accel rootstock,monitor="$dir/monitor.bin" \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
+# A vCPU that takes no interrupts and works is one that hangs.
+python3 "$here/alive.py" "$qemu" \
+    -M "$machine" -accel rootstock,monitor="$dir/monitor.bin",x-x0= \
+    -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
+
 # The guest's counter stands still while the host sleeps.
 ${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/slept.c" -o "$dir/slept.so" -ldl
 python3 "$here/sleep.py" "$dir/slept.so" "$dir/slept" "$qemu" -M "$machine" \

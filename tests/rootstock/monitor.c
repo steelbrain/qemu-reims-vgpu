@@ -11,6 +11,7 @@
  * With FILL it writes to the translation file until it is ended: slow.py.
  * With MISTAKE it calls for a read that there is none of, and with FOREIGN it
  * says that it can't run the guest: run.sh.
+ * With HANG two vCPUs take no interrupts any more: alive.py.
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
  * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places.
@@ -53,6 +54,7 @@ void *memcpy(void *to, const void *from, size_t n)
 #define FILL     6
 #define MISTAKE  7
 #define FOREIGN  8
+#define HANG     9
 #define STATE_LEN 5000
 
 struct frame { u64 rip, cs, flags, rsp, ss; };
@@ -74,6 +76,7 @@ static uint8_t *state;             /* STATE_LEN bytes */
 static volatile u64 parks;         /* that are over */
 static volatile u32 keeps;         /* the interrupts stay untaken */
 static u64 *test_table, test_pages, faults;
+static volatile u32 hangs;
 
 static inline u64 now(void)
 {
@@ -1292,6 +1295,28 @@ static void was_saved(void)
     }
 }
 
+static void __attribute__((noreturn, noinline)) hang(void)
+{
+    asm volatile("cli");
+    say("vCPU % hangs", self(), 0, 0);
+    asm volatile("0: jmp 0b");
+    __builtin_unreachable();
+}
+
+/* The monitor's own hangs too. One works, one sleeps, and this has a timer. */
+static void __attribute__((noreturn)) let_hang(void)
+{
+    u64 i;
+
+    __atomic_store_n(&hangs, 1, __ATOMIC_RELEASE);
+    for (i = 1; i < boot->cpus + boot->own_cpus; i++) {
+        wrmsr(0x830, i << 32 | PING);
+    }
+    for (i = 0;;) {
+        i = look_at_timer(i);
+    }
+}
+
 void start(MonitorBoot *b, u64 cpu)
 {
     u64 *starts;
@@ -1305,10 +1330,16 @@ void start(MonitorBoot *b, u64 cpu)
         __atomic_add_fetch(&ready, 1, __ATOMIC_ACQ_REL);
         /* One of the monitor's own takes interrupts, and nothing else. */
         while (cpu >= b->cpus) {
-            asm volatile("sti; hlt");
+            asm volatile("sti; hlt; cli");
+            if (hangs) {
+                hang();
+            }
         }
         for (;;) {
             asm volatile("cli");
+            if (hangs && cpu == 1) {
+                hang();
+            }
             if (cpu == 1 && arm_tables) {
                 look_at_counter();
             }
@@ -1386,6 +1417,9 @@ void start(MonitorBoot *b, u64 cpu)
     }
     if (boot->arm_x0 == SAVE) {
         to_be_saved();
+    }
+    if (boot->arm_x0 == HANG) {
+        let_hang();
     }
     if (boot->arm_x0 == PCI) {
         pci();

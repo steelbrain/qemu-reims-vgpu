@@ -252,6 +252,7 @@ struct RootstockState {
     bool refused;               /* as it can't run that system */
     QemuCond park_cond;
     uint32_t parks;             /* the last park's number; never 0 */
+    int64_t park_failed;        /* when a vCPU last was too late; ms, or 0 */
 
     SavedState *saved;          /* on its way out or in */
     bool loads;                 /* the machine is one that was saved */
@@ -3244,14 +3245,23 @@ static void park_one(CPUState *cpu, run_on_cpu_data data)
     }
     while (!cpu->accel->parked && !qatomic_read(&rs->park_over) &&
            !qatomic_read(&rs->ended)) {
+        /* A second kick sends no signal while this is set. */
+        qatomic_set_mb(&cpu->thread_kicked, false);
         if (run_until(cpu, &rs->park_over) < 0) {
             break;
         }
     }
+    /*
+     * What came meanwhile may have been for more than this. A vCPU that went
+     * back to the guest with it unseen could stay there for ever.
+     */
+    qatomic_set_mb(&cpu->thread_kicked, false);
+    qatomic_set(&cpu->exit_request, true);
     if (!cpu->accel->parked && !qatomic_read(&rs->ended)) {
         warn_report("rootstock: the monitor did not tell vCPU %d's ARM "
                     "registers in time. The x86 ones:", cpu->cpu_index);
         print_vcpu(cpu->accel, cpu->cpu_index);
+        rs->park_failed = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     }
     rs->parking--;
     qemu_cond_broadcast(&rs->park_cond);
@@ -3325,6 +3335,8 @@ static void copy_registers(CPUState *cpu, const MonitorRegisters *r)
 
 /* How long the monitor may take, in ms. It is asked between two instructions */
 #define PARK_TIME 2000
+/* Where a vCPU was too late nobody waits for it again so soon. */
+#define PARK_AGAIN 30000
 
 /*
  * Reads the registers of all vCPUs into QEMU's copies. What cannot be read
@@ -3590,6 +3602,7 @@ static void rootstock_synchronize_post_reset(CPUState *cpu)
             tell_ahead();
         }
         rs->ended = false;
+        rs->park_failed = 0;
         write_tables();
         write_boot();
         if (rs->store_fd >= 0) {
@@ -3629,8 +3642,15 @@ static void rootstock_synchronize_post_init(CPUState *cpu)
  */
 static void rootstock_synchronize_state(CPUState *cpu)
 {
-    /* A vCPU's own thread, in a device's work, cannot wait for the others. */
-    if (!current_cpu && !cpu->accel->parked) {
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    /*
+     * A vCPU's own thread, in a device's work, cannot wait for the others. And
+     * whoever asks for one vCPU after the other waits for one that hangs only
+     * once: the copies are then as they were read, or never were.
+     */
+    if (!current_cpu && !cpu->accel->parked &&
+        (!rs->park_failed || now - rs->park_failed > PARK_AGAIN)) {
         park();
     }
 }
