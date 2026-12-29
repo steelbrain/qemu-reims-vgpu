@@ -760,16 +760,29 @@ static void test_xhci_isoch_late_sia(void)
     xhci_test_end(&x);
 }
 
-/*
- * An isoch ring found empty is reported once (Ring Underrun for OUT), not at
- * each doorbell rung on it: macOS rings the doorbell again on the event, and
- * the two fed each other until the event ring filled. A TD run makes the next
- * empty ring a new condition, reported once again.
- */
-static void test_xhci_isoch_underrun_once(void)
+static void xhci_one_underrun(XHCITest *x)
 {
     uint32_t status, control;
-    uint64_t ring;
+
+    g_assert_true(xhci_next_event(x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_UNDERRUN);
+    g_assert_false(xhci_next_event(x, NULL, NULL));
+}
+
+/*
+ * An isoch endpoint whose ring has no TD at its next interval is reported
+ * (Ring Underrun for OUT) and leaves the schedule, which its doorbell puts it
+ * back in (xHCI 4.10.3.1): one event for a doorbell, or for all of an interval,
+ * and none without. macOS rings the doorbell of a ring that ran dry with its
+ * next TDs there but the first one's cycle bit, and sets that on the event.
+ * There was none where the empty ring had been reported before, and its sound
+ * stopped for good.
+ */
+static void test_xhci_isoch_underrun(void)
+{
+    uint32_t status, control;
+    uint64_t ring, data;
     XHCITest x;
     int i;
 
@@ -780,30 +793,40 @@ static void test_xhci_isoch_underrun_once(void)
     xhci_test_start(&x, "-audiodev none,id=snd0 "
                         "-device usb-audio,audiodev=snd0");
     ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+    data = xhci_alloc_page(&x);
 
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 2; i++) {
         xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
         qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+        xhci_one_underrun(&x);
+        qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
     }
-    g_assert_true(xhci_next_event(&x, &status, &control));
-    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
-    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_UNDERRUN);
-    g_assert_false(xhci_next_event(&x, NULL, NULL));
 
-    /* usb-audio stalls the TD: its streaming interface is not enabled */
-    xhci_write_trb(&x, ring, xhci_alloc_page(&x), 64,
-                   TRB_TYPE(TR_ISOCH) | TRB_TR_SIA | TRB_TR_IOC | TRB_C);
-    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
-    qtest_clock_step(x.qts, 8 * XHCI_MICROFRAME_NS);
-    g_assert_true(xhci_next_event(&x, &status, &control));
-    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
-    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_STALL_ERROR);
-    g_assert_true(xhci_next_event(&x, &status, &control));
-    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
-    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_UNDERRUN);
-
+    /* usb-audio stalls the TDs: its streaming interface is not enabled */
+    for (i = 0; i < 2; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data, 64, TRB_TYPE(TR_ISOCH) |
+                       TRB_TR_SIA | TRB_TR_IOC | (i ? TRB_C : 0));
+    }
     xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
     qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+    xhci_one_underrun(&x);
+    xhci_write_trb(&x, ring, data, 64, TRB_TYPE(TR_ISOCH) |
+                   TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    for (i = 0; i < 2; i++) {
+        while (!xhci_next_event(&x, &status, &control)) {
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS / 4);
+        }
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_STALL_ERROR);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+    }
+    qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+    xhci_one_underrun(&x);
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
     g_assert_false(xhci_next_event(&x, NULL, NULL));
     g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_USBSTS) &
                     (USBSTS_HCH | USBSTS_HCE), ==, 0);
@@ -4304,8 +4327,7 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
-    qtest_add_func("/xhci/pci/isoch/underrun-once",
-                   test_xhci_isoch_underrun_once);
+    qtest_add_func("/xhci/pci/isoch/underrun", test_xhci_isoch_underrun);
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
     qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);

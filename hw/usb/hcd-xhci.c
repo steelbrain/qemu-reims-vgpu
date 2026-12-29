@@ -311,9 +311,14 @@ struct XHCIEPContext {
     unsigned int interval;
     int64_t mfindex_last;
     QEMUTimer *kick_timer;
-    /* a Ring Underrun or Overrun event reports this empty ring already */
-    bool iso_empty_reported;
-    /* the ring has had a TD ready since the last one was scheduled */
+    /*
+     * In the controller's schedule (4.10.3.1): from a doorbell on until the
+     * ring was reported empty, which it is where it has no TD at the
+     * microframe iso_boundary, the next one that the endpoint is served at
+     */
+    bool iso_scheduled;
+    uint64_t iso_boundary;
+    /* the stream has gone on without a stop since the last TD */
     bool iso_unbroken;
 
     /*
@@ -1331,6 +1336,16 @@ static void xhci_stops_read(XHCIState *xhci)
     }
 }
 
+/* A doorbell puts an endpoint back in the schedule (4.10.3.1). */
+static void xhci_iso_schedule(XHCIEPContext *epctx)
+{
+    if (!epctx->iso_scheduled) {
+        epctx->iso_scheduled = true;
+        epctx->iso_boundary = ROUND_UP(xhci_mfindex_get(epctx->xhci) + 1,
+                                       epctx->interval);
+    }
+}
+
 static void xhci_ep_kick_timer(void *opaque)
 {
     XHCIEPContext *epctx = opaque;
@@ -1342,6 +1357,9 @@ static void xhci_ep_kick_timer(void *opaque)
      */
     if (epctx->state != EP_RUNNING && !xhci_doorbell_owed(epctx)) {
         return;
+    }
+    if (xhci_doorbell_owed(epctx)) {
+        xhci_iso_schedule(epctx);
     }
     xhci_forget_stop(epctx);
 
@@ -1391,7 +1409,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
     }
 
     epctx->interval = 1u << MIN((ctx[0] >> 16) & 0xffu, 18u);
-    epctx->iso_empty_reported = false;
+    epctx->iso_scheduled = false;
     epctx->iso_unbroken = false;
 }
 
@@ -1604,6 +1622,7 @@ static TRBCCode xhci_stop_ep(XHCIState *xhci, unsigned int slotid,
 
     xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, NULL, EP_STOPPED);
+    epctx->iso_scheduled = false;
     epctx->iso_unbroken = false;
 
     if (epctx->nr_pstreams) {
@@ -1709,7 +1728,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
         xhci_ring_init(xhci, &epctx->ring, dequeue & ~0xF);
         epctx->ring.ccs = dequeue & 1;
     }
-    epctx->iso_empty_reported = false;
+    epctx->iso_scheduled = false;
     epctx->iso_unbroken = false;
 
     xhci_forget_stop(epctx);
@@ -2133,6 +2152,7 @@ static void xhci_check_intr_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
         xfer->running_retry = 1;
     } else {
         epctx->mfindex_last = xfer->mfindex_kick;
+        epctx->iso_boundary = xfer->mfindex_kick + epctx->interval;
         timer_del(epctx->kick_timer);
         xfer->running_retry = 0;
     }
@@ -2239,6 +2259,9 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
         }
         xhci_forget_stop(epctx);
     }
+    if (doorbell) {
+        xhci_iso_schedule(epctx);
+    }
     xhci_kick_epctx(epctx, streamid);
 }
 
@@ -2247,6 +2270,39 @@ static bool xhci_slot_ok(XHCIState *xhci, int slotid)
     return (xhci->slots[slotid - 1].uport &&
             xhci->slots[slotid - 1].uport->dev &&
             xhci->slots[slotid - 1].uport->dev->attached);
+}
+
+/*
+ * An isochronous ring without a TD. Where it has none at the endpoint's next
+ * interval either, the endpoint is reported (Ring Underrun or Overrun) and
+ * leaves the schedule until its doorbell is rung, which has it reported again
+ * if the ring is still empty (4.10.3.1). macOS counts on that second event: it
+ * rings the doorbell of a ring that ran dry with its next TDs there, all but
+ * the first one's cycle bit, which it sets once the controller has reported
+ * the ring empty.
+ */
+static void xhci_iso_ring_empty(XHCIState *xhci, XHCIEPContext *epctx)
+{
+    uint64_t mfindex = xhci_mfindex_get(xhci);
+    XHCIEvent ev = { ER_TRANSFER };
+
+    if (!epctx->iso_scheduled) {
+        return;
+    }
+    /* mfindex goes back to 0 where the guest runs the controller again */
+    if (epctx->iso_boundary > mfindex &&
+        epctx->iso_boundary <= mfindex + epctx->interval) {
+        timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (epctx->iso_boundary - mfindex) * MFINDEX_NS);
+        return;
+    }
+    epctx->iso_scheduled = false;
+    epctx->iso_unbroken = false;
+    ev.ccode  = epctx->type == ET_ISO_IN ? CC_RING_OVERRUN : CC_RING_UNDERRUN;
+    ev.slotid = epctx->slotid;
+    ev.epid   = epctx->epid;
+    ev.ptr    = epctx->ring.dequeue;
+    xhci_event(xhci, &ev, xhci->slots[epctx->slotid - 1].intr);
 }
 
 static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
@@ -2330,23 +2386,8 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     while (1) {
         length = xhci_ring_chain_length(xhci, ring);
         if (length <= 0) {
-            epctx->iso_unbroken = false;
-            /*
-             * 4.10.3.1: an isochronous ring found empty is reported once,
-             * when it runs out of TDs, and not again until TDs were queued
-             * and ran out. A doorbell rung on a ring already reported empty
-             * reports nothing: the guest may ring it in answer to the event.
-             */
-            if ((epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) &&
-                !epctx->iso_empty_reported) {
-                XHCIEvent ev = { ER_TRANSFER };
-                ev.ccode  = epctx->type == ET_ISO_IN ?
-                    CC_RING_OVERRUN : CC_RING_UNDERRUN;
-                ev.slotid = epctx->slotid;
-                ev.epid   = epctx->epid;
-                ev.ptr    = epctx->ring.dequeue;
-                xhci_event(xhci, &ev, xhci->slots[epctx->slotid-1].intr);
-                epctx->iso_empty_reported = true;
+            if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
+                xhci_iso_ring_empty(xhci, epctx);
             }
             break;
         }
@@ -2354,7 +2395,6 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         if (xfer == NULL) {
             break;
         }
-        epctx->iso_empty_reported = false;
 
         for (i = 0; i < length; i++) {
             TRBType type;
@@ -4049,6 +4089,7 @@ static int usb_xhci_post_load(void *opaque, int version_id)
             xhci_init_epctx(epctx, pctx, ep_ctx);
             epctx->state = state;
             if (state == EP_RUNNING) {
+                epctx->iso_scheduled = true;
                 /* kick endpoint after vmload is finished */
                 timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
             } else if (state == EP_STOPPED && (owed & (1u << epid))) {
