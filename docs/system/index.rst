@@ -41,6 +41,7 @@ or Hypervisor.Framework.
    igvm
    nitro
    whpx
+   rootstock
    vm-templating
    sriov
    qemu-colo

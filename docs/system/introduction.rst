@@ -44,6 +44,9 @@ Tiny Code Generator (TCG) capable of emulating many CPUs.
   * - NetBSD Virtual Machine Monitor (nvmm)
     - NetBSD
     - x86
+  * - Rootstock (:doc:`rootstock`)
+    - Linux
+    - x86, for Arm guests
   * - Tiny Code Generator (tcg)
     - Linux, other POSIX, Windows, MacOS
     - Arm, x86, Loongarch64, MIPS, PPC, s390x, Sparc64

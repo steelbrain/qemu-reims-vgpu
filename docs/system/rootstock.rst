@@ -1,0 +1,73 @@
+Rootstock
+=========
+
+Rootstock runs arm64 guests on x86-64 Linux hosts. KVM runs a virtual machine
+whose one program is Rootstock's *monitor*. The monitor translates the guest's
+code to x86-64, and is the guest's MMU, interrupt controller, timers and PSCI.
+QEMU keeps the machine and its devices. The machines are ``virt`` and
+``vmapple``.
+
+Building
+--------
+
+The accelerator is off unless ``configure`` is told otherwise::
+
+  configure --target-list=aarch64-softmmu --enable-rootstock
+
+That build takes no more libraries than one without it, and no Rust. Of
+Rootstock's repository it has one file, ``accel/rootstock/monitor_abi.h``, a C
+header that is copied here and is ``GPL-2.0-or-later OR LGPL-3.0-or-later``. No
+code of the monitor is linked into QEMU.
+
+The monitor is a file of its own, ``rootstock.bin``, which QEMU reads as it
+starts. It is built from Rootstock's repository, with Rust. QEMU looks for it
+beside its firmware, or takes the one that ``monitor=`` names.
+
+The host
+--------
+
+It needs KVM, a CPU with virtualization, AVX2, AES, FMA, BMI2 and SMAP, and Linux
+has to keep time by the CPU's time-stamp counter. This says in one sentence
+whether that is so::
+
+  qemu-system-aarch64 -machine none -accel rootstock,check=on
+
+It ends with 0 if the host can run it, with 1 if it cannot, and with 2 if that
+cannot be told. A CPU that nobody has tried gets a test of a second. With a
+version of macOS in place of ``on``, as in ``check=27.3``, it ends with 2 too if
+nobody has tried that one.
+``check=abi`` only compares the monitor's file with this QEMU, and needs no KVM.
+
+A guest
+-------
+
+::
+
+  qemu-system-aarch64 -M virt -accel rootstock -smp 4 -m 1G -nographic \
+    -kernel Image -append console=ttyAMA0
+
+The monitor has 47 bits of address for the guest, so a Linux kernel for 48 does
+not start. The CPU is the monitor's own: ``-cpu`` changes nothing.
+
+The monitor's memory is not the guest's. It takes up to half of what the host has
+beside the guest's RAM, at least 1 GiB and at most 4 GiB, as it needs it.
+
+Translated code is kept in a file from one start to the next. ``store=`` names
+it, and :doc:`the option -accel <invocation>` tells where it is without. It may
+be deleted while the machine is off: it is made anew.
+
+A machine can be saved and loaded. A state goes on only with the monitor's file
+and the QEMU that saved it, and only while the files of its disks are as they
+were. TCG cannot load a state of Rootstock's, nor Rootstock one of TCG's.
+
+Versions
+--------
+
+QEMU and the monitor share memory whose layout has a version,
+``MONITOR_VERSION``. QEMU ends as it starts if the two are not the same::
+
+  the monitor 'rootstock.bin' speaks version 7 of the interface, and this QEMU version 8: take both from the same time
+
+or if there is no monitor::
+
+  the monitor 'rootstock.bin' was not found
