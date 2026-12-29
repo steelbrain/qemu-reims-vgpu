@@ -2652,6 +2652,27 @@ static void print_vcpu(const AccelCPUState *a, unsigned int index)
 
 static const MonitorRegisters *registers(unsigned int index);
 
+/* This vCPU has shown its registers as it is asked to now. */
+static bool parks_now(unsigned int index)
+{
+    uint32_t park = qatomic_read(&shared()->park);
+    const MonitorRegisters *r = registers(index);
+
+    return park && (!r || r->parked == park);
+}
+
+/*
+ * On its own thread, with the lock that whoever lets the vCPUs go on holds. It
+ * may have been let go on between its look at `park` and its `parked`: nobody
+ * would wake it then.
+ */
+static void forget_late(AccelCPUState *a, unsigned int index)
+{
+    if (a->parked && !parks_now(index)) {
+        a->parked = false;
+    }
+}
+
 /* The monitor's `out` to MONITOR_PORT: 0 to go on, -1 to stop the machine. */
 static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
 {
@@ -2678,16 +2699,13 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         return -1;
     case MONITOR_CALL_READY:
         return 0;
-    case MONITOR_CALL_PARKED: {
-        uint32_t park = qatomic_read(&shared()->park);
-
+    case MONITOR_CALL_PARKED:
         /* One that is late for the last park goes on, and calls again. */
-        if (!park || (registers(index) && registers(index)->parked != park)) {
+        if (!parks_now(index)) {
             return 0;
         }
         a->parked = true;
         return EXCP_INTERRUPT;
-    }
     case MONITOR_CALL_SAVE:
         /* KVM takes this one where there is a file. */
         return 0;
@@ -3020,6 +3038,7 @@ static int run_until(CPUState *cpu, const bool *leave)
 
     cpu_exec_end(cpu);
     bql_lock();
+    forget_late(cpu->accel, cpu->cpu_index);
     if (ret < 0) {
         print_vcpu(cpu->accel, cpu->cpu_index);
         vm_stop(RUN_STATE_INTERNAL_ERROR);
@@ -3098,6 +3117,7 @@ static void *own_thread(void *arg)
             qemu_system_vmstop_request(RUN_STATE_INTERNAL_ERROR);
         }
         qemu_mutex_lock(&own->lock);
+        forget_late(&own->a, own->index);
         own->inside = false;
         qatomic_set(&own->a.run->immediate_exit, 0);
         if (ret < 0) {
