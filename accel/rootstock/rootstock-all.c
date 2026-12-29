@@ -2007,13 +2007,27 @@ static bool first_write_waits(void)
  * meanwhile, as nothing of theirs is moved. The advice is for this block alone:
  * in what isn't taken a vCPU's first write would look for a large page, for up
  * to 0.1 s.
+ *
+ * One write takes it, which changes nothing, and not MADV_POPULATE_WRITE: that
+ * holds the lock of the whole process's memory while the kernel looks for a
+ * large page. If another thread wants to map something then, it waits, and all
+ * who only want to read wait behind it, KVM among them as it looks for a page
+ * that a vCPU wants. A first write needs only the lock of its own mapping, from
+ * Linux 6.4 on.
+ *
+ * Without a large page the write leaves one small page there, not all of them.
  */
 static bool take_block(unsigned int i)
 {
+    const unsigned int pages = 2 * MiB / qemu_real_host_page_size();
+    unsigned char there[2 * MiB / (4 * KiB)];
     uint8_t *at = rs->low + i * 2 * MiB;
 
-    return qemu_madvise(at, 2 * MiB, QEMU_MADV_HUGEPAGE) == 0 &&
-           qemu_madvise(at, 2 * MiB, QEMU_MADV_POPULATE_WRITE) == 0;
+    if (qemu_madvise(at, 2 * MiB, QEMU_MADV_HUGEPAGE) < 0) {
+        return false;
+    }
+    qatomic_cmpxchg(at, 0, 0);
+    return mincore(at, 2 * MiB, there) == 0 && there[pages - 1] & 1;
 }
 
 /*
@@ -2072,14 +2086,14 @@ static BlockState look_at_block(unsigned int i, BlockState state)
         }
         return state;
     }
-    if (state == BLOCK_USED || state == BLOCK_REFUSED ||
-        mincore(at, 2 * MiB, there) < 0) {
+    if (state == BLOCK_USED || mincore(at, 2 * MiB, there) < 0) {
         return state;
     }
     for (unsigned int page = 0; page < pages; page++) {
         n += there[page] & 1;
     }
-    return n >= pages / 2 ? BLOCK_USED : n ? BLOCK_BEGUN : BLOCK_EMPTY;
+    return n >= pages / 2 ? BLOCK_USED : state == BLOCK_REFUSED ? state :
+           n ? BLOCK_BEGUN : BLOCK_EMPTY;
 }
 
 /*
