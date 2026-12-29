@@ -123,6 +123,7 @@
 #define EP_TYPE_INTR_IN         7
 
 #define EP_STATE_MASK           0x7
+#define EP_STATE_RUNNING        1
 #define EP_STATE_STOPPED        3
 
 #define XHCI_RING_TRBS          256
@@ -1617,6 +1618,100 @@ static void xhci_save_and_load(XHCITest *x, const char *usb_device)
     qtest_quit(x->qts);
     x->qts = to;
     x->bus->qts = to;
+}
+
+/*
+ * A doorbell that the guest rings after Stop Endpoint has ended, but before it
+ * has read that, leaves the endpoint stopped until a while after it read it,
+ * and for good where a command for the endpoint comes first. macOS rings one
+ * where it is late to read its events, and gives up on the controller if it
+ * finds the endpoint running. No TD is lost, one that never reads the event
+ * gets its endpoint back too, also where the machine is saved and loaded in
+ * between, and a doorbell rung after the event was read restarts the endpoint
+ * at once.
+ */
+static void test_xhci_stopped_ep_doorbell(void)
+{
+    enum { READ, COMMAND, NEVER_READ, SAVED, READ_SAVED, READ_FIRST, CASES };
+    uint32_t status, control;
+    unsigned int i, n = 0;
+    uint64_t ring;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-kbd");
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 8);
+    for (i = 0; i < CASES; i++) {
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        qtest_clock_step(x.qts, MS);
+        g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_RUNNING);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        xhci_post_command(&x, TRB_TYPE(CR_STOP_ENDPOINT) | (3 << 16) |
+                          (x.slot << 24));
+        if (i == READ_FIRST) {
+            g_assert_true(xhci_next_event(&x, NULL, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+        }
+        g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_STOPPED);
+        xhci_write_trb(&x, ring + 16 * n, xhci_alloc_page(&x), 8,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        if (i != READ_FIRST) {
+            g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_STOPPED);
+            qtest_clock_step(x.qts, 90 * MS);
+            g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_STOPPED);
+        }
+        if (i == SAVED) {
+            xhci_save_and_load(&x, "-device usb-kbd");
+        }
+        if (i != NEVER_READ && i != READ_FIRST) {
+            g_assert_true(xhci_next_event(&x, NULL, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+            if (i == READ_SAVED) {
+                xhci_save_and_load(&x, "-device usb-kbd");
+            }
+            qtest_clock_step(x.qts, 90 * MS);
+            g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_STOPPED);
+        }
+        if (i == COMMAND) {
+            xhci_command(&x, (ring + 16 * n) | 1,
+                         TRB_TYPE(CR_SET_TR_DEQUEUE) | (3 << 16) |
+                         (x.slot << 24));
+            qtest_clock_step(x.qts, 2000 * MS);
+            g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_STOPPED);
+            xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        } else if (i != READ_FIRST) {
+            qtest_clock_step(x.qts, i == NEVER_READ ? 1000 * MS : 20 * MS);
+        }
+        g_assert_cmpuint(xhci_ep_state(&x, 3), ==, EP_STATE_RUNNING);
+        if (i == NEVER_READ) {
+            g_assert_true(xhci_next_event(&x, NULL, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+        }
+
+        qtest_qmp_assert_success(x.qts, "{'execute': 'send-key', 'arguments': "
+                                 "{'keys': [{'type': 'qcode', 'data': 'a'}],"
+                                 " 'hold-time': 1}}");
+        qtest_clock_step(x.qts, 16 * XHCI_MICROFRAME_NS);
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        n++;
+        /* the key going up */
+        qtest_clock_step(x.qts, 50 * MS);
+        xhci_write_trb(&x, ring + 16 * n++, xhci_alloc_page(&x), 8,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        qtest_clock_step(x.qts, 16 * XHCI_MICROFRAME_NS);
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    }
+
+    xhci_test_end(&x);
 }
 
 static uint64_t vmapple_tablet_reads(XHCITest *x, uint64_t data)
@@ -4133,6 +4228,8 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);
     qtest_add_func("/xhci/pci/stopped-ep-wakeup",
                    test_xhci_stopped_ep_wakeup);
+    qtest_add_func("/xhci/pci/stopped-ep-doorbell",
+                   test_xhci_stopped_ep_doorbell);
     qtest_add_func("/xhci/pci/bei", test_xhci_bei);
     qtest_add_func("/xhci/pci/short-packet", test_xhci_short_packet);
     qtest_add_func("/xhci/pci/imod", test_xhci_imod);

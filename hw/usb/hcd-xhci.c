@@ -52,6 +52,10 @@
 #define MFINDEX_NS      125000LL
 #define MFINDEX_WRAP_NS (0x4000 * MFINDEX_NS)
 
+/* see xhci_owe_doorbell() */
+#define STOP_SEEN_NS    (100 * 1000 * 1000LL)
+#define STOP_UNREAD_NS  (1000 * 1000 * 1000LL)
+
 #define LEN_CAP         0x40
 #define LEN_OPER        (0x400 + 0x10 * XHCI_MAXPORTS)
 #define LEN_RUNTIME     ((XHCI_MAXINTRS + 1) * 0x20)
@@ -303,6 +307,12 @@ struct XHCIEPContext {
     QEMUTimer *kick_timer;
     /* a Ring Underrun or Overrun event reports this empty ring already */
     bool iso_empty_reported;
+
+    /*
+     * The place of the last Stop Endpoint's completion among the events of
+     * interrupter 0, or 0 for none since the endpoint's last other command
+     */
+    uint64_t stop_event;
 };
 
 typedef struct XHCIEvRingSeg {
@@ -752,6 +762,7 @@ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
         xhci_die(xhci);
     }
 
+    intr->er_posted++;
     intr->er_ep_idx++;
     if (intr->er_ep_idx >= intr->er_size) {
         intr->er_ep_idx = 0;
@@ -1229,15 +1240,102 @@ static void xhci_set_ep_state(XHCIState *xhci, XHCIEPContext *epctx,
     epctx->state = state;
 }
 
+/* The guest has seen the last Stop Endpoint end, or gave another command. */
+static void xhci_forget_stop(XHCIEPContext *epctx)
+{
+    epctx->stop_event = 0;
+    epctx->xhci->slots[epctx->slotid - 1].doorbells_owed &=
+        ~(1u << epctx->epid);
+}
+
+static bool xhci_doorbell_owed(XHCIEPContext *epctx)
+{
+    return epctx->xhci->slots[epctx->slotid - 1].doorbells_owed &
+           (1u << epctx->epid);
+}
+
+/* Whether the guest's dequeue pointer has passed the endpoint's stop. */
+static bool xhci_stop_read(XHCIEPContext *epctx)
+{
+    XHCIInterrupter *intr = &epctx->xhci->intr[0];
+    dma_addr_t erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
+    unsigned int unread;
+
+    if (!epctx->stop_event || erdp < intr->er_start ||
+        erdp >= intr->er_start + TRB_SIZE * intr->er_size) {
+        return true;
+    }
+    unread = (intr->er_ep_idx + intr->er_size -
+              (erdp - intr->er_start) / TRB_SIZE) % intr->er_size;
+    return intr->er_posted >= epctx->stop_event + unread;
+}
+
+/*
+ * A doorbell rung after a Stop Endpoint has ended restarts the endpoint
+ * (4.6.9), but a guest that hasn't read yet that it ended rang it for before
+ * the stop. macOS did so where it was late to read its events, as it stopped
+ * the output of a sound interface: probably for a Ring Underrun that it had
+ * just read from another event ring. Then it reads the stop's completion,
+ * finds the endpoint running in its context, and gives up on the whole
+ * controller, with every device on it.
+ *
+ * So the endpoint stays stopped, as its context may say for a while after a
+ * doorbell (4.8.3), and the doorbell is owed. A command for the endpoint
+ * drops it. macOS gave one after each of 379 stops, Configure Endpoint or Set
+ * TR Dequeue Pointer. A guest that wants the endpoint to go on may ring the
+ * doorbell while it handles the completion, before it moves its dequeue
+ * pointer, and give no command.
+ *
+ * macOS reads the context after it moved the dequeue pointer, so the doorbell
+ * is carried out STOP_SEEN_NS after that. On hosts with too much to do, 376 of
+ * those commands came sooner. Where the pointer never moves, the
+ * doorbell is carried out STOP_UNREAD_NS after it was rung; the guests on those
+ * hosts took 72 ms at most to read the completion.
+ */
+static void xhci_owe_doorbell(XHCIEPContext *epctx)
+{
+    if (!xhci_doorbell_owed(epctx)) {
+        trace_usb_xhci_ep_owe_doorbell(epctx->slotid, epctx->epid);
+        epctx->xhci->slots[epctx->slotid - 1].doorbells_owed |=
+            1u << epctx->epid;
+        timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  STOP_UNREAD_NS);
+    }
+}
+
+/* The guest moved the dequeue pointer of interrupter 0's event ring. */
+static void xhci_stops_read(XHCIState *xhci)
+{
+    int64_t due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + STOP_SEEN_NS;
+    unsigned int i;
+
+    for (i = 0; i < xhci->numslots; i++) {
+        uint32_t owed = xhci->slots[i].doorbells_owed;
+
+        while (owed) {
+            XHCIEPContext *epctx = xhci->slots[i].eps[ctz32(owed) - 1];
+
+            if (xhci_stop_read(epctx)) {
+                timer_mod_anticipate(epctx->kick_timer, due);
+            }
+            owed &= owed - 1;
+        }
+    }
+}
+
 static void xhci_ep_kick_timer(void *opaque)
 {
     XHCIEPContext *epctx = opaque;
     MemReentrancyGuard *guard = &epctx->xhci->parent.mem_reentrancy_guard;
 
-    /* a timer armed before a Stop Endpoint restarts nothing (4.6.9) */
-    if (epctx->state != EP_RUNNING) {
+    /*
+     * a timer armed before a Stop Endpoint restarts nothing (4.6.9), but a
+     * doorbell that was owed since does
+     */
+    if (epctx->state != EP_RUNNING && !xhci_doorbell_owed(epctx)) {
         return;
     }
+    xhci_forget_stop(epctx);
 
     assert(!guard->engaged_in_io);
     guard->engaged_in_io = true;
@@ -1459,6 +1557,7 @@ static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
         xhci_set_ep_state(xhci, epctx, NULL, EP_DISABLED);
     }
 
+    xhci_forget_stop(epctx);
     timer_free(epctx->kick_timer);
     g_free(epctx);
     slot->eps[epid-1] = NULL;
@@ -1494,6 +1593,7 @@ static TRBCCode xhci_stop_ep(XHCIState *xhci, unsigned int slotid,
 
     epctx = slot->eps[epid-1];
 
+    xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, NULL, EP_STOPPED);
 
     if (epctx->nr_pstreams) {
@@ -1543,6 +1643,7 @@ static TRBCCode xhci_reset_ep(XHCIState *xhci, unsigned int slotid,
         return CC_USB_TRANSACTION_ERROR;
     }
 
+    xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, NULL, EP_STOPPED);
 
     if (epctx->nr_pstreams) {
@@ -1600,6 +1701,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
     }
     epctx->iso_empty_reported = false;
 
+    xhci_forget_stop(epctx);
     xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
 
     return CC_SUCCESS;
@@ -2102,6 +2204,14 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
     }
     if (epctx->kick_active) {
         return;
+    }
+    if (epctx->state == EP_STOPPED) {
+        /* a doorbell of an endpoint with streams is one stream's */
+        if (!epctx->nr_pstreams && !xhci_stop_read(epctx)) {
+            xhci_owe_doorbell(epctx);
+            return;
+        }
+        xhci_forget_stop(epctx);
     }
     xhci_kick_epctx(epctx, streamid);
 }
@@ -2788,6 +2898,11 @@ static void xhci_process_commands(XHCIState *xhci)
                 unsigned int epid = (trb.control >> TRB_CR_EPID_SHIFT)
                     & TRB_CR_EPID_MASK;
                 event.ccode = xhci_stop_ep(xhci, slotid, epid);
+                if (event.ccode == CC_SUCCESS) {
+                    /* the completion is the next event, posted below */
+                    xhci->slots[slotid - 1].eps[epid - 1]->stop_event =
+                        xhci->intr[0].er_posted + 1;
+                }
             }
             break;
         case CR_RESET_ENDPOINT:
@@ -3423,6 +3538,9 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
                 intr->ipe = false;
             }
         }
+        if (v == 0) {
+            xhci_stops_read(xhci);
+        }
         if (val & ERDP_EHB) {
             xhci_intr_raise(xhci, v);
         }
@@ -3857,6 +3975,10 @@ static int usb_xhci_post_load(void *opaque, int version_id)
     uint32_t slot_ctx[4];
     uint32_t ep_ctx[5];
     int slotid, epid, state;
+    uint32_t owed;
+
+    /* a stop before now is read once the guest has read all there is */
+    xhci->intr[0].er_posted = 1;
 
     qatomic_set(&xhci->mfwrap_posted, -MFINDEX_WRAP_NS);
     qatomic_store_release(&xhci->mfwrap_due,
@@ -3865,6 +3987,8 @@ static int usb_xhci_post_load(void *opaque, int version_id)
 
     for (slotid = 1; slotid <= xhci->numslots; slotid++) {
         slot = &xhci->slots[slotid-1];
+        owed = slot->doorbells_owed;
+        slot->doorbells_owed = 0;
         if (!slot->addressed) {
             continue;
         }
@@ -3895,9 +4019,13 @@ static int usb_xhci_post_load(void *opaque, int version_id)
             if (state == EP_RUNNING) {
                 /* kick endpoint after vmload is finished */
                 timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            } else if (state == EP_STOPPED && (owed & (1u << epid))) {
+                epctx->stop_event = 1;
+                xhci_owe_doorbell(epctx);
             }
         }
     }
+    xhci_stops_read(xhci);
     return 0;
 }
 
@@ -3920,9 +4048,31 @@ static const VMStateDescription vmstate_xhci_port = {
     }
 };
 
+static bool xhci_slot_doorbells_needed(void *opaque)
+{
+    XHCISlot *slot = opaque;
+
+    return slot->doorbells_owed;
+}
+
+static const VMStateDescription vmstate_xhci_slot_doorbells = {
+    .name = "xhci-slot/doorbells-owed",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xhci_slot_doorbells_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(doorbells_owed, XHCISlot),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_xhci_slot = {
     .name = "xhci-slot",
     .version_id = 1,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xhci_slot_doorbells,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(enabled,   XHCISlot),
         VMSTATE_BOOL(addressed, XHCISlot),

@@ -137,6 +137,8 @@ typedef struct XHCISlot {
     dma_addr_t ctx;
     USBPort *uport;
     XHCIEPContext *eps[31];
+    /* bit epid: that endpoint's doorbell is owed (xhci_owe_doorbell) */
+    uint32_t doorbells_owed;
 } XHCISlot;
 
 typedef struct XHCIEvent {
@@ -176,6 +178,8 @@ typedef struct XHCIInterrupter {
     unsigned int ev_buffer_put;
     unsigned int ev_buffer_get;
 
+    /* events written; not migrated */
+    uint64_t er_posted;
 } XHCIInterrupter;
 
 typedef struct XHCIState {
