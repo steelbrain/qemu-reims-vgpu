@@ -1,8 +1,8 @@
 /*
- * WHPX's fast path for aligned 32-bit MMIO stores
- * (target/i386/whpx/whpx-mmio.h): its decoder of a MOV store and its check
- * of the store's address, which whpx-all.c builds with on Windows alone,
- * held on any host.
+ * WHPX's short paths for aligned 32-bit MMIO stores and loads
+ * (target/i386/whpx/whpx-mmio.h): their decoder of a MOV, their check of its
+ * address and what a load gets, which whpx-all.c builds with on Windows
+ * alone, held on any host.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -16,7 +16,7 @@ typedef struct DecodeCase {
     unsigned int available;
     unsigned int exit_len;
     bool decodes;
-    WhpxMovStore32 want;
+    WhpxMov32 want;
 } DecodeCase;
 
 #define RAX 0
@@ -138,7 +138,39 @@ static const DecodeCase stores[] = {
       { .len = 2, .reg = RAX, .has_base = true, .base_reg = RDI } },
 };
 
-/* What the fast path leaves to the emulator: every other instruction. */
+/*
+ * The loads it takes: MOV r32, r/m32 (0x8b), its memory operand as a
+ * store's.
+ */
+static const DecodeCase loads[] = {
+    { "mov eax, [rdi]", { 0x8b, 0x07 }, 2, 2, true,
+      { .len = 2, .reg = RAX, .has_base = true, .base_reg = RDI } },
+    /* The base is the destination too. */
+    { "mov edi, [rdi+0x10]", { 0x8b, 0x7f, 0x10 }, 3, 3, true,
+      { .len = 3, .reg = RDI, .has_base = true, .base_reg = RDI,
+        .disp = 0x10 } },
+    { "mov ecx, [rdi-0x80000000]", { 0x8b, 0x8f, 0x00, 0x00, 0x00, 0x80 },
+      6, 6, true,
+      { .len = 6, .reg = RCX, .has_base = true, .base_reg = RDI,
+        .disp = INT32_MIN } },
+    { "mov r15d, [r12+8]", { 0x45, 0x8b, 0x7c, 0x24, 0x08 }, 5, 5, true,
+      { .len = 5, .reg = R15, .has_base = true, .base_reg = R12,
+        .disp = 8 } },
+    { "mov eax, [r13+r9*4+0x10]", { 0x43, 0x8b, 0x44, 0x8d, 0x10 }, 5, 5,
+      true,
+      { .len = 5, .reg = RAX, .has_base = true, .base_reg = R13,
+        .has_index = true, .index_reg = R9, .scale = 4, .disp = 0x10 } },
+    { "mov eax, [rip+0x12345678]", { 0x8b, 0x05, 0x78, 0x56, 0x34, 0x12 },
+      6, 6, true,
+      { .len = 6, .reg = RAX, .rip_relative = true, .disp = 0x12345678 } },
+    { "mov eax, [0xfffffffffee00000]",
+      { 0x8b, 0x04, 0x25, 0x00, 0x00, 0xe0, 0xfe }, 7, 7, true,
+      { .len = 7, .reg = RAX, .disp = (int32_t)0xfee00000 } },
+    { "mov eax, [rdi]; nop; nop", { 0x8b, 0x07, 0x90, 0x90 }, 4, 0, true,
+      { .len = 2, .reg = RAX, .has_base = true, .base_reg = RDI } },
+};
+
+/* What they leave to the emulator: every other instruction. */
 static const DecodeCase refused[] = {
     /* 64-bit stores (REX.W), register destinations, C7 with reg 1. */
     { "mov [rdi], rax", { 0x48, 0x89, 0x07 }, 3, 3 },
@@ -147,16 +179,27 @@ static const DecodeCase refused[] = {
     { "mov eax, eax", { 0x89, 0xc0 }, 2, 2 },
     { "mov eax, 1", { 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00 }, 6, 6 },
     { "c7 /1", { 0xc7, 0x4f, 0x08, 0x01, 0x00, 0x00, 0x00 }, 7, 7 },
-    /* Other opcodes: loads, other widths, vector stores. */
+    /* The same of loads. */
+    { "mov rax, [rdi]", { 0x48, 0x8b, 0x07 }, 3, 3 },
+    { "mov eax, eax (8b)", { 0x8b, 0xc0 }, 2, 2 },
+    /* Other opcodes: other widths, extending loads, vector stores, tests. */
     { "mov byte [rdi], al", { 0x88, 0x07 }, 2, 2 },
     { "mov byte [rdi], 1", { 0xc6, 0x07, 0x01 }, 3, 3 },
-    { "mov eax, [rdi]", { 0x8b, 0x07 }, 2, 2 },
+    { "mov al, [rdi]", { 0x8a, 0x07 }, 2, 2 },
+    { "movzx eax, byte [rdi]", { 0x0f, 0xb6, 0x07 }, 3, 3 },
+    { "movsxd rax, [rdi]", { 0x48, 0x63, 0x07 }, 3, 3 },
+    { "mov eax, [abs64]",
+      { 0xa1, 0x00, 0x00, 0xe0, 0xfe, 0x00, 0x00, 0x00, 0x00 }, 9, 9 },
+    { "test [rdi], eax", { 0x85, 0x07 }, 2, 2 },
+    { "or eax, [rdi]", { 0x0b, 0x07 }, 2, 2 },
     { "movups [rdi], xmm0", { 0x0f, 0x11, 0x07 }, 3, 3 },
     { "movnti [rdi], eax", { 0x0f, 0xc3, 0x07 }, 3, 3 },
     /* Any legacy prefix: operand and address size, a segment, lock, rep. */
     { "mov word [rdi], ax", { 0x66, 0x89, 0x07 }, 3, 3 },
     { "mov [edi], eax", { 0x67, 0x89, 0x07 }, 3, 3 },
     { "mov gs:[rdi], eax", { 0x65, 0x89, 0x07 }, 3, 3 },
+    { "mov ax, [rdi]", { 0x66, 0x8b, 0x07 }, 3, 3 },
+    { "mov eax, gs:[rdi]", { 0x65, 0x8b, 0x07 }, 3, 3 },
     { "mov fs:[rdi], eax", { 0x64, 0x89, 0x07 }, 3, 3 },
     { "lock prefix", { 0xf0, 0x89, 0x07 }, 3, 3 },
     { "rep prefix", { 0xf3, 0x89, 0x07 }, 3, 3 },
@@ -171,6 +214,7 @@ static const DecodeCase refused[] = {
     { "no disp8", { 0x89, 0x47 }, 2, 0 },
     { "short disp32", { 0x89, 0x87, 0x00, 0x01, 0x00 }, 5, 0 },
     { "short rip disp32", { 0x89, 0x05, 0x00, 0x00, 0x00 }, 5, 0 },
+    { "load, short disp32", { 0x8b, 0x87, 0x00, 0x01, 0x00 }, 5, 0 },
     { "short imm32", { 0xc7, 0x07, 0x78, 0x56, 0x34 }, 5, 0 },
     { "short imm32 after disp8", { 0xc7, 0x47, 0x08, 0x01, 0x00, 0x00 }, 6, 0 },
     /* More bytes than an instruction has. */
@@ -178,13 +222,14 @@ static const DecodeCase refused[] = {
     /* An exit length other than the decoded one. */
     { "exit length 3 for 2", { 0x89, 0x07, 0x90 }, 3, 3 },
     { "exit length 2 for 3", { 0x89, 0x47, 0x10 }, 3, 2 },
+    { "load, exit length 3 for 2", { 0x8b, 0x07, 0x90 }, 3, 3 },
     { "exit length 6 for 10",
       { 0xc7, 0x05, 0x10, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00 }, 10, 6 },
 };
 
-static void check_store(const DecodeCase *c, const WhpxMovStore32 *got)
+static void check_mov(const DecodeCase *c, const WhpxMov32 *got)
 {
-    const WhpxMovStore32 *want = &c->want;
+    const WhpxMov32 *want = &c->want;
 
     g_assert_cmpuint(got->len, ==, want->len);
     g_assert_cmpint(got->immediate, ==, want->immediate);
@@ -206,61 +251,89 @@ static void check_store(const DecodeCase *c, const WhpxMovStore32 *got)
     g_assert_cmpint(got->disp, ==, want->disp);
 }
 
-static void test_decode_stores(void)
+/* Each decodes as what it is, a load or a store, and never as the other. */
+static void check_decodes(const DecodeCase *cases, size_t n, bool load)
 {
-    for (size_t i = 0; i < ARRAY_SIZE(stores); i++) {
-        const DecodeCase *c = &stores[i];
-        WhpxMovStore32 got;
+    for (size_t i = 0; i < n; i++) {
+        const DecodeCase *c = &cases[i];
+        WhpxMov32 got;
 
         g_test_message("%s", c->insn);
-        g_assert_true(whpx_decode_mov_store32(c->bytes, c->available,
-                                              c->exit_len, &got));
-        check_store(c, &got);
+        g_assert_false(whpx_decode_mov32(c->bytes, c->available, c->exit_len,
+                                         !load, &got));
+        g_assert_true(whpx_decode_mov32(c->bytes, c->available, c->exit_len,
+                                        load, &got));
+        check_mov(c, &got);
     }
+}
+
+static void test_decode_stores(void)
+{
+    check_decodes(stores, ARRAY_SIZE(stores), false);
+}
+
+static void test_decode_loads(void)
+{
+    check_decodes(loads, ARRAY_SIZE(loads), true);
 }
 
 static void test_decode_refused(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(refused); i++) {
         const DecodeCase *c = &refused[i];
-        WhpxMovStore32 got;
+        WhpxMov32 got;
 
         g_test_message("%s", c->insn);
-        g_assert_false(whpx_decode_mov_store32(c->bytes, c->available,
-                                               c->exit_len, &got));
+        g_assert_false(whpx_decode_mov32(c->bytes, c->available, c->exit_len,
+                                         false, &got));
+        g_assert_false(whpx_decode_mov32(c->bytes, c->available, c->exit_len,
+                                         true, &got));
     }
 }
 
+/* A device's error keeps its data, as the emulator's read does. */
+static void test_read_value(void)
+{
+    g_assert_cmphex(whpx_mmio_read32_value(MEMTX_OK, 0x12345678), ==,
+                    0x12345678);
+    g_assert_cmphex(whpx_mmio_read32_value(MEMTX_ERROR, 0x12345678), ==,
+                    0x12345678);
+    g_assert_cmphex(whpx_mmio_read32_value(MEMTX_DECODE_ERROR, 0), ==,
+                    0xffffffff);
+    g_assert_cmphex(whpx_mmio_read32_value(MEMTX_ACCESS_ERROR, 0x12345678),
+                    ==, 0);
+}
+
 /*
- * The store's effective address: the base, plus the index times the scale,
+ * The effective address: the base, plus the index times the scale,
  * plus the sign-extended displacement, in 64 bits; RIP-relative from the
  * next instruction's RIP.
  */
 static void test_effective_address(void)
 {
-    WhpxMovStore32 store = { .len = 3, .has_base = true, .scale = 1,
+    WhpxMov32 store = { .len = 3, .has_base = true, .scale = 1,
                              .disp = -0x10 };
 
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0, 0x1000, 0), ==, 0xff0);
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0, 0x1000, 0), ==, 0xff0);
     store.disp = -0x20;
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0, 0x10, 0), ==,
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0, 0x10, 0), ==,
                      0xfffffffffffffff0ULL);
 
-    store = (WhpxMovStore32) { .len = 5, .has_base = true, .has_index = true,
+    store = (WhpxMov32) { .len = 5, .has_base = true, .has_index = true,
                                .scale = 8, .disp = 4 };
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0, 0x1000, 3), ==, 0x101c);
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0, 0x1000, 3), ==, 0x101c);
 
-    store = (WhpxMovStore32) { .len = 6, .rip_relative = true, .scale = 1,
+    store = (WhpxMov32) { .len = 6, .rip_relative = true, .scale = 1,
                                .disp = 0x10 };
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0xfffff80000001000ULL, 0, 0),
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0xfffff80000001000ULL, 0, 0),
                      ==, 0xfffff80000001016ULL);
     store.disp = -0x100;
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0x1000, 0, 0), ==, 0xf06);
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0x1000, 0, 0), ==, 0xf06);
 
     /* A disp32 alone, which the caller passes no base or index for. */
-    store = (WhpxMovStore32) { .len = 11, .scale = 1,
+    store = (WhpxMov32) { .len = 11, .scale = 1,
                                .disp = (int32_t)0xfee00000 };
-    g_assert_cmpuint(whpx_mov_store32_ea(&store, 0x1000, 0, 0), ==,
+    g_assert_cmpuint(whpx_mov32_ea(&store, 0x1000, 0, 0), ==,
                      0xfffffffffee00000ULL);
 }
 
@@ -273,26 +346,26 @@ static void test_address_valid(void)
 {
     const uint64_t gva = 0xffffff8012341010ULL;
 
-    g_assert_true(whpx_mmio_write32_address_valid(0xfebf1010, gva, gva));
+    g_assert_true(whpx_mmio32_address_valid(0xfebf1010, gva, gva));
     /* The last dword of a page. */
-    g_assert_true(whpx_mmio_write32_address_valid(0xfebf1ffc,
+    g_assert_true(whpx_mmio32_address_valid(0xfebf1ffc,
                                                   0xffffff8012341ffcULL,
                                                   0xffffff8012341ffcULL));
     /* Not the exit's address: a segment base, or bytes of another insn. */
-    g_assert_false(whpx_mmio_write32_address_valid(0xfebf1010, gva, gva + 4));
-    g_assert_false(whpx_mmio_write32_address_valid(0xfebf1010, gva,
+    g_assert_false(whpx_mmio32_address_valid(0xfebf1010, gva, gva + 4));
+    g_assert_false(whpx_mmio32_address_valid(0xfebf1010, gva,
                                                    gva + 0x1000));
     /* Unaligned, and so for 0xffd to 0xfff across the page's end. */
     for (unsigned int off = 1; off < 4; off++) {
-        g_assert_false(whpx_mmio_write32_address_valid(0xfebf1010 + off,
+        g_assert_false(whpx_mmio32_address_valid(0xfebf1010 + off,
                                                        gva + off, gva + off));
-        g_assert_false(whpx_mmio_write32_address_valid(
+        g_assert_false(whpx_mmio32_address_valid(
             0xfebf1ffc + off, 0xffffff8012341ffcULL + off,
             0xffffff8012341ffcULL + off));
     }
     /* The guest physical address elsewhere in its page. */
-    g_assert_false(whpx_mmio_write32_address_valid(0xfebf1020, gva, gva));
-    g_assert_false(whpx_mmio_write32_address_valid(0xfebf1014, gva, gva));
+    g_assert_false(whpx_mmio32_address_valid(0xfebf1020, gva, gva));
+    g_assert_false(whpx_mmio32_address_valid(0xfebf1014, gva, gva));
 }
 
 /*
@@ -320,29 +393,31 @@ static void test_doorbell_store(void)
     static const uint8_t mov[] = { 0x89, 0x47, 0x10 };
     static const uint8_t mov_across[] = { 0x89, 0x47, 0x0e };
     const uint64_t rdi = 0xffffff8012340ff0ULL;
-    WhpxMovStore32 store;
+    WhpxMov32 store;
     uint64_t ea;
 
-    g_assert_true(whpx_decode_mov_store32(mov, sizeof(mov), sizeof(mov),
-                                          &store));
-    ea = whpx_mov_store32_ea(&store, 0x1000, rdi, 0);
+    g_assert_true(whpx_decode_mov32(mov, sizeof(mov), sizeof(mov), false,
+                                    &store));
+    ea = whpx_mov32_ea(&store, 0x1000, rdi, 0);
     g_assert_cmpuint(ea, ==, 0xffffff8012341000ULL);
-    g_assert_true(whpx_mmio_write32_address_valid(0xfebf1000, ea, ea));
+    g_assert_true(whpx_mmio32_address_valid(0xfebf1000, ea, ea));
 
-    g_assert_true(whpx_decode_mov_store32(mov_across, sizeof(mov_across),
-                                          sizeof(mov_across), &store));
-    ea = whpx_mov_store32_ea(&store, 0x1000, rdi, 0);
+    g_assert_true(whpx_decode_mov32(mov_across, sizeof(mov_across),
+                                    sizeof(mov_across), false, &store));
+    ea = whpx_mov32_ea(&store, 0x1000, rdi, 0);
     g_assert_cmpuint(ea, ==, 0xffffff8012340ffeULL);
-    g_assert_false(whpx_mmio_write32_address_valid(0xfebf0ffe, ea, ea));
+    g_assert_false(whpx_mmio32_address_valid(0xfebf0ffe, ea, ea));
 }
 
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/whpx-mmio/decode/stores", test_decode_stores);
+    g_test_add_func("/whpx-mmio/decode/loads", test_decode_loads);
     g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
     g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
     g_test_add_func("/whpx-mmio/address-valid", test_address_valid);
+    g_test_add_func("/whpx-mmio/read-value", test_read_value);
     g_test_add_func("/whpx-mmio/rflags", test_rflags);
     g_test_add_func("/whpx-mmio/doorbell-store", test_doorbell_store);
     return g_test_run();

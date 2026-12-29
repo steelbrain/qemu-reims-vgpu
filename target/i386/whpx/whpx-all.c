@@ -1251,56 +1251,78 @@ static int emulate_msr_instruction(CPUState *cpu,
     return 0;
 }
 
-/* Returns 1 if the original emulator must handle the exit. */
-static int whpx_try_mmio_write32(CPUState *cpu,
-                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+/*
+ * Whether an exit is of a plain 32-bit MOV to memory (@write) or from it that
+ * the short paths below take: @mov is then the MOV, and @source the value it
+ * stores.
+ */
+static bool whpx_decode_mmio32(CPUState *cpu,
+                               const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
+                               bool write, WhpxMov32 *mov, uint32_t *source)
 {
     const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
     const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
-    WhpxMovStore32 store;
 
     /* Require an unmapped GPA and a corresponding valid linear address. */
-    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
+    if (mem->AccessInfo.AccessType !=
+        (write ? WHvMemoryAccessWrite : WHvMemoryAccessRead) ||
         !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
         !vp->ExecutionState.EferLma || !vp->Cs.Long ||
         vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
         vp->ExecutionState.InterruptionPending ||
         !whpx_mmio32_rflags_valid(vp->Rflags) || cpu_single_stepping(cpu) ||
         cpu->vcpu_dirty ||
-        !whpx_decode_mov_store32(mem->InstructionBytes,
-                                 mem->InstructionByteCount,
-                                 vp->InstructionLength, &store)) {
-        return 1;
+        !whpx_decode_mov32(mem->InstructionBytes, mem->InstructionByteCount,
+                           vp->InstructionLength, !write, mov)) {
+        return false;
     }
 
     WHV_REGISTER_NAME names[3];
     WHV_REGISTER_VALUE values[3];
     unsigned int reg_count = 0;
 
-    if (!store.immediate) {
-        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
+    if (write && !mov->immediate) {
+        names[reg_count++] = whpx_register_names_for_vmexit[mov->reg];
     }
     unsigned int base_slot = reg_count;
-    if (store.has_base) {
-        names[reg_count++] = whpx_register_names_for_vmexit[store.base_reg];
+    if (mov->has_base) {
+        names[reg_count++] = whpx_register_names_for_vmexit[mov->base_reg];
     }
     unsigned int index_slot = reg_count;
-    if (store.has_index) {
-        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
+    if (mov->has_index) {
+        names[reg_count++] = whpx_register_names_for_vmexit[mov->index_reg];
     }
     if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
         whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
+        return false;
+    }
+
+    uint64_t ea = whpx_mov32_ea(
+        mov, vp->Rip, mov->has_base ? values[base_slot].Reg64 : 0,
+        mov->has_index ? values[index_slot].Reg64 : 0);
+    if (!whpx_mmio32_address_valid(mem->Gpa, mem->Gva, ea)) {
+        return false;
+    }
+
+    if (write) {
+        *source = mov->immediate ? mov->value : (uint32_t)values[0].Reg64;
+    }
+    return true;
+}
+
+/* Returns 1 if the original emulator must handle the exit. */
+static int whpx_try_mmio_write32(CPUState *cpu,
+                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+{
+    const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
+    const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+    WhpxMov32 store;
+    uint32_t value;
+
+    if (!whpx_decode_mmio32(cpu, exit_ctx, true, &store, &value)) {
         return 1;
     }
 
-    uint64_t ea = whpx_mov_store32_ea(
-        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
-        store.has_index ? values[index_slot].Reg64 : 0);
-    if (!whpx_mmio_write32_address_valid(mem->Gpa, mem->Gva, ea)) {
-        return 1;
-    }
-
-    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
     /* Once dispatched, the write must never be replayed by the emulator. */
     const uint32_t data = cpu_to_le32(value);
     MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
@@ -1341,6 +1363,55 @@ static int whpx_try_mmio_write32(CPUState *cpu,
     return 0;
 }
 
+/*
+ * Returns 1 if the original emulator must handle the exit. The read itself is
+ * the emulator's, address_space_read(), which takes the BQL for a region that
+ * needs it; what this path saves is the emulator's transfer of all of the
+ * vCPU's registers, both ways, and its walk of the guest's page tables.
+ */
+static int whpx_try_mmio_read32(CPUState *cpu,
+                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+{
+    const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
+    const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+    WhpxMov32 load;
+
+    if (!whpx_decode_mmio32(cpu, exit_ctx, false, &load, NULL)) {
+        return 1;
+    }
+
+    /* Once dispatched, the read must never be replayed by the emulator. */
+    uint32_t data = 0;
+    MemTxResult result = address_space_read(&address_space_memory, mem->Gpa,
+                                            MEMTXATTRS_UNSPECIFIED, &data,
+                                            sizeof(data));
+
+    /* A 32-bit load clears the register's upper half. */
+    WHV_REGISTER_VALUE done[3] = {
+        { .Reg64 = whpx_mmio_read32_value(result, le32_to_cpu(data)) },
+        { .Reg64 = vp->Rip + load.len },
+        { .Reg64 = whpx_mmio32_rflags_done(vp->Rflags) },
+    };
+    if (cpu->vcpu_dirty) {
+        X86_CPU(cpu)->env.regs[load.reg] = done[0].Reg64;
+        X86_CPU(cpu)->env.eip = done[1].Reg64;
+        X86_CPU(cpu)->env.eflags = done[2].Reg64;
+        return 0;
+    }
+
+    const WHV_REGISTER_NAME names[3] = {
+        whpx_register_names_for_vmexit[load.reg], WHvX64RegisterRip,
+        WHvX64RegisterRflags,
+    };
+    HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, names, 3, done);
+    if (FAILED(hr)) {
+        error_report("WHPX: Failed to finish an MMIO read, hr=%08lx", hr);
+        return -1;
+    }
+    return 0;
+}
+
 static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
                            bool allow_fast_path)
 {
@@ -1348,7 +1419,9 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
     int ret;
 
     if (allow_fast_path) {
-        ret = whpx_try_mmio_write32(cpu, exit_ctx);
+        ret = ctx->AccessInfo.AccessType == WHvMemoryAccessWrite ?
+            whpx_try_mmio_write32(cpu, exit_ctx) :
+            whpx_try_mmio_read32(cpu, exit_ctx);
         if (ret <= 0) {
             return ret;
         }

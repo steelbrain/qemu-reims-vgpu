@@ -5,8 +5,13 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "exec/memattrs.h"
 
-typedef struct WhpxMovStore32 {
+/*
+ * A 32-bit MOV between memory and a register, or of an immediate to memory:
+ * reg is a load's destination or a store's source.
+ */
+typedef struct WhpxMov32 {
     unsigned int len;
     unsigned int reg;
     uint32_t value;
@@ -18,23 +23,35 @@ typedef struct WhpxMovStore32 {
     unsigned int scale;
     bool rip_relative;
     int32_t disp;
-} WhpxMovStore32;
+} WhpxMov32;
 
-static inline uint64_t whpx_mov_store32_ea(const WhpxMovStore32 *store,
-                                          uint64_t rip, uint64_t base,
-                                          uint64_t index)
+static inline uint64_t whpx_mov32_ea(const WhpxMov32 *mov, uint64_t rip,
+                                     uint64_t base, uint64_t index)
 {
-    if (store->rip_relative) {
-        base = rip + store->len;
+    if (mov->rip_relative) {
+        base = rip + mov->len;
     }
-    return base + index * store->scale + store->disp;
+    return base + index * mov->scale + mov->disp;
 }
 
-static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
-                                                   uint64_t ea)
+static inline bool whpx_mmio32_address_valid(uint64_t gpa, uint64_t gva,
+                                             uint64_t ea)
 {
     return ea == gva && (ea & 3) == 0 && (ea & 0xfff) <= 0xffc &&
            (gpa & 0xfff) == (ea & 0xfff);
+}
+
+/*
+ * What a read's load gets, as from the emulator: all ones where nothing is at
+ * the address, and 0 where the read is denied.
+ */
+static inline uint32_t whpx_mmio_read32_value(MemTxResult result,
+                                              uint32_t data)
+{
+    if (result == MEMTX_DECODE_ERROR) {
+        return UINT32_MAX;
+    }
+    return result == MEMTX_ACCESS_ERROR ? 0 : data;
 }
 
 /*
@@ -65,10 +82,11 @@ static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
-                                           unsigned int available,
-                                           unsigned int exit_len,
-                                           WhpxMovStore32 *store)
+/* A load (0x8b) where @load is set, and else a store (0x89 or 0xc7 /0). */
+static inline bool whpx_decode_mov32(const uint8_t *bytes,
+                                     unsigned int available,
+                                     unsigned int exit_len, bool load,
+                                     WhpxMov32 *mov)
 {
     unsigned int len = 0;
     uint8_t rex = 0;
@@ -84,7 +102,7 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
     }
 
     uint8_t opcode = bytes[len++];
-    if (opcode != 0x89 && opcode != 0xc7) {
+    if (load ? opcode != 0x8b : opcode != 0x89 && opcode != 0xc7) {
         return false;
     }
     uint8_t modrm = bytes[len++];
@@ -122,7 +140,7 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
         return false;
     }
 
-    *store = (WhpxMovStore32) {
+    *mov = (WhpxMov32) {
         .len = len,
         .reg = reg + ((rex & 4) ? 8 : 0),
         .immediate = immediate,
@@ -134,12 +152,12 @@ static inline bool whpx_decode_mov_store32(const uint8_t *bytes,
         .rip_relative = !has_sib && !has_base,
     };
     if (disp_size == 4) {
-        store->disp = (int32_t)whpx_mov_read_le32(disp);
+        mov->disp = (int32_t)whpx_mov_read_le32(disp);
     } else if (disp_size == 1) {
-        store->disp = (int8_t)*disp;
+        mov->disp = (int8_t)*disp;
     }
     if (immediate) {
-        store->value = whpx_mov_read_le32(bytes + len - 4);
+        mov->value = whpx_mov_read_le32(bytes + len - 4);
     }
     return true;
 }
