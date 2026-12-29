@@ -5,6 +5,9 @@
  */
 
 #include "qemu/osdep.h"
+/* Windows has it as an empty word, and the monitor as a register. */
+#undef far
+
 #include "qapi/error.h"
 #include "host.h"
 #include "monitor_abi.h"

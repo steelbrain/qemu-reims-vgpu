@@ -935,8 +935,11 @@ if get_option('nitro').allowed() and host_os == 'linux'
   accelerators += 'CONFIG_NITRO'
 endif
 
-if get_option('rootstock').allowed() and host_os == 'linux' and cpu == 'x86_64'
-  accelerators += 'CONFIG_ROOTSTOCK'
+if get_option('rootstock').allowed() and cpu == 'x86_64'
+  if host_os == 'linux' or (host_os == 'windows' and
+      cc.has_header('winhvplatform.h', required: get_option('rootstock')))
+    accelerators += 'CONFIG_ROOTSTOCK'
+  endif
 endif
 
 nvmm = not_found

@@ -55,6 +55,7 @@ static void *print_lines(void *arg)
     return NULL;
 }
 
+#ifndef _WIN32
 /*
  * QEMU has crashed. What it last said tells most, so the thread, which nothing
  * has stopped yet, gets time to print it. Where the crash was amid the lock,
@@ -89,6 +90,13 @@ static void catch_crashes(void)
         }
     }
 }
+
+#else
+static void catch_crashes(void)
+{
+    /* Windows ends a program without a signal. */
+}
+#endif
 
 static void start(void)
 {

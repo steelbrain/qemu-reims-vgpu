@@ -19,9 +19,18 @@
 #include "qemu/atomic.h"
 #include "qemu/bitops.h"
 #include "qemu/thread.h"
-#include <cpuid.h>
-#include <sched.h>
+#include "qemu/cpuid.h"
 #include "whole.h"
+#ifdef _WIN32
+#include "cpus-windows.h"
+#else
+#include <sched.h>
+
+static int cpus_online(void)
+{
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+#endif
 
 /*
  * Goes up with every change by which whole_check() may find what it didn't
@@ -61,7 +70,7 @@ static int kinds_of_cores(Kind *kinds, bool *all_cores)
         kinds[0].cpus = all;
         return 1;
     }
-    if (CPU_COUNT(&all) < sysconf(_SC_NPROCESSORS_ONLN)) {
+    if (CPU_COUNT(&all) < cpus_online()) {
         *all_cores = false;
     }
     for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
@@ -92,6 +101,7 @@ static int kinds_of_cores(Kind *kinds, bool *all_cores)
     return MAX(n, 1);
 }
 
+#ifndef _WIN32
 /* Where the unit test may have other caches than this CPU's */
 #ifndef CPU_DIRECTORY
 #define CPU_DIRECTORY "/sys/devices/system/cpu"
@@ -124,6 +134,7 @@ static bool same_l3(int cpu, cpu_set_t *cpus)
     }
     return CPU_ISSET(cpu, cpus);
 }
+#endif
 
 /*
  * One L3 cache's CPUs, and all others. False: this process may use only one's.
@@ -150,7 +161,7 @@ static bool two_l3(Kind *two, bool *all_cores)
     if (CPU_COUNT(&two[1].cpus)) {
         return true;
     }
-    if (CPU_COUNT(&l3) < sysconf(_SC_NPROCESSORS_ONLN)) {
+    if (CPU_COUNT(&l3) < cpus_online()) {
         *all_cores = false;
     }
     return false;

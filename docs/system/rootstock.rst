@@ -1,7 +1,7 @@
 Rootstock
 =========
 
-Rootstock runs arm64 guests on x86-64 Linux hosts. KVM runs a virtual machine
+Rootstock runs arm64 guests on x86-64 hosts. KVM runs a virtual machine
 whose one program is Rootstock's *monitor*. The monitor translates the guest's
 code to x86-64, and is the guest's MMU, interrupt controller, timers and PSCI.
 QEMU keeps the machine and its devices. The machines are ``virt`` and
@@ -40,6 +40,21 @@ With a version of macOS in place of ``on``, as in ``check=27.3``, it ends with 2
 too if nobody has tried that one. macOS 14, 15, 26 and 27 have been tried, 14
 and 15 on AMD's Zen 4 and not on Intel yet.
 ``check=abi`` only compares the monitor's file with this QEMU, and needs no KVM.
+
+On Windows
+----------
+
+The Windows Hypervisor Platform is in KVM's place there. It is a feature of
+Windows that has to be on. QEMU is built in MSYS2, with the same option of
+``configure``, and the monitor is the same file.
+
+What differs: ``store=`` names the translation file, and without it there is
+none, so that each start translates anew. The file needs a disk with NTFS. That
+a CPU has passed its test stands in ``rootstock\cpus`` in the user's local
+application data. The monitor's memory is asked for once, at the start: where
+Windows has less, the monitor does with less, down to 1 GiB. A machine can't be
+saved, and its clock goes on while it is paused. All this has run on one PC, with
+an Intel Core of the 8th generation.
 
 A guest
 -------
