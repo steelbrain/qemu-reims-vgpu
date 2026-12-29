@@ -4041,6 +4041,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
     whpx->tsc_deadline_refused = whpx_tsc_deadline_refused(&processor_features);
 
     whpx_memory_init(&features);
+    /*
+     * The guest's clocks go on over a hold. macOS's kernel has 32 s here for
+     * what it panics at after 0.5 s on a real Mac, as CPUID shows a hypervisor.
+     */
+    vcpu_gate_set_limit(VCPU_GATE_WAIT_LONG_MS);
     whpx_init_emu();
 
     as->gdbstub.sstep_flags = SSTEP_ENABLE;
