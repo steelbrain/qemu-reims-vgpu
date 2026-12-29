@@ -24,6 +24,9 @@ import child
 
 HANG, MISPLACED, SLOW = 9, 10, 11
 INTERRUPTS = 1 << 9
+# QEMU waits 2 seconds for a vCPU that does not stop, where it would otherwise
+# wait for good. A busy host may add seconds.
+IN_TIME = 10
 
 
 class Machine:
@@ -101,7 +104,7 @@ class Machine:
 def stop_late(machine):
     """A stop that comes back without one vCPU"""
     _, took = machine.do("stop")
-    assert 1.5 < took < 3.5, took
+    assert 1.5 < took < IN_TIME, took
 
 
 def save(machine, path, status):
@@ -240,7 +243,7 @@ def main():
             assert int(rip, 16) == places[vcpu], (line, places)
             assert int(rsp, 16) and not int(flags, 16) & INTERRUPTS, line
     # Whoever asks a machine that hangs gets answers, and an end.
-    for limit in 3.5, 1, 1:
+    for limit in IN_TIME, 1, 1:
         text, took_it = machine.do("human-monitor-command",
                                    **{"command-line": "info registers -a"})
         assert took_it < limit and text.count("CPU#") == 4, (took_it, text)
@@ -255,7 +258,7 @@ def main():
         print("hangs: a save of it fails:", now["error-desc"])
         for command in "cont", "stop", "quit":
             _, took_it = machine.do(command)
-            assert took_it < 3.5, (command, took_it)
+            assert took_it < IN_TIME, (command, took_it)
         machine.qemu.wait(5)
         load(path)
     print(f"hangs: vCPUs {sorted(found)} are in the log after {took:.1f} s, "

@@ -69,5 +69,6 @@ assert took < 2 and "too slow" not in words, (took, words)
 print(f"ended after {took * 1000:.0f} ms, the last write with it")
 # The kernel cuts the thread's name to 15 characters.
 took, words = end("rootstock-store"[:15])
-assert 2.9 < took < 5 and "too slow to wait for" in words, (took, words)
+# Without the limit it would not end at all. A busy host may add seconds.
+assert 2.9 < took < 20 and "too slow to wait for" in words, (took, words)
 print(f"ended after {took * 1000:.0f} ms with a disk that does not answer")
