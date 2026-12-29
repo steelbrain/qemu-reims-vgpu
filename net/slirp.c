@@ -41,6 +41,7 @@
 #include "qemu/sockets.h"
 #include <libslirp.h>
 #include "chardev/char-fe.h"
+#include "system/rootstock.h"
 #include "system/system.h"
 #include "qemu/cutils.h"
 #include "qapi/error.h"
@@ -51,6 +52,7 @@
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "slirp-hold.h"
+#include "block/thread-pool.h"
 
 static int get_str_sep(char *buf, int buf_size, const char **pp, int sep)
 {
@@ -90,6 +92,29 @@ struct GuestFwd {
     Slirp *slirp;
 };
 
+/*
+ * libslirp finds the host's name servers in this file. It looks whether the
+ * file has changed with a packet to the guest's name server, at most once a
+ * second, and holds the main lock meanwhile. Where the host has dropped the
+ * file from its memory and its disk is busy, that takes up to seconds, in
+ * which no device of the guest's is served. Under Rootstock all vCPUs that
+ * reach for a device wait then. So there a thread looks first, and only the
+ * packets to the name server wait for it.
+ */
+#define RESOLV_CONF "/etc/resolv.conf"
+/* Less than libslirp's second: it finds the file as we have left it. */
+#define SLIRP_LOOKED_MS 500
+/* A network loses packets too, and the guest asks again. */
+#define SLIRP_WAIT_MAX 64
+
+typedef struct SlirpLook {
+    Slirp *slirp;               /* NULL once it is gone */
+    GQueue packets;             /* those that wait for the look */
+    bool looking;
+    bool looked;
+    int64_t at;                 /* when it last ended, in ms */
+} SlirpLook;
+
 typedef struct SlirpState {
     NetClientState nc;
     QTAILQ_ENTRY(SlirpState) entry;
@@ -101,6 +126,8 @@ typedef struct SlirpState {
 #endif
     GSList *fwd;
     SlirpHold hold;
+    struct in6_addr dns6;
+    SlirpLook *look;            /* under Rootstock alone */
 } SlirpState;
 
 static struct slirp_config_str *slirp_configs;
@@ -130,10 +157,95 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
     return qemu_send_packet(&s->nc, pkt, pkt_len);
 }
 
+/* On the main loop, once slirp_look has ended */
+static void slirp_looked(void *opaque, int ret)
+{
+    SlirpLook *look = opaque;
+    GBytes *packet;
+
+    look->looking = false;
+    look->looked = true;
+    look->at = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    while (look->slirp && (packet = g_queue_pop_head(&look->packets))) {
+        size_t size;
+        const uint8_t *buf = g_bytes_get_data(packet, &size);
+
+        slirp_input(look->slirp, buf, size);
+        g_bytes_unref(packet);
+    }
+    if (!look->slirp) {
+        g_free(look);
+    }
+}
+
+/* Has the host read what libslirp is to read, on a thread without a lock. */
+static int slirp_look(void *opaque)
+{
+    char buf[4096];
+    int fd = qemu_open(RESOLV_CONF, O_RDONLY, NULL);
+
+    if (fd >= 0) {
+        while (read(fd, buf, sizeof(buf)) > 0) {
+            /* libslirp reads it for itself. */
+        }
+        qemu_close(fd);
+    }
+    return 0;
+}
+
+/* Whether the frame @p of the guest's is for its name server. */
+static bool slirp_to_dns(const SlirpState *s, const uint8_t *p, size_t len)
+{
+    if (len >= 34 && lduw_be_p(p + 12) == ETH_P_IP) {
+        return ldl_be_p(p + 30) == s->hold.dns;
+    }
+    if (len >= 54 && lduw_be_p(p + 12) == ETH_P_IPV6) {
+        return !memcmp(p + 38, &s->dns6, sizeof(s->dns6));
+    }
+    return false;
+}
+
+/* Whether the frame waits for a look at the file, which this may begin. */
+static bool slirp_waits(SlirpState *s, const uint8_t *buf, size_t size)
+{
+    SlirpLook *look = s->look;
+
+    if (!look || !slirp_to_dns(s, buf, size)) {
+        return false;
+    }
+    if (!look->looking) {
+        if (look->looked && qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - look->at <
+                            SLIRP_LOOKED_MS) {
+            return false;
+        }
+        look->looking = true;
+        thread_pool_submit_aio(slirp_look, NULL, slirp_looked, look);
+    }
+    if (g_queue_get_length(&look->packets) < SLIRP_WAIT_MAX) {
+        g_queue_push_tail(&look->packets, g_bytes_new(buf, size));
+    }
+    return true;
+}
+
+static void slirp_end_look(SlirpLook *look)
+{
+    if (!look) {
+        return;
+    }
+    g_queue_clear_full(&look->packets, (GDestroyNotify)g_bytes_unref);
+    look->slirp = NULL;
+    if (!look->looking) {
+        g_free(look);
+    }
+}
+
 static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t size)
 {
     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
 
+    if (slirp_waits(s, buf, size)) {
+        return size;
+    }
     slirp_input(s->slirp, buf, size);
 
     return size;
@@ -160,6 +272,7 @@ static void net_slirp_cleanup(NetClientState *nc)
     g_slist_free_full(s->fwd, slirp_free_fwd);
     main_loop_poll_remove_notifier(&s->poll_notifier);
     unregister_savevm(NULL, "slirp", s->slirp);
+    slirp_end_look(s->look);
     slirp_cleanup(s->slirp);
     if (s->exit_notifier.notify) {
         qemu_remove_exit_notifier(&s->exit_notifier);
@@ -665,7 +778,12 @@ static int net_slirp_init(NetClientState *peer, const char *model,
     s->hold.mask = ntohl(mask.s_addr);
     s->hold.net = ntohl(net.s_addr) & s->hold.mask;
     s->hold.dns = ntohl(dns.s_addr);
+    s->dns6 = ip6_dns;
     s->slirp = slirp_new(&cfg, &slirp_cb, s);
+    if (rootstock_enabled()) {
+        s->look = g_new0(SlirpLook, 1);
+        s->look->slirp = s->slirp;
+    }
     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
 
     /*
