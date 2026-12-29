@@ -428,14 +428,24 @@ void store_reads(uint32_t place, uint32_t count)
 {
     uint64_t at = qatomic_load_acquire(&store.memory.shared->reads_at);
     const MonitorItem all = { .at = at, .len = MONITOR_ITEMS * sizeof(all) };
-    MonitorItem *items;
+    MonitorItem *items, used;
 
-    if (!store.size || at % 8 || !monitors_words(&all)) {
+    if (!store.size || at % 8 || !monitors_own(&all)) {
         store_broken("place of reads", at);
         return;
     }
     if (!count || count > MONITOR_ITEMS || place > MONITOR_ITEMS - count) {
         store_broken("call for reads", (uint64_t)count << 16 | place);
+        return;
+    }
+    /*
+     * The monitor has written these, so there is memory for them. For the rest
+     * of the array there may be none yet, and none to be had.
+     */
+    used.at = at + place * sizeof(used);
+    used.len = count * sizeof(used);
+    if (!monitors_words(&used)) {
+        store_broken("place of reads", used.at);
         return;
     }
     items = (MonitorItem *)(store.memory.low + at) + place;
