@@ -59,9 +59,10 @@ Translated code is kept in a file from one start to the next. ``store=`` names
 it, and :doc:`the option -accel <invocation>` tells where it is without. It may
 be deleted while the machine is off: it is made anew.
 
-A machine can be saved and loaded. A state goes on only with the monitor's file
-and the QEMU that saved it, and only while the files of its disks are as they
-were. TCG cannot load a state of Rootstock's, nor Rootstock one of TCG's.
+A machine can be saved and loaded. A state goes on with the QEMU and the
+monitor's file that saved it, while the files of its disks are as they were. Of
+others it may be refused as it is loaded, before anything has changed. TCG cannot
+load a state of Rootstock's, nor Rootstock one of TCG's.
 
 Versions
 --------
