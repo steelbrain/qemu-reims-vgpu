@@ -51,7 +51,17 @@
 #include "trace.h"
 #include "qom/object.h"
 
-#define VMAPPLE_TABLET_QUEUE_LENGTH 16
+/*
+ * What a guest that stands still for some seconds has to read then.  Moves
+ * join, so a click takes three places however far the pointer goes: the press,
+ * the drag and the release.  Steps of the wheel join between two changes of
+ * the buttons, and take a move, the steps and the report that returns the
+ * scroll fields to 0.  A guest that reads once a millisecond has read the
+ * whole queue in half a second.
+ */
+#define VMAPPLE_TABLET_QUEUE_LENGTH 512
+/* The queue's length before, and the reports each saved machine has */
+#define VMAPPLE_TABLET_QUEUE_SAVED 16
 
 /* macOS scrolls 10 pixels a line of the smooth scrolling fields. */
 #define VMAPPLE_TABLET_LINE_PIXELS 10
@@ -74,6 +84,10 @@ enum {
 };
 
 #define VMAPPLE_TABLET_REPORT_SIZE 20
+
+/* In a report's phases: the way of a gesture (bits 2 to 4), and of momentum */
+#define VMAPPLE_TABLET_GESTURE_CHANGED 3
+#define VMAPPLE_TABLET_MOMENTUM_CHANGED 2
 
 typedef struct VMAppleTabletReport {
     uint8_t buttons;
@@ -118,6 +132,7 @@ struct USBVMAppleTabletState {
     VMAppleTabletReport queue[VMAPPLE_TABLET_QUEUE_LENGTH];
     uint32_t queue_head;
     uint32_t queue_count;
+    uint32_t queue_length;      /* VMAPPLE_TABLET_QUEUE_LENGTH, or a test's */
     /* The last report queued, which the guest reads last */
     VMAppleTabletReport last;
     /* It is a plain move; see vmapple_tablet_joins().  Not migrated */
@@ -359,6 +374,22 @@ static bool vmapple_tablet_joins(const USBVMAppleTabletState *s,
            (r->buttons == s->last.buttons || !s->last.buttons);
 }
 
+/*
+ * Whether @r is a part of the way of the gesture that the last report queued is
+ * a part of too. They stay apart, as macOS tells the fingers' speed from them,
+ * until they have taken half of the queue: the rest is for the buttons.
+ */
+static bool vmapple_tablet_gesture_joins(const USBVMAppleTabletState *s,
+                                         const VMAppleTabletReport *r)
+{
+    const uint16_t changed = VMAPPLE_TABLET_GESTURE_CHANGED << 2;
+
+    return s->queue_count > s->queue_length / 2 &&
+           (r->phases == changed ||
+            r->phases == VMAPPLE_TABLET_MOMENTUM_CHANGED) &&
+           r->phases == s->last.phases && r->buttons == s->last.buttons;
+}
+
 static bool vmapple_tablet_adds(int64_t a, int64_t b, int64_t most)
 {
     return a * b >= 0 && ABS(a + b) <= most;
@@ -382,16 +413,17 @@ static bool vmapple_tablet_adds(int64_t a, int64_t b, int64_t most)
 static bool vmapple_tablet_scroll_joins(USBVMAppleTabletState *s,
                                         const VMAppleTabletReport *r)
 {
+    bool gesture = vmapple_tablet_gesture_joins(s, r);
     uint32_t i;
 
-    if (r->phases || !vmapple_tablet_report_scrolls(r)) {
+    if ((r->phases && !gesture) || !vmapple_tablet_report_scrolls(r)) {
         return false;
     }
     for (i = s->queue_count; i--; ) {
         VMAppleTabletReport *q = &s->queue[(s->queue_head + i) %
                                            VMAPPLE_TABLET_QUEUE_LENGTH];
 
-        if (q->buttons != r->buttons || q->phases) {
+        if (q->buttons != r->buttons || (q->phases && !gesture)) {
             return false;
         }
         if (!vmapple_tablet_report_scrolls(q)) {
@@ -416,18 +448,60 @@ static bool vmapple_tablet_scroll_joins(USBVMAppleTabletState *s,
 }
 
 /*
+ * Take the oldest move out of the queue in front of @r, which comes next, and
+ * say whether there was one.  A pointer report behind it brings its own place,
+ * so the pointer jumps, and ends where it would have.  A scroll report brings
+ * none, as macOS ignores its pointer, so the last move stays where only
+ * scrolling is behind it.  The report the guest reads next stays too, as what
+ * it changes is not known here.
+ */
+static bool vmapple_tablet_drop_move(USBVMAppleTabletState *s,
+                                     const VMAppleTabletReport *r)
+{
+    bool placed = !vmapple_tablet_report_scrolls(r);
+    uint32_t i, oldest = 0;
+
+    for (i = s->queue_count - 1; i > 0; i--) {
+        const VMAppleTabletReport *before =
+            &s->queue[(s->queue_head + i - 1) % VMAPPLE_TABLET_QUEUE_LENGTH];
+        const VMAppleTabletReport *q =
+            &s->queue[(s->queue_head + i) % VMAPPLE_TABLET_QUEUE_LENGTH];
+
+        /* Behind scrolling, it is the one that returns the fields to 0. */
+        if (vmapple_tablet_report_scrolls(q) ||
+            vmapple_tablet_report_scrolls(before)) {
+            continue;
+        }
+        if (placed && q->buttons == before->buttons) {
+            oldest = i;
+        }
+        placed = true;
+    }
+    if (!oldest) {
+        return false;
+    }
+    for (i = oldest; i + 1 < s->queue_count; i++) {
+        s->queue[(s->queue_head + i) % VMAPPLE_TABLET_QUEUE_LENGTH] =
+            s->queue[(s->queue_head + i + 1) % VMAPPLE_TABLET_QUEUE_LENGTH];
+    }
+    s->queue_count--;
+    return true;
+}
+
+/*
  * Queue @r, after a report that returns the scroll fields to 0 if needed, or
  * put it in the place of the move queued last, or into a scroll report that
  * waits.
  *
- * A full queue drops @r, and every report after it until the guest has read
+ * A full queue loses its moves first, the oldest before the others.  One
+ * without a move drops @r, and every report after it until the guest has read
  * the queue empty, which then gets what the guest missed, from
- * vmapple_tablet_resync().  What fills it are changes of the buttons and the
- * reports of gestures.  Merging those into the last report queued instead would
- * lose @r where the two differ in kind: macOS ignores the pointer and
- * buttons of a scroll report, and then sees no change in a pointer report
- * that repeats them, so a button released while the queue is full would
- * stay held.
+ * vmapple_tablet_resync().  What fills it then are changes of the buttons,
+ * scrolling between them, and the beginnings and ends of gestures.  Merging
+ * those into the last report queued instead would lose @r where the two differ
+ * in kind: macOS ignores the pointer and buttons of a scroll report, and then
+ * sees no change in a pointer report that repeats them, so a button released
+ * while the queue is full would stay held.
  */
 static void vmapple_tablet_push(USBVMAppleTabletState *s,
                                 const VMAppleTabletReport *r)
@@ -448,10 +522,11 @@ static void vmapple_tablet_push(USBVMAppleTabletState *s,
     if (!s->overflow && vmapple_tablet_scroll_joins(s, r)) {
         return;
     }
-    if (s->overflow ||
-        s->queue_count + settle >= VMAPPLE_TABLET_QUEUE_LENGTH) {
+    while (!s->overflow && s->queue_count + settle >= s->queue_length) {
+        s->overflow = !vmapple_tablet_drop_move(s, r);
+    }
+    if (s->overflow) {
         trace_usb_vmapple_tablet_queue_full();
-        s->overflow = true;
         if (r->phases) {
             s->owed_phases = r->phases;
         }
@@ -504,14 +579,14 @@ static uint16_t vmapple_tablet_phases(InputScrollPhase phase,
         [INPUT_SCROLL_PHASE_NONE] = 0,
         [INPUT_SCROLL_PHASE_MAY_BEGIN] = 1,
         [INPUT_SCROLL_PHASE_BEGAN] = 2,
-        [INPUT_SCROLL_PHASE_CHANGED] = 3,
+        [INPUT_SCROLL_PHASE_CHANGED] = VMAPPLE_TABLET_GESTURE_CHANGED,
         [INPUT_SCROLL_PHASE_ENDED] = 4,
         [INPUT_SCROLL_PHASE_CANCELLED] = 5,
     };
     static const uint8_t momentum_phase[INPUT_SCROLL_MOMENTUM__MAX] = {
         [INPUT_SCROLL_MOMENTUM_NONE] = 0,
         [INPUT_SCROLL_MOMENTUM_BEGAN] = 1,
-        [INPUT_SCROLL_MOMENTUM_CHANGED] = 2,
+        [INPUT_SCROLL_MOMENTUM_CHANGED] = VMAPPLE_TABLET_MOMENTUM_CHANGED,
         [INPUT_SCROLL_MOMENTUM_ENDED] = 3,
     };
 
@@ -889,6 +964,11 @@ static void usb_vmapple_tablet_realize(USBDevice *dev, Error **errp)
     ERRP_GUARD();
     USBVMAppleTabletState *s = USB_VMAPPLE_TABLET(dev);
 
+    if (s->queue_length < 2 || s->queue_length > VMAPPLE_TABLET_QUEUE_LENGTH) {
+        error_setg(errp, "x-queue-length is 2 to %d",
+                   VMAPPLE_TABLET_QUEUE_LENGTH);
+        return;
+    }
     dev->usb_desc = &desc_vmapple_tablet;
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
@@ -922,14 +1002,39 @@ static const VMStateDescription vmstate_vmapple_tablet_report = {
     }
 };
 
+/* The queue from its place @head on, in a ring of @length, to the front */
+static void vmapple_tablet_turn_queue(USBVMAppleTabletState *s, uint32_t head,
+                                      uint32_t length)
+{
+    g_autofree VMAppleTabletReport *queue = g_memdup2(s->queue,
+                                                      sizeof(s->queue));
+
+    for (uint32_t i = 0; i < length; i++) {
+        s->queue[i] = queue[(head + i) % length];
+    }
+    s->queue_head = 0;
+}
+
+/* The first places are saved for themselves, so the queue begins there. */
+static int usb_vmapple_tablet_pre_save(void *opaque)
+{
+    USBVMAppleTabletState *s = opaque;
+
+    vmapple_tablet_turn_queue(s, s->queue_head, VMAPPLE_TABLET_QUEUE_LENGTH);
+    return 0;
+}
+
 static int usb_vmapple_tablet_post_load(void *opaque, int version_id)
 {
     USBVMAppleTabletState *s = opaque;
 
-    if (s->queue_head >= VMAPPLE_TABLET_QUEUE_LENGTH ||
-        s->queue_count > VMAPPLE_TABLET_QUEUE_LENGTH) {
+    /* A queue of 16 was saved as it stood in its ring. */
+    if (s->queue_head >= VMAPPLE_TABLET_QUEUE_SAVED ||
+        s->queue_count > (s->queue_head ? VMAPPLE_TABLET_QUEUE_SAVED :
+                                          VMAPPLE_TABLET_QUEUE_LENGTH)) {
         return -EINVAL;
     }
+    vmapple_tablet_turn_queue(s, s->queue_head, VMAPPLE_TABLET_QUEUE_SAVED);
     s->last_moves = false;
     s->read_at = 0;
     if (s->queue_count) {
@@ -962,10 +1067,34 @@ static const VMStateDescription vmstate_usb_vmapple_tablet_overflow = {
     }
 };
 
+static bool usb_vmapple_tablet_long_queue_needed(void *opaque)
+{
+    USBVMAppleTabletState *s = opaque;
+
+    return s->queue_count > VMAPPLE_TABLET_QUEUE_SAVED;
+}
+
+static const VMStateDescription vmstate_usb_vmapple_tablet_long_queue = {
+    .name = "usb-vmapple-tablet/long-queue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = usb_vmapple_tablet_long_queue_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_SUB_ARRAY(queue, USBVMAppleTabletState,
+                                 VMAPPLE_TABLET_QUEUE_SAVED,
+                                 VMAPPLE_TABLET_QUEUE_LENGTH -
+                                 VMAPPLE_TABLET_QUEUE_SAVED, 1,
+                                 vmstate_vmapple_tablet_report,
+                                 VMAppleTabletReport),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_usb_vmapple_tablet = {
     .name = "usb-vmapple-tablet",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = usb_vmapple_tablet_pre_save,
     .post_load = usb_vmapple_tablet_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_USB_DEVICE(dev, USBVMAppleTabletState),
@@ -974,10 +1103,10 @@ static const VMStateDescription vmstate_usb_vmapple_tablet = {
         VMSTATE_UINT16(y, USBVMAppleTabletState),
         VMSTATE_INT32(notch_rest_y, USBVMAppleTabletState),
         VMSTATE_INT32(notch_rest_x, USBVMAppleTabletState),
-        VMSTATE_STRUCT_ARRAY(queue, USBVMAppleTabletState,
-                             VMAPPLE_TABLET_QUEUE_LENGTH, 1,
-                             vmstate_vmapple_tablet_report,
-                             VMAppleTabletReport),
+        VMSTATE_STRUCT_SUB_ARRAY(queue, USBVMAppleTabletState, 0,
+                                 VMAPPLE_TABLET_QUEUE_SAVED, 1,
+                                 vmstate_vmapple_tablet_report,
+                                 VMAppleTabletReport),
         VMSTATE_UINT32(queue_head, USBVMAppleTabletState),
         VMSTATE_UINT32(queue_count, USBVMAppleTabletState),
         VMSTATE_STRUCT(last, USBVMAppleTabletState, 1,
@@ -989,6 +1118,7 @@ static const VMStateDescription vmstate_usb_vmapple_tablet = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_usb_vmapple_tablet_overflow,
+        &vmstate_usb_vmapple_tablet_long_queue,
         NULL
     }
 };
@@ -997,6 +1127,8 @@ static const Property usb_vmapple_tablet_properties[] = {
     DEFINE_PROP_STRING("display", USBVMAppleTabletState, display),
     DEFINE_PROP_UINT32("head", USBVMAppleTabletState, head, 0),
     DEFINE_PROP_UINT32("move-hold-us", USBVMAppleTabletState, move_hold_us, 0),
+    DEFINE_PROP_UINT32("x-queue-length", USBVMAppleTabletState, queue_length,
+                       VMAPPLE_TABLET_QUEUE_LENGTH),
 };
 
 static void usb_vmapple_tablet_class_init(ObjectClass *klass,

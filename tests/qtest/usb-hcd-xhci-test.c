@@ -125,7 +125,7 @@
 #define EP_STATE_MASK           0x7
 #define EP_STATE_STOPPED        3
 
-#define XHCI_RING_TRBS          64
+#define XHCI_RING_TRBS          256
 #define XHCI_MICROFRAME_NS      125000
 #define MS                      (8 * XHCI_MICROFRAME_NS)
 /* in the PCI hole of the pc machine, nothing is mapped there */
@@ -1467,8 +1467,8 @@ static void vmapple_tablet_events_between_reads(bool hold)
         return;
     }
 
-    xhci_test_start(&x, hold ? VMAPPLE_TABLET_HOLDS :
-                               "-device usb-vmapple-tablet");
+    xhci_test_start(&x, hold ? VMAPPLE_TABLET_HOLDS ",x-queue-length=16" :
+                               "-device usb-vmapple-tablet,x-queue-length=16");
     ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, interval, sizeof(r));
     data = xhci_alloc_page(&x);
     for (i = 0; i < max_tds; i++) {
@@ -1863,6 +1863,190 @@ static void test_xhci_vmapple_tablet_scroll_click(const void *data_)
                         how == TABLET_FAR ? 20 * far[i] * 256 / 10 :
                                             20 * 2 * 65536);
     }
+    xhci_test_end(&x);
+}
+
+/* What of a person's clicks and steps of the wheel came to a guest */
+typedef struct TabletHeard {
+    unsigned int clicks, places, steps, reports, ms;
+} TabletHeard;
+
+/*
+ * A guest stands still for @ms, in which somebody moves the mouse 1000 times a
+ * second, clicks 8 times and, with @wheel, turns the wheel by 20 steps, and
+ * then reads on, once a millisecond.  With @saved, that is behind a save of the
+ * machine.
+ */
+static TabletHeard vmapple_tablet_stands(const char *device, unsigned int ms,
+                                         bool wheel, bool saved)
+{
+    unsigned int at = 0, clicks = 0, steps = 0, td = 1, read = 0, i;
+    TabletHeard heard = { 0 };
+    uint64_t ring, data;
+    bool down = false, pressed = false;
+    uint32_t status;
+    XHCITest x;
+    int empty = 0;
+
+    xhci_test_start(&x, device);
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 20);
+    data = guest_alloc(&x.alloc, 32 * XHCI_RING_TRBS);
+    for (i = 0; i < XHCI_RING_TRBS - 1; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data + 32 * i, 20,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    }
+    /* The first read makes the tablet the pointer, and has nothing. */
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    qtest_clock_step(x.qts, 19 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_transfer_event(&x, &status), ==, ring);
+
+    for (i = 0; i < ms; i++) {
+        const TabletEvent up = { TABLET_WHEEL_UP };
+        const TabletEvent press = { TABLET_PRESS, 1000 + i, 2000 + i };
+        const TabletEvent release = { TABLET_RELEASE, 1000 + i, 2000 + i };
+        const TabletEvent move = { TABLET_MOVE, 1000 + i, 2000 + i };
+
+        tablet_send(&x, i % 125 == 20 ? &press : i % 125 == 60 ? &release :
+                        &move);
+        clicks += i % 125 == 60;
+        pressed = i % 125 >= 20 && i % 125 < 60;
+        if (wheel && i % 50 == 10) {
+            tablet_send(&x, &up);
+            steps++;
+        }
+    }
+    if (saved) {
+        xhci_save_and_load(&x, device);
+    }
+    while (empty < 3) {
+        uint8_t r[20];
+
+        qtest_clock_step(x.qts, 1000 * 1000);
+        read++;
+        if (!xhci_next_event(&x, NULL, NULL)) {
+            empty++;
+            continue;
+        }
+        empty = 0;
+        heard.ms = read;
+        qtest_memread(x.qts, data + 32 * td++, r, sizeof(r));
+        g_assert_cmpuint(td, <, XHCI_RING_TRBS);
+        heard.reports++;
+        heard.steps += ldsw_le_p(&r[6]);
+        if ((r[1] & 1) != down) {
+            down = r[1] & 1;
+            at = lduw_le_p(&r[2]) - 1000;
+            heard.places += at % 125 == (down ? 20 : 60);
+            heard.clicks += !down;
+        }
+        at = lduw_le_p(&r[2]) - 1000;
+    }
+    g_test_message("%s stood for %u ms: %u of %u clicks and %u of %u steps "
+                   "came, in %u reports and %u ms", device, ms, heard.clicks,
+                   clicks, heard.steps, steps, heard.reports, heard.ms);
+    /* The last report has the pointer's last place in any case. */
+    g_assert_cmpuint(at, ==, ms - 1);
+    g_assert_cmpint(down, ==, pressed);
+    heard.clicks -= clicks;
+    heard.places -= 2 * clicks + pressed;
+    heard.steps -= steps;
+    xhci_test_end(&x);
+    return heard;
+}
+
+/*
+ * It loses no click and no step, each change of the button has its place, and
+ * the pointer has caught up within a fraction of a second.
+ */
+static void test_xhci_vmapple_tablet_stands_still(void)
+{
+    static const unsigned int times[] = { 100, 300, 1000, 4000 };
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(times); i++) {
+        for (int how = 0; how < 4; how++) {
+            bool wheel = how & 1, saved = how & 2;
+            TabletHeard heard = vmapple_tablet_stands(
+                "-device usb-vmapple-tablet", times[i], wheel, saved);
+
+            g_assert_cmpint(heard.clicks, ==, 0);
+            g_assert_cmpint(heard.places, ==, 0);
+            g_assert_cmpint(heard.steps, ==, 0);
+            g_assert_cmpuint(heard.ms, <=, wheel ? 250 : 100);
+        }
+        /* What a queue of 16 loses, for the log */
+        vmapple_tablet_stands("-device usb-vmapple-tablet,x-queue-length=16",
+                              times[i], true, false);
+    }
+}
+
+/*
+ * 32 clicks with moves between them take 96 places.  A queue of 72 loses drags
+ * for them, and no change of the button.
+ */
+static void test_xhci_vmapple_tablet_full(void)
+{
+    TabletHeard heard;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    heard = vmapple_tablet_stands(
+        "-device usb-vmapple-tablet,x-queue-length=72", 4000, false, false);
+    g_assert_cmpint(heard.clicks, ==, 0);
+    g_assert_cmpint(heard.places, ==, 0);
+}
+
+/*
+ * A step of the wheel comes to a full queue whose last report is a move.  macOS
+ * ignores the pointer of a scroll report, so the queue keeps that move, and the
+ * guest's pointer ends where the person's is.
+ */
+static void test_xhci_vmapple_tablet_full_scroll(void)
+{
+    /* The guest reads the first at once, or the press takes it over. */
+    static const TabletEvent events[] = {
+        { TABLET_MOVE, 900, 1900 }, { TABLET_PRESS, 1000, 2000 },
+        { TABLET_RELEASE, 1100, 2100 }, { TABLET_MOVE, 3000, 4000 },
+        { TABLET_WHEEL_UP },
+    };
+    bool scrolled = false;
+    unsigned int at = 0;
+    int td = 1, empty = 0, i;
+    uint64_t data;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-vmapple-tablet,x-queue-length=3");
+    data = xhci_alloc_page(&x);
+    vmapple_tablet_reads(&x, data);
+    for (i = 0; i < ARRAY_SIZE(events); i++) {
+        tablet_send(&x, &events[i]);
+    }
+    while (empty < 3) {
+        uint8_t r[20];
+        bool scrolls;
+
+        qtest_clock_step(x.qts, MS);
+        if (!xhci_next_event(&x, NULL, NULL)) {
+            empty++;
+            continue;
+        }
+        empty = 0;
+        g_assert_cmpint(td, <, 32);
+        qtest_memread(x.qts, data + 32 * td++, r, sizeof(r));
+        scrolls = lduw_le_p(&r[6]);
+        /* Nor does macOS take the one that returns the scroll fields to 0. */
+        if (!scrolls && !scrolled) {
+            at = lduw_le_p(&r[2]);
+        }
+        scrolled = scrolls;
+    }
+    g_assert_cmpuint(at, ==, 3000);
     xhci_test_end(&x);
 }
 
@@ -3961,6 +4145,12 @@ int main(int argc, char **argv)
                    test_xhci_vmapple_tablet_events_between_reads);
     qtest_add_func("/xhci/pci/vmapple-tablet/held-between-reads",
                    test_xhci_vmapple_tablet_held_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/stands-still",
+                   test_xhci_vmapple_tablet_stands_still);
+    qtest_add_func("/xhci/pci/vmapple-tablet/full",
+                   test_xhci_vmapple_tablet_full);
+    qtest_add_func("/xhci/pci/vmapple-tablet/full-scroll",
+                   test_xhci_vmapple_tablet_full_scroll);
     qtest_add_func("/xhci/pci/vmapple-tablet/moves-at-once",
                    test_xhci_vmapple_tablet_moves_at_once);
     qtest_add_func("/xhci/pci/vmapple-tablet/held-move",
