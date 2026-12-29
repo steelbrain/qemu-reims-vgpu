@@ -13,6 +13,8 @@ typedef struct StoreMemory {
     uint8_t *low;               /* from guest-physical 0 on */
     uint64_t from, to;          /* what of it the monitor may name */
     MonitorShared *shared;
+    /* Has Windows give memory for that range. False: there is none now. */
+    bool (*need)(uint64_t at, uint64_t len);
 } StoreMemory;
 
 /*

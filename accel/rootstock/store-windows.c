@@ -157,6 +157,12 @@ static bool monitors_own(const MonitorItem *item)
            item->len <= store.memory.to - item->at;
 }
 
+/* And the monitor has written there. */
+static bool monitors_words(const MonitorItem *item)
+{
+    return monitors_own(item) && store.memory.need(item->at, item->len);
+}
+
 /* ----------------------------------------------------- reading ahead --- */
 
 /*
@@ -385,6 +391,9 @@ static uint32_t read_one(const MonitorItem *item)
                     PRIx64, item->len, item->to, item->at);
         return 2;
     }
+    if (!store.memory.need(item->at, item->len)) {
+        return 3;
+    }
     WITH_QEMU_LOCK_GUARD(&store.fetch_lock) {
         f = find_fetch(item->to, item->len);
         if (f) {
@@ -421,7 +430,7 @@ void store_reads(uint32_t place, uint32_t count)
     const MonitorItem all = { .at = at, .len = MONITOR_ITEMS * sizeof(all) };
     MonitorItem *items;
 
-    if (!store.size || at % 8 || !monitors_own(&all)) {
+    if (!store.size || at % 8 || !monitors_words(&all)) {
         store_broken("place of reads", at);
         return;
     }
@@ -452,7 +461,7 @@ static bool item_do(const MonitorItem *item, HANDLE event)
     if ((item->to | item->len) % 4096 || item->to > store.size ||
         item->len > store.size - item->to ||
         item->what < MONITOR_DO_WRITE || item->what > MONITOR_DO_READ_AHEAD ||
-        (item->what == MONITOR_DO_WRITE && !monitors_own(item))) {
+        (item->what == MONITOR_DO_WRITE && !monitors_words(item))) {
         warn_report("rootstock: the monitor asked for %u with 0x%" PRIx64
                     " bytes at 0x%" PRIx64 " for 0x%" PRIx64 " of the "
                     "translation file", item->what, item->len, item->at,
@@ -514,7 +523,8 @@ static void *list_thread(void *arg)
                 break;
             }
             all.len = n * sizeof(*list);
-            if (!n || n > MONITOR_ITEMS || all.at % 8 || !monitors_own(&all)) {
+            if (!n || n > MONITOR_ITEMS || all.at % 8 ||
+                !monitors_words(&all)) {
                 store_broken("list", all.at);
                 break;
             }

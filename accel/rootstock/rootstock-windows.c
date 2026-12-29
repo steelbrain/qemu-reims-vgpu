@@ -64,8 +64,11 @@
 #define AT_HEAP         0x1000000ULL
 /* With less of it than this no machine starts. */
 #define LOW_LEAST       GiB
-/* What the graphics and QEMU itself may still want when the monitor has its */
-#define LOW_ROOM        GiB
+/* Windows promises it in such pieces, each when the monitor first comes there. */
+#define LOW_PIECE       (64 * MiB)
+#define LOW_PIECES      DIV_ROUND_UP(LOW_SIZE, LOW_PIECE)
+/* How long a vCPU waits before it asks again for one that was refused. In ms */
+#define LOW_AGAIN       20
 
 QEMU_BUILD_BUG_ON(AT_TABLES + TABLES_SIZE > AT_BOOT);
 QEMU_BUILD_BUG_ON(AT_BOOT + sizeof(MonitorBoot) > AT_SHARED);
@@ -135,9 +138,12 @@ struct RootstockState {
     uint64_t tsc_hz;
     unsigned int low_bit;       /* ARM physical 0 is at 1 << this */
 
-    uint64_t low_used;          /* how much of LOW_SIZE there is */
-    uint8_t *low;               /* the monitor's memory */
-    uint32_t refuse;            /* for a test: so many tries for it fail */
+    uint64_t low_used;          /* how much of LOW_SIZE the monitor may use */
+    uint8_t *low;               /* the monitor's memory: need_low() */
+    QemuMutex low_lock;         /* of what is made there, and of `low_waits` */
+    bool low_made[LOW_PIECES];  /* atomic: Windows has promised that piece */
+    bool low_waits;             /* it refused the last one that was asked for */
+    uint32_t refuse;            /* for a test: so many tries for one fail */
     uint8_t *image;             /* its file, for each reset */
     size_t image_size;
     bool booted;                /* it has its MonitorBoot */
@@ -366,19 +372,77 @@ static void map_piece(uint64_t at, uint64_t size, uint64_t from, void *opaque)
 }
 
 /*
- * Reserves addresses for all the memory that the monitor could get, and takes
- * what lies below its heap: devices write there as they are made.
+ * Has Windows promise the pieces of the monitor's memory that
+ * [@at, @at + @size) lies in, and gives them to the machine. False: it has none
+ * to promise now. A PC has so much for all programs, whether they use it or
+ * not. So the monitor's is asked for only where it is used.
+ */
+static bool need_low(uint64_t at, uint64_t size)
+{
+    for (uint64_t n = at / LOW_PIECE; n * LOW_PIECE < at + size; n++) {
+        uint64_t from = n * LOW_PIECE;
+        uint64_t len = MIN(rs->low_used - from, LOW_PIECE);
+
+        if (qatomic_load_acquire(&rs->low_made[n])) {
+            continue;
+        }
+        QEMU_LOCK_GUARD(&rs->low_lock);
+        if (rs->low_made[n]) {
+            continue;
+        }
+        if (n && rs->refuse) {
+            rs->refuse--;
+            return false;
+        }
+        if (!VirtualAlloc(rs->low + from, len, MEM_COMMIT, PAGE_READWRITE)) {
+            return false;
+        }
+        must(make_slot((Slot) { .at = from, .size = len,
+                                .host = rs->low + from }),
+             "the monitor's memory");
+        qatomic_store_release(&rs->low_made[n], true);
+    }
+    return true;
+}
+
+/*
+ * The vCPU has come to a place of the monitor's that nobody needed before. It
+ * goes on once Windows has memory for that. Until then it asks again and again,
+ * and does what else is wanted of it: the machine stands still, and loses
+ * nothing.
+ */
+static void low_wanted(uint64_t at)
+{
+    bool there = need_low(at, 1);
+
+    WITH_QEMU_LOCK_GUARD(&rs->low_lock) {
+        if (there && rs->low_waits) {
+            warn_report("rootstock: there is memory again, and the machine "
+                        "goes on");
+        } else if (!there && !rs->low_waits) {
+            warn_report("rootstock: Windows has no memory left. The machine "
+                        "stands still until other programs give some back");
+        }
+        rs->low_waits = !there;
+    }
+    if (!there) {
+        Sleep(LOW_AGAIN);
+    }
+}
+
+/*
+ * Reserves addresses for all the memory that the monitor could get, @most.
+ * Devices write below its heap as they are made.
  */
 static bool reserve_low(uint64_t most, Error **errp)
 {
-    rs->low = VirtualAlloc(NULL, most + LOW_ROOM + 2 * MiB, MEM_RESERVE,
-                           PAGE_READWRITE);
+    rs->low = VirtualAlloc(NULL, most + 2 * MiB, MEM_RESERVE, PAGE_READWRITE);
     if (rs->low) {
         /* So that it could be mapped by large pages */
         rs->low = QEMU_ALIGN_PTR_UP(rs->low, 2 * MiB);
+        rs->low_used = most;
     }
-    if (!rs->low ||
-        !VirtualAlloc(rs->low, AT_HEAP, MEM_COMMIT, PAGE_READWRITE)) {
+    if (!rs->low || !need_low(0, AT_HEAP)) {
         error_setg_win32(errp, GetLastError(),
                          "Windows has no memory for the monitor");
         return false;
@@ -386,48 +450,27 @@ static bool reserve_low(uint64_t most, Error **errp)
     return true;
 }
 
-/* Has Windows promise [@at, @at + @size) of the monitor's memory. */
-static bool commit_low(uint64_t at, uint64_t size)
+/*
+ * Once the machine has all of its own memory: the monitor may use up to a
+ * quarter of what Windows can still promise.
+ */
+static bool limit_low(Error **errp)
 {
-    if (rs->refuse) {
-        rs->refuse--;
-        SetLastError(ERROR_COMMITMENT_LIMIT);
+    MEMORYSTATUSEX is = { .dwLength = sizeof(is) };
+    uint64_t least = LOW_LEAST;
+
+    if (!GlobalMemoryStatusEx(&is)) {
+        return true;
+    }
+    if (is.ullAvailPageFile < least) {
+        error_setg(errp, "Windows has %" PRIu64 " MiB of memory left beside "
+                   "the guest's, and the monitor may need %" PRIu64 " MiB",
+                   (uint64_t)is.ullAvailPageFile / MiB, least / MiB);
         return false;
     }
-    return VirtualAlloc(rs->low + at, size, MEM_COMMIT, PAGE_READWRITE);
-}
-
-/*
- * Takes the rest of the monitor's memory once the machine has all of its own.
- * Windows promises it here and now, and uses none before it is written: a
- * promise that it refused later would end a machine that runs. If there isn't
- * as much and LOW_ROOM beside it, the monitor does with less.
- */
-static bool take_low(uint64_t most, Error **errp)
-{
-    uint64_t size = most;
-
-    while (!commit_low(AT_HEAP, size - AT_HEAP + LOW_ROOM)) {
-        if (size <= LOW_LEAST) {
-            if (commit_low(AT_HEAP, size - AT_HEAP)) {
-                break;
-            }
-            error_setg_win32(errp, GetLastError(), "Windows has no %" PRIu64
-                             " MiB of memory for the monitor beside the "
-                             "guest's", size / MiB);
-            return false;
-        }
-        size = MAX(size - MIN(size, 512 * MiB), LOW_LEAST);
-    }
-    VirtualFree(rs->low + size, LOW_ROOM, MEM_DECOMMIT);
-    must(make_slot((Slot) { .size = size, .host = rs->low }),
-         "the monitor's memory");
-    rs->low_used = size;
-    if (size < most) {
-        warn_report("rootstock: Windows has little memory left, so the monitor "
-                    "gets less than the %" PRIu64 " MiB it should have",
-                    most / MiB);
-    }
+    rs->low_used = MIN(rs->low_used,
+                       QEMU_ALIGN_DOWN(MAX(is.ullAvailPageFile / 4, least),
+                                       2 * MiB));
     return true;
 }
 
@@ -1020,6 +1063,11 @@ static int do_access(AccelCPUState *a, unsigned int index,
     uint64_t value;
     Mov mov;
 
+    if (at < rs->low_used && !qatomic_load_acquire(&rs->low_made[at /
+                                                               LOW_PIECE])) {
+        low_wanted(at);
+        return 0;
+    }
     if (is_memory(at, access->AccessInfo.AccessType == WHvMemoryAccessWrite)) {
         return access_again(a, out);
     }
@@ -1314,7 +1362,8 @@ static const MonitorRegisters *registers(unsigned int index)
 
     if (size < sizeof(MonitorRegisters) || size > MiB || size % 8 ||
         at < AT_IMAGE || at % 8 || at > rs->low_used ||
-        size * (index + 1) > rs->low_used - at) {
+        size * (index + 1) > rs->low_used - at ||
+        !need_low(at, size * (index + 1))) {
         return NULL;
     }
     return (MonitorRegisters *)(rs->low + at + size * index);
@@ -1601,7 +1650,7 @@ static bool load_platform(Error **errp)
 {
     HMODULE dll = LoadLibraryExA("WinHvPlatform.dll", NULL,
                                  LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const char *missing = dll ? NULL : "WinHvPlatform.dll";
+    const char *missing = NULL;
     WHV_CAPABILITY there = { };
 
     if (dll) {
@@ -1611,10 +1660,16 @@ static bool load_platform(Error **errp)
         PLATFORM(LOAD)
 #undef LOAD
     }
+    if (!dll) {
+        error_setg(errp, "Windows has no WinHvPlatform.dll: turn on the "
+                   "Windows feature \"Windows Hypervisor Platform\", and "
+                   "restart the PC");
+        return false;
+    }
     if (missing) {
-        error_setg(errp, "Windows has no %s: turn on the Windows feature "
-                   "\"Windows Hypervisor Platform\", and restart the PC",
-                   missing);
+        error_setg(errp, "this Windows is too old, as it has no %s: it takes "
+                   "Windows 10, version 1903, or later, and only Windows 11 "
+                   "has been tried", missing);
         return false;
     }
     if (FAILED(whp.WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &there,
@@ -1743,7 +1798,7 @@ static void machine_done(Notifier *n, void *data)
 {
     Error *err = NULL;
 
-    if (!take_low(monitor_memory(current_machine->ram_size), &err)) {
+    if (!limit_low(&err)) {
         error_reportf_err(err, "rootstock: ");
         exit(1);
     }
@@ -1756,6 +1811,7 @@ static void machine_done(Notifier *n, void *data)
                                        .from = AT_HEAP,
                                        .to = rs->low_used,
                                        .shared = shared(),
+                                       .need = need_low,
                                    }, &err);
         if (!rs->store_len) {
             warn_reportf_err(err, "rootstock: no translation file: ");
@@ -1782,6 +1838,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     as->gdbstub.sstep_flags = SSTEP_ENABLE;
     rs->log_line = g_string_new(NULL);
     qemu_mutex_init(&rs->slots_lock);
+    qemu_mutex_init(&rs->low_lock);
     rs->slots = g_array_new(false, true, sizeof(Slot));
     rs->add = g_array_new(false, true, sizeof(MemoryRegionSection));
     rs->del = g_array_new(false, true, sizeof(MemoryRegionSection));
