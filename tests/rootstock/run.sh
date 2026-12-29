@@ -138,8 +138,10 @@ echo "$looks looks for the end of $runs runs of data"
 test "$looks" -ge 1
 test "$looks" -le $((runs * 3))
 mv "$dir/log.looks" "$dir/log"
+# As QEMU counts them. nproc also takes a limit of the control group for fewer.
+cpus=$(python3 -c 'import os; print(len(os.sched_getaffinity(0)))')
 own=0
-[ "$(nproc)" -le 4 ] || own=1
+[ "$cpus" -le 4 ] || own=1
 grep -q "start 2, $own vCPUs of the monitor's own" "$dir/log"
 if [ "$machine" = vmapple ]; then
     grep -q "AES engine at 0x0*30220000, SPI 18, 3 keys" "$dir/log"
