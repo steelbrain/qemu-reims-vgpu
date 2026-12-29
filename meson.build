@@ -319,6 +319,7 @@ elif cpu == 'x86_64'
     'CONFIG_NVMM': ['i386-softmmu', 'x86_64-softmmu'],
     'CONFIG_WHPX': ['x86_64-softmmu'],
     'CONFIG_MSHV': ['x86_64-softmmu'],
+    'CONFIG_ROOTSTOCK': ['aarch64-softmmu'],
   }
 endif
 
@@ -934,6 +935,10 @@ if get_option('nitro').allowed() and host_os == 'linux'
   accelerators += 'CONFIG_NITRO'
 endif
 
+if get_option('rootstock').allowed() and host_os == 'linux' and cpu == 'x86_64'
+  accelerators += 'CONFIG_ROOTSTOCK'
+endif
+
 nvmm = not_found
 if host_os == 'netbsd'
   nvmm = cc.find_library('nvmm', required: get_option('nvmm'))
@@ -980,6 +985,9 @@ if 'CONFIG_NITRO' not in accelerators and get_option('nitro').enabled()
 endif
 if 'CONFIG_NVMM' not in accelerators and get_option('nvmm').enabled()
   error('NVMM not available on this platform')
+endif
+if 'CONFIG_ROOTSTOCK' not in accelerators and get_option('rootstock').enabled()
+  error('Rootstock not available on this platform')
 endif
 if 'CONFIG_WHPX' not in accelerators and get_option('whpx').enabled()
   error('WHPX not available on this platform')
@@ -4914,6 +4922,7 @@ if have_system
   summary_info += {'KVM support':       config_all_accel.has_key('CONFIG_KVM')}
   summary_info += {'Nitro support':     config_all_accel.has_key('CONFIG_NITRO')}
   summary_info += {'HVF support':       config_all_accel.has_key('CONFIG_HVF')}
+  summary_info += {'Rootstock support': config_all_accel.has_key('CONFIG_ROOTSTOCK')}
   summary_info += {'WHPX support':      config_all_accel.has_key('CONFIG_WHPX')}
   summary_info += {'NVMM support':      config_all_accel.has_key('CONFIG_NVMM')}
   summary_info += {'MSHV support':      config_all_accel.has_key('CONFIG_MSHV')}

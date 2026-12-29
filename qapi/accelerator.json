@@ -72,6 +72,8 @@
 #
 # @qtest: QTest (dummy accelerator)
 #
+# @rootstock: Rootstock, for arm64 guests on x86-64 hosts (since 11.2)
+#
 # @tcg: TCG (dynamic translation)
 #
 # @whpx: Windows Hypervisor Platform
@@ -80,7 +82,8 @@
 #
 # Since: 10.2
 ##
-{ 'enum': 'Accelerator', 'data': ['hvf', 'kvm', 'mshv', 'nvmm', 'qtest', 'tcg', 'whpx', 'xen'] }
+{ 'enum': 'Accelerator', 'data': ['hvf', 'kvm', 'mshv', 'nvmm', 'qtest',
+                                     'rootstock', 'tcg', 'whpx', 'xen'] }
 
 ##
 # @AcceleratorInfo:

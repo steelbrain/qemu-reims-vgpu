@@ -185,6 +185,7 @@ meson_options_help() {
   printf "%s\n" '  rdma            Enable RDMA-based migration'
   printf "%s\n" '  reims-vgpu      reims-vgpu graphics device (reims-graphics-pci)'
   printf "%s\n" '  replication     replication support'
+  printf "%s\n" '  rootstock       Rootstock acceleration support'
   printf "%s\n" '  rust            Rust support'
   printf "%s\n" '  rutabaga-gfx    rutabaga_gfx support'
   printf "%s\n" '  sdl             SDL user interface'
@@ -485,6 +486,8 @@ _meson_option_parse() {
     --disable-replication) printf "%s" -Dreplication=disabled ;;
     --enable-rng-none) printf "%s" -Drng_none=true ;;
     --disable-rng-none) printf "%s" -Drng_none=false ;;
+    --enable-rootstock) printf "%s" -Drootstock=enabled ;;
+    --disable-rootstock) printf "%s" -Drootstock=disabled ;;
     --rtsig-map=*) quote_sh "-Drtsig_map=$2" ;;
     --enable-rust) printf "%s" -Drust=enabled ;;
     --disable-rust) printf "%s" -Drust=disabled ;;
