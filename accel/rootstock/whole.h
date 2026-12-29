@@ -14,7 +14,11 @@ typedef enum Whole {
     WHOLE_UNKNOWN,              /* the two threads did not run side by side */
 } Whole;
 
-/* Takes about a second. */
-Whole whole_check(void);
+/*
+ * Takes a second, and one more where the cores are of two kinds. @all_kinds
+ * becomes false where this process may not use all cores of such a CPU. Its
+ * threads run where they did before once this is over.
+ */
+Whole whole_check(bool *all_kinds);
 
 #endif
