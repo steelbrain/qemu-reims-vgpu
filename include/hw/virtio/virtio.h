@@ -560,7 +560,7 @@ uint16_t virtio_get_queue_index(VirtQueue *vq);
 EventNotifier *virtio_queue_get_guest_notifier(VirtQueue *vq);
 /*
  * Under Rootstock: the SPI that an IOThread may raise by itself for the queue's
- * interrupt, or -1 for none. From the main loop; the old one is out of use then
+ * interrupt, or 0 for none. From the main loop; the old one is out of use then
  */
 void virtio_queue_set_spi(VirtQueue *vq, uint32_t intid);
 int virtio_device_start_ioeventfd(VirtIODevice *vdev);
