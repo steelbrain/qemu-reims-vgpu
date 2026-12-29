@@ -36,6 +36,13 @@ tests = {
   # all code tested by test-read-ahead-pace is inside
   # hw/block/read-ahead-pace.h
   'test-read-ahead-pace': [],
+  # all code tested by test-rootstock-ahead is inside
+  # accel/rootstock/ahead-room.h
+  'test-rootstock-ahead': [],
+  # and by test-rootstock-pages inside accel/rootstock/next-block.h
+  'test-rootstock-pages': [],
+  # and by test-rootstock-lines inside accel/rootstock/lines.h
+  'test-rootstock-lines': [],
   # all code tested by test-audio-trim is inside audio/trim.h and
   # audio/start-reserve.h
   'test-audio-trim': [],
@@ -90,6 +97,11 @@ tests = {
 # all code tested by test-prealloc-collapse is Linux's, in util/oslib-posix.c
 if host_os == 'linux'
   tests += {'test-prealloc-collapse': []}
+endif
+
+# all code tested by test-rootstock-whole is inside accel/rootstock/whole.c
+if host_os == 'linux' and cpu == 'x86_64'
+  tests += {'test-rootstock-whole': []}
 endif
 
 # util/qemu-thread-posix.c asks for a stack size on macOS alone

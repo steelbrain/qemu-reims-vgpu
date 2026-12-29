@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Nobody else is to wait for a large page: the accelerator takes some for the
+monitor's heap at the start, and never has the kernel move what is in use.
+
+  pages.py PAGES.SO FOLDER QEMU'S COMMAND
+
+Where memory is advised to be in large pages, the host's kernel looks for one at
+the first write, for up to 0.1 s on a host that is short of them, and that write is
+a vCPU's. On a host set to look for one at any write, large pages are
+forbidden for what isn't taken yet.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import child
+
+DONTFORK, HUGEPAGE, NOHUGEPAGE, POPULATE_WRITE, COLLAPSE = 10, 14, 15, 23, 25
+BLOCK = 2 << 20
+LOW = 0xfe000000                # all of the monitor's memory
+
+
+def asked(preload, command, taken=None, defrag=None):
+    """What QEMU asked for the monitor's memory until all tests had passed:
+    (advice, from, size, answer)"""
+    env = {**os.environ, "LD_PRELOAD": preload}
+    env.update({"TAKEN": str(taken)} if taken is not None else {})
+    env.update({"DEFRAG": defrag} if defrag else {})
+    qemu = subprocess.Popen(
+        command + ["-monitor", "none"], env=env, stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE, text=True, preexec_fn=child.goes_with_us)
+    limit = threading.Timer(30, qemu.kill)
+    limit.start()
+    asks, said, ran = [], [], False
+    for line in qemu.stderr:
+        said.append(line)
+        if found := re.match(r"madvise (\d+) 0x(\w+) 0x(\w+) \d+: (-?\d+)",
+                             line):
+            asks.append((int(found[1]), int(found[2], 16), int(found[3], 16),
+                         int(found[4])))
+        ran |= "all tests passed" in line
+    limit.cancel()
+    qemu.kill()
+    qemu.wait()
+    assert ran, "".join(said[-20:])
+    # The guest's RAM and the devices' have their own rules.
+    begin = next(a[1] for a in asks if a[::2] == (DONTFORK, LOW))
+    return [a for a in asks if begin <= a[1] < begin + LOW]
+
+
+def main():
+    preload, folder, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+    for taken in 3, 0, None:
+        asks = asked(preload, command, taken)
+        done = 0
+        for ask, then in zip(asks, asks[1:] + [(0, 0, 0, 0)]):
+            assert ask[0] != COLLAPSE, ask
+            if ask[0] == HUGEPAGE and ask[2] == BLOCK:
+                assert then[:3] == (POPULATE_WRITE,) + ask[1:3], (ask, then)
+                done += then[3] == 0
+        assert done == taken if taken is not None else done > 0, done
+        print(f"large pages: {done} blocks taken, and nothing moved")
+
+    with open(f"{folder}/defrag", "w") as f:
+        f.write("[always] defer defer+madvise madvise never\n")
+    asks = asked(preload, command, 3, f"{folder}/defrag")
+    assert any(a[::2] == (NOHUGEPAGE, LOW) for a in asks), asks
+    print("large pages: forbidden for the rest where any write looks for one")
+
+
+main()
