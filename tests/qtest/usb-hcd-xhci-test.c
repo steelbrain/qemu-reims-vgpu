@@ -3753,6 +3753,54 @@ static void test_xhci_host_iso_polled_end(void)
         host_end(&x, "iso");
     }
 }
+
+/*
+ * The packets of a transfer out lie back to back where their lengths differ,
+ * as those of a sound stream at 44.1 kHz do: 5 or 6 frames each. Each was put
+ * where it would be were all as long as the first.
+ */
+static void test_xhci_host_iso_uneven(void)
+{
+    g_autofree char *file = NULL;
+    g_autofree char *text = NULL;
+    uint64_t ring, data, offset = 0;
+    const char *at;
+    BtControl c;
+    XHCITest x;
+    int i;
+
+    if (!host_iso_start(&x, &c, &ring, "1000000 fast")) {
+        return;
+    }
+    ring = xhci_configure_ep(&x, 4, EP_TYPE_ISOCH_OUT, 0, 64);
+    data = xhci_alloc_page(&x);
+    /* nine transfers of eight packets: the first goes once eight are there */
+    for (i = 0; i < 73; i++) {
+        uint32_t size = i % 8 % 3 ? 48 : 40;
+        uint8_t packet[48];
+
+        for (int j = 0; j < size; j++) {
+            packet[j] = fake_byte(offset + j);
+        }
+        g_assert_cmpuint((i + 1) * 48, <, 4096);
+        qtest_memwrite(x.qts, data + 48 * i, packet, size);
+        xhci_write_trb(&x, ring + 16 * i, data + 48 * i, size,
+                       TRB_TYPE(TR_ISOCH) | TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+        offset += size;
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 4);
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+    file = fake_path("log");
+    g_assert_true(g_file_get_contents(file, &text, NULL, NULL));
+    at = strstr(text, "iso ");
+    g_assert_nonnull(at);
+    g_assert_null(strstr(text, "wrong byte"));
+    for (i = 0; at; i++, at = strstr(at + 1, "iso ")) {
+        g_assert_true(g_str_has_prefix(at, "iso 02 8 360\n"));
+    }
+    g_assert_cmpint(i, ==, 9);
+    host_end(&x, "iso");
+}
 #endif
 
 /* The next event is a wrap's, and the only one. */
@@ -4439,6 +4487,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/usb-host/long-transfer-reset",
                    test_xhci_host_long_transfer_reset);
     qtest_add_func("/xhci/pci/usb-host/iso-polled", test_xhci_host_iso_polled);
+    qtest_add_func("/xhci/pci/usb-host/iso-uneven", test_xhci_host_iso_uneven);
     qtest_add_func("/xhci/pci/usb-host/iso-polled-end",
                    test_xhci_host_iso_polled_end);
 #endif

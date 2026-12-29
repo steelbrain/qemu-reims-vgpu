@@ -1189,7 +1189,12 @@ static bool usb_host_iso_data_copy(USBHostIsoXfer *xfer, USBPacket *p)
     unsigned int psize;
     unsigned char *buf;
 
-    buf = libusb_get_iso_packet_buffer_simple(xfer->xfer, xfer->packet);
+    /*
+     * The host has a transfer's packets back to back, each of its own length.
+     * Those of a sound stream differ where a millisecond is no whole number of
+     * frames, or where it follows the device's clock.
+     */
+    buf = libusb_get_iso_packet_buffer(xfer->xfer, xfer->packet);
     if (p->pid == USB_TOKEN_OUT) {
         psize = p->iov.size;
         if (psize > xfer->ring->ep->max_packet_size) {

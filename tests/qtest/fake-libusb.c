@@ -26,7 +26,10 @@
  * and each look for transfers that are done is logged as "poll". The device's
  * endpoints are isochronous then. They take as many transfers as the file's
  * line says, after which the device is gone. A transfer is done at once, or,
- * where the line says "held" too, once the file let-go is there.
+ * where the line says "held" too, once the file let-go is there. Where it says
+ * "fast", the device is a high speed one, and each transfer out is logged with
+ * its packets and its length. Its packets lie back to back, and the byte at
+ * offset n of all of them is fake_byte(n).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -65,6 +68,7 @@ static struct {
     bool on;
     int takes;
     bool held;
+    bool fast;
 } iso;
 static GQueue held = G_QUEUE_INIT;
 
@@ -160,6 +164,7 @@ int libusb_init(libusb_context **ctx)
         g_assert(sscanf(iso_text, "%d %15s", &iso.takes, then) == 2);
         iso.on = true;
         iso.held = !strcmp(then, "held");
+        iso.fast = !strcmp(then, "fast");
         for (int i = 0; i < ARRAY_SIZE(eps); i++) {
             eps[i].bmAttributes = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
         }
@@ -280,7 +285,7 @@ int libusb_get_port_numbers(libusb_device *dev, uint8_t *ports, int len)
 
 int libusb_get_device_speed(libusb_device *dev)
 {
-    return LIBUSB_SPEED_FULL;
+    return iso.fast ? LIBUSB_SPEED_HIGH : LIBUSB_SPEED_FULL;
 }
 
 int libusb_get_device_descriptor(libusb_device *dev,
@@ -495,6 +500,8 @@ static int submit_bulk(struct libusb_transfer *xfer)
 /* A transfer of an isochronous endpoint, each of its packets full */
 static int submit_iso(struct libusb_transfer *xfer)
 {
+    int size = 0;
+
     if (!iso.takes) {
         return LIBUSB_ERROR_NO_DEVICE;
     }
@@ -504,6 +511,17 @@ static int submit_iso(struct libusb_transfer *xfer)
 
         packet->status = LIBUSB_TRANSFER_COMPLETED;
         packet->actual_length = packet->length;
+        size += packet->length;
+    }
+    if (iso.fast && !(xfer->endpoint & LIBUSB_ENDPOINT_IN)) {
+        say("iso %02x %d %d\n", xfer->endpoint, xfer->num_iso_packets, size);
+        for (int i = 0; i < size; i++, moved++) {
+            if (xfer->buffer[i] != fake_byte(moved)) {
+                say("wrong byte at %" PRIu64 "\n", moved);
+                moved += size - i;
+                break;
+            }
+        }
     }
     if (iso.held) {
         g_queue_push_tail(&held, xfer);
