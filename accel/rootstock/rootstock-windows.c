@@ -42,6 +42,7 @@
 #include "system/accel-blocker.h"
 #include "system/address-spaces.h"
 #include "system/cpus.h"
+#include "system/guest-clock.h"
 #include "system/memory.h"
 #include "system/rootstock.h"
 #include "system/runstate.h"
@@ -1243,6 +1244,18 @@ static void clock_go_on(int64_t ns)
 }
 
 /*
+ * For a machine that is stopped, with all vCPUs out of the guest. Its time of
+ * day is then late by the pause. So this is only for a guest that sets it anew
+ * as the machine goes on: system/guest-clock.h.
+ */
+static void clock_pause(void)
+{
+    if (qemu_guest_sets_clock()) {
+        clock_stop();
+    }
+}
+
+/*
  * Runs until something is to be done under the BQL: what that is comes back
  * from monitor_call(), or is EXCP_INTERRUPT where @leave asks for it, or -1.
  */
@@ -1474,6 +1487,9 @@ static void park(void)
     }
     if (runstate_is_running()) {
         release();
+    } else {
+        /* Each time: a vCPU that ran for this has let them go on. */
+        clock_pause();
     }
 }
 
@@ -1482,6 +1498,7 @@ static void park(void)
 static void state_changed(void *opaque, bool running, RunState state)
 {
     if (running) {
+        clock_go_on(0);
         release();
     } else if (state != RUN_STATE_SHUTDOWN &&
                state != RUN_STATE_INTERNAL_ERROR) {
