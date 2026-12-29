@@ -3024,11 +3024,18 @@ static void is_out(AccelCPUState *a, bool signalled)
  */
 #define ALIVE_TICKS 3           /* so many seconds it stands still */
 #define LOOKS 3                 /* 100 ms from one to the next */
+/*
+ * It has run for so long meanwhile. One that got no CPU took no interrupt
+ * either, and hangs nowhere.
+ */
+#define ALIVE_RAN (100 * 1000 * 1000)
+#define TURN (500 * 1000)       /* Linux gives a thread more than this at once */
 
 /* What watch_thread() knows of a vCPU, at its last ticks */
 typedef struct Watch {
     uint64_t number;
     unsigned int still;         /* ticks at which it was the same */
+    int64_t ran;                /* what its thread had run at the first */
     int64_t used[ALIVE_TICKS];  /* awake_ns() */
     enum { WATCH_NOT, WATCH_HANGS, WATCH_NEVER_OUT } found;
     unsigned int looks;
@@ -3037,21 +3044,23 @@ typedef struct Watch {
 
 /*
  * How long the vCPU's thread has been awake: it ran, or it waited for a CPU on a
- * host that has more to do. Where Linux does not count the second, the first.
+ * host that has more to do. Where Linux does not count the second, the first,
+ * which is in @ran too.
  */
-static int64_t awake_ns(const AccelCPUState *a)
+static int64_t awake_ns(const AccelCPUState *a, int64_t *ran)
 {
     char text[64];
-    int64_t ran, waited;
+    int64_t waited;
     ssize_t n = pread(a->schedstat, text, sizeof(text) - 1, 0);
 
     if (n > 0) {
         text[n] = 0;
-        if (sscanf(text, "%" SCNd64 " %" SCNd64, &ran, &waited) == 2 && ran) {
-            return ran + waited;
+        if (sscanf(text, "%" SCNd64 " %" SCNd64, ran, &waited) == 2 && *ran) {
+            return *ran + waited;
         }
     }
-    return clock_ns(a->used);
+    *ran = clock_ns(a->used);
+    return *ran;
 }
 
 /*
@@ -3071,9 +3080,16 @@ static void tell_where(AccelCPUState *a)
     }
 }
 
-/* Has the vCPU out of the guest for a moment. False: it didn't come in 1 s. */
-static bool look_where(AccelCPUState *a, Watch *w)
+/*
+ * Has the vCPU out of the guest for a moment. If it doesn't come in 1 s, that is
+ * the host's kernel. But the first turn on a CPU is enough to come out, and on a
+ * busy host it may have had none.
+ */
+static void look_where(AccelCPUState *a, Watch *w)
 {
+    int64_t before, after;
+
+    awake_ns(a, &before);
     qatomic_store_release(&a->look, true);
     pthread_kill(a->thread, SIG_IPI);
     for (int i = 0; i < 1000; i++) {
@@ -3083,11 +3099,16 @@ static bool look_where(AccelCPUState *a, Watch *w)
             w->at[w->looks].rsp = a->rsp;
             w->at[w->looks].flags = a->flags;
             w->looks++;
-            return true;
+            if (a->flags & X86_FLAGS_IF) {
+                /* It takes interrupts, or does again. */
+                w->found = WATCH_NOT;
+            }
+            return;
         }
     }
     qatomic_set(&a->look, false);
-    return false;
+    awake_ns(a, &after);
+    w->found = after - before < TURN ? WATCH_NOT : WATCH_NEVER_OUT;
 }
 
 /* The vCPUs' numbers, or NULL: the monitor has none, or not yet. */
@@ -3129,10 +3150,9 @@ static bool look_at_hanging(Watch *watches, unsigned int cpus,
             if (w->found != WATCH_HANGS) {
                 continue;
             }
-            if (!a || !look_where(a, w)) {
-                w->found = a ? WATCH_NEVER_OUT : WATCH_NOT;
-            } else if (!look && w->at[0].flags & X86_FLAGS_IF) {
-                /* It takes interrupts, and there was none. */
+            if (a) {
+                look_where(a, w);
+            } else {
                 w->found = WATCH_NOT;
             }
         }
@@ -3206,7 +3226,7 @@ static void *watch_thread(void *arg)
         for (unsigned int i = 0; i < n; i++) {
             Watch *w = &watches[i];
             AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
-            int64_t used = a && runs ? awake_ns(a) : 0;
+            int64_t ran = 0, used = a && runs ? awake_ns(a, &ran) : 0;
             int64_t first = w->used[slot];
             uint64_t number = !runs ? 0 :
                 qatomic_read((uint64_t *)(numbers + i * MONITOR_ALIVE_STEP));
@@ -3216,11 +3236,14 @@ static void *watch_thread(void *arg)
                        w->still + 1 : 0;
             w->number = number;
             w->looks = 0;
+            if (!w->still) {
+                w->ran = ran;
+            }
             /* The others soon wait for one that hangs. They belong to it. */
-            w->found = w->still &&
+            w->found = ran - w->ran >= ALIVE_RAN &&
                        used - w->used[last] >= (now - ticks[last]) / 6 * 5 ?
                        WATCH_HANGS : WATCH_NOT;
-            hangs |= w->still >= ALIVE_TICKS &&
+            hangs |= w->found && w->still >= ALIVE_TICKS &&
                      used - first >= (now - before) / 6 * 5;
         }
         if (hangs && now >= quiet && look_at_hanging(watches, n, numbers)) {

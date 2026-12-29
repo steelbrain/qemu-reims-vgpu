@@ -281,6 +281,18 @@ def main():
     machine.end()
     print("hangs: one that does so in the host is told apart")
 
+    # Nobody who reads the log is to look for what isn't there.
+    for role, name in ("OPENS", "CPU 1/RS"), ("SELDOM", "CPU 1/RS"), (
+            "STARVED", "CPU 2/RS"):
+        machine = Machine(HANG, env={"LD_PRELOAD": sys.argv[1], role: name})
+        machine.do("qmp_capabilities")
+        assert machine.until("vCPU 1 hangs at", 20), "".join(machine.said)
+        machine.until("nobody says this", 10)
+        for line in machine.said:
+            assert f"rootstock: v{name[:5]}, for" not in line, (role, line)
+        machine.end()
+    print("hangs: not one that takes interrupts again, nor one without a CPU")
+
     machine = Machine(MISPLACED)
     machine.do("qmp_capabilities")
     misplaced = "which is not in its memory"
