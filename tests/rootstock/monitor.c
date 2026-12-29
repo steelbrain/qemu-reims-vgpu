@@ -11,8 +11,9 @@
  * With FILL it writes to the translation file until it is ended: slow.py.
  * With MISTAKE it calls for a read that there is none of, and with FOREIGN it
  * says that it can't run the guest: run.sh.
- * With HANG two vCPUs take no interrupts any more: alive.py. With SLOW one does
- * so for 3 s, in a machine that can be saved.
+ * With HANG two vCPUs take no interrupts any more, and with MISPLACED their
+ * numbers are where nothing may be. With SLOW one takes none for 3 s, in a
+ * machine that can be saved: alive.py.
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
  * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places.
@@ -56,6 +57,7 @@ void *memcpy(void *to, const void *from, size_t n)
 #define MISTAKE  7
 #define FOREIGN  8
 #define HANG     9
+#define MISPLACED 10
 #define SLOW     11
 #define STATE_LEN 5000
 
@@ -78,6 +80,7 @@ static uint8_t *state;             /* STATE_LEN bytes */
 static volatile u64 parks;         /* that are over */
 static volatile u32 keeps;         /* the interrupts stay untaken */
 static u64 *test_table, test_pages, faults;
+static volatile u64 *alive;        /* MONITOR_ALIVE_STEP apart */
 static volatile u32 hangs, slow;
 
 static inline u64 now(void)
@@ -202,8 +205,16 @@ static void talk(void)
 
 /* ---- faults and interrupts ---- */
 
+/* Each handler does so once, and nobody else writes this vCPU's number. */
+static void count(void)
+{
+    if (alive) {
+        alive[self() * (MONITOR_ALIVE_STEP / 8)]++;
+    }
+}
 static void eoi(void)
 {
+    count();
     wrmsr(0x80b, 0);
 }
 
@@ -337,6 +348,7 @@ static __attribute__((interrupt)) void on_ping(struct frame *f)
 }
 static __attribute__((interrupt)) void on_other(struct frame *f)
 {
+    count();
 }
 
 /* Where it is now, which the linker and the compiler's constants don't know */
@@ -1314,11 +1326,13 @@ static void was_saved(void)
     }
 }
 
+/* It stays at one place, which alive.py finds in the log. */
+extern char hung[];
 static void __attribute__((noreturn, noinline)) hang(void)
 {
     asm volatile("cli");
-    say("vCPU % hangs", self(), 0, 0);
-    asm volatile("0: jmp 0b");
+    say("vCPU % hangs at #", self(), here(hung), 0);
+    asm volatile("hung: jmp hung");
     __builtin_unreachable();
 }
 
@@ -1375,6 +1389,11 @@ void start(MonitorBoot *b, u64 cpu)
             }
             if (slow && cpu == 1) {
                 be_slow();
+            }
+            /* It is outside now and then, for stuck.c to hold it there. */
+            while (hangs && cpu == 2) {
+                asm volatile("sti");
+                call(MONITOR_CALL_READY);
             }
             if (cpu == 1 && arm_tables) {
                 look_at_counter();
@@ -1436,6 +1455,10 @@ void start(MonitorBoot *b, u64 cpu)
     }
     shared->registers_size = sizeof(*registers);
     __atomic_store_n(&shared->registers_at, (u64)registers, __ATOMIC_RELEASE);
+    /* The real one takes them from either of its two spans. */
+    alive = (u64 *)(boot->arm_x0 == MISPLACED ?
+                    b->cache.at + b->cache.len - 64 : b->cache.at);
+    __atomic_store_n(&shared->alive_at, (u64)alive, __ATOMIC_RELEASE);
     call(MONITOR_CALL_READY);
     say("start %, % vCPUs of the monitor's own", ++*starts, b->own_cpus, 0);
     say("mwait leaves the machine: %", b->mwait_leaves, 0, 0);
@@ -1454,7 +1477,7 @@ void start(MonitorBoot *b, u64 cpu)
     if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW) {
         to_be_saved();
     }
-    if (boot->arm_x0 == HANG) {
+    if (boot->arm_x0 == HANG || boot->arm_x0 == MISPLACED) {
         let_hang();
     }
     if (boot->arm_x0 == PCI) {

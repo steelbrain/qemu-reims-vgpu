@@ -111,6 +111,8 @@ QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
 #define X86_EFER_LMA (1ULL << 10)
 #define X86_EFER_NXE (1ULL << 11)
 
+#define X86_FLAGS_IF (1ULL << 9)
+
 #define X86_APIC_BASE 0xfee00000ULL
 /* Of Hyper-V's interface: add_flush_call() */
 #define HV_LEAVES      5        /* of CPUID */
@@ -210,6 +212,7 @@ struct RootstockState {
     bool told_small;
 
     struct OwnCPU *own;
+    AccelCPUState *watched[MONITOR_MAX_CPUS]; /* atomic: those with a thread */
 
     SysBusDevice *gic;          /* it stands for the monitor's */
     unsigned int spis;
@@ -296,6 +299,12 @@ struct AccelCPUState {
     /* Of its last time in the guest, for may_have_slept() */
     bool signalled;
     uint64_t left;              /* the host's counter */
+    /* For watch_thread(), which asks where the vCPU is and waits for it */
+    pthread_t thread;
+    clockid_t used;             /* the thread's own time */
+    int schedstat;              /* that, and how long it waited for a CPU */
+    bool look;                  /* atomic: it is asked, and has not answered */
+    uint64_t rip, rsp, flags;   /* the answer */
 };
 
 /*
@@ -2293,11 +2302,13 @@ static void start_vcpu(AccelCPUState *a, unsigned int index)
     MUST(a->fd, KVM_SET_MP_STATE, &runnable);
 }
 
-/* Whoever sends it to the monitor's own vCPU has set that one's before. */
+/* The vCPU that this thread runs, one of the monitor's own too */
+static __thread AccelCPUState *here;
+
 static void rootstock_ipi(int sig)
 {
-    if (current_cpu) {
-        qatomic_set(&current_cpu->accel->run->immediate_exit, 1);
+    if (here) {
+        qatomic_set(&here->run->immediate_exit, 1);
     }
 }
 
@@ -2506,15 +2517,22 @@ static void make_vcpu(AccelCPUState *a, unsigned int index)
 }
 
 /* On the thread of a vCPU, which a signal then gets out of the guest */
-static void take_signals(void)
+static void take_signals(AccelCPUState *a, unsigned int index)
 {
     struct sigaction action = { .sa_handler = rootstock_ipi };
     sigset_t set;
 
+    here = a;
     sigaction(SIG_IPI, &action, NULL);
     pthread_sigmask(SIG_BLOCK, NULL, &set);
     sigdelset(&set, SIG_IPI);
     pthread_sigmask(SIG_SETMASK, &set, NULL);
+
+    a->thread = pthread_self();
+    a->schedstat = qemu_open_old("/proc/thread-self/schedstat", O_RDONLY);
+    if (pthread_getcpuclockid(a->thread, &a->used) == 0) {
+        qatomic_store_release(&rs->watched[index], a);
+    }
 }
 
 /*
@@ -2989,6 +3007,223 @@ static void is_out(AccelCPUState *a, bool signalled)
     }
 }
 
+/* ------------------------------------------------- a vCPU that hangs --- */
+
+/*
+ * A vCPU that hangs in the monitor with its interrupts off can't say so, and
+ * soon the others wait for it: the machine stands still, with all CPUs busy.
+ * The monitor may keep a number for each vCPU that goes up at each interrupt it
+ * takes, `alive_at`. Where one stands still although its vCPU hardly sleeps, the
+ * log gets where that vCPU is.
+ */
+#define ALIVE_TICKS 3           /* so many seconds it stands still */
+#define LOOKS 3                 /* 100 ms from one to the next */
+
+/* What watch_thread() knows of a vCPU, at its last ticks */
+typedef struct Watch {
+    uint64_t number;
+    unsigned int still;         /* ticks at which it was the same */
+    int64_t used[ALIVE_TICKS];  /* awake_ns() */
+    enum { WATCH_NOT, WATCH_HANGS, WATCH_NEVER_OUT } found;
+    unsigned int looks;
+    struct { uint64_t rip, rsp, flags; } at[LOOKS];
+} Watch;
+
+/*
+ * How long the vCPU's thread has been awake: it ran, or it waited for a CPU on a
+ * host that has more to do. Where Linux does not count the second, the first.
+ */
+static int64_t awake_ns(const AccelCPUState *a)
+{
+    char text[64];
+    int64_t ran, waited;
+    ssize_t n = pread(a->schedstat, text, sizeof(text) - 1, 0);
+
+    if (n > 0) {
+        text[n] = 0;
+        if (sscanf(text, "%" SCNd64 " %" SCNd64, &ran, &waited) == 2 && ran) {
+            return ran + waited;
+        }
+    }
+    return clock_ns(a->used);
+}
+
+/*
+ * On the vCPU's thread, out of KVM_RUN and with `immediate_exit` cleared: a
+ * question that comes behind this sets that again.
+ */
+static void tell_where(AccelCPUState *a)
+{
+    struct kvm_regs r;
+
+    if (unlikely(qatomic_load_acquire(&a->look)) &&
+        ioctl(a->fd, KVM_GET_REGS, &r) == 0) {
+        a->rip = r.rip;
+        a->rsp = r.rsp;
+        a->flags = r.rflags;
+        qatomic_store_release(&a->look, false);
+    }
+}
+
+/* Has the vCPU out of the guest for a moment. False: it didn't come in 1 s. */
+static bool look_where(AccelCPUState *a, Watch *w)
+{
+    qatomic_store_release(&a->look, true);
+    pthread_kill(a->thread, SIG_IPI);
+    for (int i = 0; i < 1000; i++) {
+        g_usleep(1000);
+        if (!qatomic_load_acquire(&a->look)) {
+            w->at[w->looks].rip = a->rip;
+            w->at[w->looks].rsp = a->rsp;
+            w->at[w->looks].flags = a->flags;
+            w->looks++;
+            return true;
+        }
+    }
+    qatomic_set(&a->look, false);
+    return false;
+}
+
+/* The vCPUs' numbers, or NULL: the monitor has none, or not yet. */
+static const uint8_t *alive_numbers(unsigned int cpus, bool *told)
+{
+    uint64_t at = qatomic_load_acquire(&shared()->alive_at);
+    uint64_t size = cpus * MONITOR_ALIVE_STEP;
+    uint64_t end = rs->low_used;        /* It makes one heap of both spans. */
+
+    if (!at) {
+        return NULL;
+    }
+    if (at % sizeof(uint64_t) || at < AT_HEAP || at > end || size > end - at) {
+        if (!*told) {
+            warn_report("rootstock: the monitor says that its vCPUs' numbers "
+                        "are at 0x%" PRIx64 ", which is not in its memory: "
+                        "nobody looks whether one hangs", at);
+            *told = true;
+        }
+        return NULL;
+    }
+    return rs->low + at;
+}
+
+/* True: something hangs, and the log has it. */
+static bool look_at_hanging(Watch *watches, unsigned int cpus,
+                            const uint8_t *numbers)
+{
+    unsigned int hang = 0;
+
+    for (int look = 0; look < LOOKS; look++) {
+        if (look) {
+            g_usleep(100 * 1000);
+        }
+        for (unsigned int i = 0; i < cpus; i++) {
+            Watch *w = &watches[i];
+            AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
+
+            if (w->found != WATCH_HANGS) {
+                continue;
+            }
+            if (!a || !look_where(a, w)) {
+                w->found = a ? WATCH_NEVER_OUT : WATCH_NOT;
+            } else if (!look && w->at[0].flags & X86_FLAGS_IF) {
+                /* It takes interrupts, and there was none. */
+                w->found = WATCH_NOT;
+            }
+        }
+    }
+    /* Whoever stops the machine has the vCPUs out for a time of its own. */
+    if (!runstate_is_running()) {
+        return false;
+    }
+    for (unsigned int i = 0; i < cpus; i++) {
+        Watch *w = &watches[i];
+
+        if (w->found != WATCH_NOT && w->number !=
+            qatomic_read((uint64_t *)(numbers + i * MONITOR_ALIVE_STEP))) {
+            w->found = WATCH_NOT;
+        }
+        hang += w->found != WATCH_NOT;
+    }
+    if (!hang) {
+        return false;
+    }
+    warn_report("rootstock: %u of %u vCPUs hang: they never sleep and take no "
+                "interrupts", hang, cpus);
+    for (unsigned int i = 0; i < cpus; i++) {
+        Watch *w = &watches[i];
+        g_autoptr(GString) line = g_string_new(NULL);
+
+        if (w->found == WATCH_NOT) {
+            continue;
+        }
+        g_string_printf(line, "vCPU %u, for %u s:", i, w->still);
+        for (unsigned int look = 0; look < w->looks; look++) {
+            g_string_append_printf(line, "%s rip %" PRIx64 " rsp %" PRIx64
+                                   " flags %" PRIx64, look ? "," : "",
+                                   w->at[look].rip, w->at[look].rsp,
+                                   w->at[look].flags);
+        }
+        if (w->found == WATCH_NEVER_OUT) {
+            g_string_append_printf(line, "%s it does not come out of the "
+                                   "guest: it hangs in the host",
+                                   w->looks ? ";" : "");
+        }
+        info_report("rootstock: %s", line->str);
+    }
+    return true;
+}
+
+/* Costs one look at each number and at each thread's time a second. */
+static void *watch_thread(void *arg)
+{
+    g_autofree Watch *watches = g_new0(Watch, MONITOR_MAX_CPUS);
+    int64_t ticks[ALIVE_TICKS] = { 0 }, quiet = 0;
+    unsigned int cpus = current_machine->smp.cpus;
+    bool told = false;
+
+    for (uint64_t tick = 0;; tick++) {
+        const uint8_t *numbers;
+        unsigned int n = cpus, slot = tick % ALIVE_TICKS;
+        unsigned int last = (slot + ALIVE_TICKS - 1) % ALIVE_TICKS;
+        int64_t now, before = ticks[slot];
+        bool runs, hangs = false;
+
+        g_usleep(G_USEC_PER_SEC);
+        if (cpus < MONITOR_MAX_CPUS &&
+            qatomic_load_acquire(&rs->watched[cpus])) {
+            n++;                /* the monitor's own */
+        }
+        numbers = alive_numbers(n, &told);
+        runs = numbers && runstate_is_running();
+        now = clock_ns(CLOCK_MONOTONIC);
+        ticks[slot] = now;
+        for (unsigned int i = 0; i < n; i++) {
+            Watch *w = &watches[i];
+            AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
+            int64_t used = a && runs ? awake_ns(a) : 0;
+            int64_t first = w->used[slot];
+            uint64_t number = !runs ? 0 :
+                qatomic_read((uint64_t *)(numbers + i * MONITOR_ALIVE_STEP));
+
+            w->used[slot] = used;
+            w->still = used && w->used[last] && w->number == number ?
+                       w->still + 1 : 0;
+            w->number = number;
+            w->looks = 0;
+            /* The others soon wait for one that hangs. They belong to it. */
+            w->found = w->still &&
+                       used - w->used[last] >= (now - ticks[last]) / 6 * 5 ?
+                       WATCH_HANGS : WATCH_NOT;
+            hangs |= w->still >= ALIVE_TICKS &&
+                     used - first >= (now - before) / 6 * 5;
+        }
+        if (hangs && now >= quiet && look_at_hanging(watches, n, numbers)) {
+            quiet = now + 60 * NANOSECONDS_PER_SECOND;
+        }
+    }
+    return NULL;
+}
+
 /*
  * Runs until something is to be done under the BQL: what that is comes back
  * from monitor_call(), or is EXCP_INTERRUPT where @leave asks for it, or -1.
@@ -3024,6 +3259,7 @@ static int run_until(CPUState *cpu, const bool *leave)
 
         if (err == EINTR || err == EAGAIN) {
             qatomic_set(&run->immediate_exit, 0);
+            tell_where(cpu->accel);
             ret = EXCP_INTERRUPT;
             break;
         }
@@ -3087,7 +3323,7 @@ static void *own_thread(void *arg)
 {
     OwnCPU *own = arg;
 
-    take_signals();
+    take_signals(&own->a, own->index);
     qemu_mutex_lock(&own->lock);
     for (;;) {
         int ret;
@@ -3120,6 +3356,7 @@ static void *own_thread(void *arg)
         forget_late(&own->a, own->index);
         own->inside = false;
         qatomic_set(&own->a.run->immediate_exit, 0);
+        tell_where(&own->a);
         if (ret < 0) {
             own->runs = false;
         }
@@ -3596,7 +3833,7 @@ static void *vcpu_thread(void *arg)
     cpu->accel = g_new0(AccelCPUState, 1);
     make_vcpu(cpu->accel, cpu->cpu_index);
     cpu->vcpu_dirty = true;
-    take_signals();
+    take_signals(cpu->accel, cpu->cpu_index);
     cpu_thread_signal_created(cpu);
     qemu_guest_random_seed_thread_part2(cpu->random_seed);
 
@@ -3612,6 +3849,15 @@ static void *vcpu_thread(void *arg)
         }
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+    /*
+     * No machine that runs under Rootstock unplugs a vCPU. For one that did,
+     * this would have to wait for watch_thread(), which may look at it now.
+     */
+    qatomic_set(&rs->watched[cpu->cpu_index], NULL);
+    here = NULL;
+    if (cpu->accel->schedstat >= 0) {
+        close(cpu->accel->schedstat);
+    }
     munmap(cpu->accel->run, rs->run_size);
     close(cpu->accel->fd);
     g_free(cpu->accel);
@@ -3738,6 +3984,7 @@ static bool load_monitor(Error **errp)
 {
     const char *name = rs->monitor ?: "rootstock.bin";
     g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
+    g_autofree char *sum = NULL;
     g_autoptr(GError) err = NULL;
     MonitorImageHeader *h;
 
@@ -3766,6 +4013,11 @@ static bool load_monitor(Error **errp)
                    "of memory", path, h->memory);
         return false;
     }
+    /* Who reads the log has to know which of the monitors was at work. */
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, rs->image,
+                                      rs->image_size);
+    info_report("rootstock: the sha256 of the monitor's file begins with %.16s",
+                sum);
     return true;
 }
 
@@ -4333,6 +4585,8 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
                        QEMU_THREAD_DETACHED);
     set_slot(0, 0, LOW_SIZE, rs->low, 0);
     g_array_append_val(rs->slots, low);
+    qemu_thread_create(&thread, "rootstock-watch", watch_thread, NULL,
+                       QEMU_THREAD_DETACHED);
     qemu_add_exit_notifier(&notifier);
     store_open(ms);
     memory_listener_register(&rootstock_listener, &address_space_memory);

@@ -59,6 +59,9 @@ fi
 # one, and others have Hyper-V's call from Linux 5.17 on.
 run -monitor none "$@"
 grep -q "all tests passed" "$dir/log"
+if grep "vCPUs hang\|not in its memory" "$dir/log"; then
+    exit 1
+fi
 if grep "the TLB of one that waits\|a flush by call" "$dir/log"; then
     exit 1
 fi
@@ -212,7 +215,9 @@ python3 "$here/pages.py" "$dir/pages.so" "$dir" "$qemu" -M "$machine" \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
 # A vCPU that takes no interrupts and works is one that hangs.
-python3 "$here/alive.py" "$qemu" \
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/stuck.c" \
+    -o "$dir/stuck.so" -ldl
+python3 "$here/alive.py" "$dir/stuck.so" "$dir/monitor.bin" "$qemu" \
     -M "$machine" -accel rootstock,monitor="$dir/monitor.bin",x-x0= \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""QEMU answers while a vCPU hangs, and saves nothing of such a machine. One
-whose vCPU is only slow is saved whole, or not at all.
+"""A vCPU that hangs is in the log, with the place where it does, and none that
+works, sleeps or stands still with its machine. QEMU answers meanwhile, and
+saves nothing of such a machine. One whose vCPU is only slow is saved whole,
+or not at all.
 
-  alive.py QEMU'S COMMAND, with x-x0= at the end of -accel's
+  alive.py STUCK.SO MONITOR QEMU'S COMMAND, with x-x0= at the end of -accel's
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
 
+import hashlib
 import json
 import os
 import queue
@@ -19,20 +22,23 @@ import time
 
 import child
 
-HANG, SLOW = 9, 11
+HANG, MISPLACED, SLOW = 9, 10, 11
+INTERRUPTS = 1 << 9
 
 
 class Machine:
     """QEMU with the stand-in monitor, and what it says"""
 
-    def __init__(self, x0, *more):
+    def __init__(self, x0, *more, env=None, cpus=None):
         command = [a + str(x0) if a.endswith("x-x0=") else a
-                   for a in sys.argv[1:]]
+                   for a in sys.argv[3:]]
         self.qemu = subprocess.Popen(
             command + ["-monitor", "none", "-qmp", "stdio", *more],
-            stdin=subprocess.PIPE,
+            env={**os.environ, **(env or {})}, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             preexec_fn=child.goes_with_us)
+        if cpus:
+            os.sched_setaffinity(self.qemu.pid, cpus)
         self.lines, self.answers = queue.Queue(), queue.Queue()
         self.said = []
         for pipe, to in ((self.qemu.stderr, self.lines),
@@ -74,6 +80,22 @@ class Machine:
             if words in line:
                 return line
         return None
+
+    def report(self, seconds):
+        """The vCPUs that hang, with what is said of each"""
+        first = self.until("vCPUs hang", seconds)
+        assert first, "".join(self.said)
+        count, all_of_them = map(int, re.findall(r"(\d+) of (\d+)", first)[0])
+        found = {}
+        for _ in range(count):
+            line = self.until("rootstock: vCPU", 1)
+            assert line, "".join(self.said)
+            found[int(re.search(r"vCPU (\d+), for \d+ s:", line)[1])] = line
+        return found, all_of_them
+
+    def end(self):
+        self.qemu.kill()
+        self.qemu.wait()
 
 
 def stop_late(machine):
@@ -194,12 +216,36 @@ def main():
     slow_once()
     machine = Machine(HANG)
     machine.do("qmp_capabilities")
-    assert machine.until("vCPU 1 hangs", 20), "".join(machine.said)
-    # Only the first of them waits for the vCPU that hangs.
+    with open(sys.argv[2], "rb") as monitor:
+        name = hashlib.sha256(monitor.read()).hexdigest()[:16]
+    assert machine.until(f"monitor's file begins with {name}", 20), machine.said
+    places = {}
+    # The monitor's own vCPU is there only where the host has one to spare.
+    while line := machine.until("hangs at", 5 if not places else 1):
+        vcpu, at = re.search(r"vCPU (\d+) hangs at 0x(\w+)", line).groups()
+        places[int(vcpu)] = int(at, 16)
+    assert 1 in places, "".join(machine.said)
+    machine.do("stop")
+    assert not machine.until("vCPUs hang", 6), "".join(machine.said)
+    machine.do("cont")
+    begin = time.monotonic()
+    found, _ = machine.report(20)
+    took = time.monotonic() - begin
+    assert took > 2.5, took
+    assert found.keys() == places.keys(), "".join(machine.said)
+    for vcpu, line in found.items():
+        looks = re.findall(r"rip (\w+) rsp (\w+) flags (\w+)", line)
+        assert len(looks) == 3 and "host" not in line, line
+        for rip, rsp, flags in looks:
+            assert int(rip, 16) == places[vcpu], (line, places)
+            assert int(rsp, 16) and not int(flags, 16) & INTERRUPTS, line
+    # Whoever asks a machine that hangs gets answers, and an end.
     for limit in 3.5, 1, 1:
-        text, took = machine.do("human-monitor-command",
-                                **{"command-line": "info registers -a"})
-        assert took < limit and text.count("CPU#") == 4, (took, text)
+        text, took_it = machine.do("human-monitor-command",
+                                   **{"command-line": "info registers -a"})
+        assert took_it < limit and text.count("CPU#") == 4, (took_it, text)
+    # Once a minute is enough.
+    assert not machine.until("vCPUs hang", 8), "".join(machine.said)
     with tempfile.TemporaryDirectory() as place:
         path = os.path.join(place, "saved")
         stop_late(machine)
@@ -208,11 +254,38 @@ def main():
         assert machine.do("query-status")[0]["status"] == "paused"
         print("hangs: a save of it fails:", now["error-desc"])
         for command in "cont", "stop", "quit":
-            _, took = machine.do(command)
-            assert took < 3.5, (command, took)
+            _, took_it = machine.do(command)
+            assert took_it < 3.5, (command, took_it)
         machine.qemu.wait(5)
         load(path)
-    print("hangs: whoever asks such a machine gets answers, and an end")
+    print(f"hangs: vCPUs {sorted(found)} are in the log after {took:.1f} s, "
+          "each with its place")
+
+    # Half a CPU at best is left for it.
+    machine = Machine(HANG, cpus={min(os.sched_getaffinity(0))})
+    machine.do("qmp_capabilities")
+    found, _ = machine.report(30)
+    assert "rip" in found[1], "".join(machine.said)
+    machine.end()
+    print("hangs: one is found on a busy host too")
+
+    machine = Machine(HANG, env={"LD_PRELOAD": sys.argv[1],
+                                 "STUCK": "CPU 2/RS"})
+    machine.do("qmp_capabilities")
+    found, _ = machine.report(20)
+    assert "does not come out of the guest" in found[2], "".join(machine.said)
+    assert "rip" not in found[2] and "host" not in found[1], found
+    machine.end()
+    print("hangs: one that does so in the host is told apart")
+
+    machine = Machine(MISPLACED)
+    machine.do("qmp_capabilities")
+    misplaced = "which is not in its memory"
+    assert machine.until(misplaced, 20), "".join(machine.said)
+    assert not machine.until(misplaced, 3)
+    assert not any("vCPUs hang" in line for line in machine.said)
+    machine.end()
+    print("hangs: numbers out of the monitor's memory are not looked at")
 
 
 main()
