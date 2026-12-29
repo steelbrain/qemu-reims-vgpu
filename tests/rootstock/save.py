@@ -23,6 +23,7 @@ import clock
 
 SAVE = 4
 REFUSE = 5
+WIDEN = 13
 
 
 class Machine:
@@ -99,8 +100,8 @@ class Machine:
     def end(self, status):
         """What it said until it ended."""
         self.qemu.stdout.read()
-        assert self.qemu.wait(20) == status, self.qemu.returncode
         self.reader.join()
+        assert self.qemu.wait(20) == status, "".join(self.said)
         return "".join(self.said)
 
 
@@ -125,6 +126,24 @@ def disks_of(command):
     return files + [f + "-base" for f in files if os.path.exists(f + "-base")]
 
 
+def widens(command):
+    """The monitor asks for a machine with 48 bits of address, and another one
+    goes on from its state. A stop may come before that or behind it."""
+    for pause in None, 0, 0, 0.001, 0.002, 0.004, 0.01:
+        machine = Machine(command, WIDEN)
+        machine.ask("qmp_capabilities")
+        machine.wait("wants 48 bits")
+        if pause is not None:
+            time.sleep(pause)
+            try:
+                machine.ask("stop")
+                machine.ask("cont")
+            except AssertionError as error:
+                assert "QEMU has ended: 0" in str(error), error
+        went = machine.end(0)
+        assert "all tests passed" in went, went
+
+
 def main():
     path, older, marks, command = *sys.argv[1:4], sys.argv[4:]
 
@@ -134,6 +153,7 @@ def main():
     command += ["-drive", f"if=none,id=over,format=qcow2,file={over}"]
     disks = disks_of(command)
 
+    widens(command)
     machine = Machine(command, SAVE)
     machine.ask("qmp_capabilities")
     machine.wait("save now")

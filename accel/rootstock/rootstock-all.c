@@ -266,6 +266,9 @@ struct RootstockState {
     QemuCond park_cond;
     uint32_t parks;             /* the last park's number; never 0 */
     int64_t park_failed;        /* when a vCPU last was too late; ms, or 0 */
+    QEMUBH *widen;              /* asked for by the monitor: widen() */
+    bool wants_wide;            /* and not done yet; atomic */
+    unsigned int not_wide;      /* so often it could not be done */
 
     SavedState *saved;          /* on its way out or in */
     bool loads;                 /* the machine is one that was saved */
@@ -2351,7 +2354,12 @@ static uint32_t cpu_midr(const MonitorImageHeader *image)
     return midr;
 }
 
-static void write_boot(void)
+/*
+ * For a machine at its start or reset. Or, @wider, for the same machine in a new
+ * monitor: what QEMU's copies of the registers say is no matter then, and the
+ * lines stay as they are, as a device may move one at any time.
+ */
+static void write_boot(bool wider)
 {
     MachineState *ms = current_machine;
     MachineClass *mc = MACHINE_GET_CLASS(ms);
@@ -2359,6 +2367,8 @@ static void write_boot(void)
     ARMCPU *cpu = ARM_CPU(first_cpu);
     MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
     MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+    const MonitorBoot was = *boot;
+    size_t lines = offsetof(MonitorShared, irq_cpu);
     MemoryRegionSection ram;
     uint64_t gicd, gicr, cache;
     int khz;
@@ -2393,7 +2403,13 @@ static void write_boot(void)
 
     memset(rs->low + AT_IMAGE, 0, image->memory);
     memcpy(rs->low + AT_IMAGE, rs->image, rs->image_size);
-    memset(rs->low + AT_SHARED, 0, sizeof(MonitorShared));
+    QEMU_BUILD_BUG_ON(offsetof(MonitorShared, level) != 0 ||
+                      offsetof(MonitorShared, irq_cpu) !=
+                      sizeof(shared()->level) + sizeof(shared()->raised));
+    if (!wider) {
+        memset(rs->low + AT_SHARED, 0, lines);
+    }
+    memset(rs->low + AT_SHARED + lines, 0, sizeof(MonitorShared) - lines);
     *boot = (MonitorBoot) {
         .magic = MONITOR_MAGIC,
         .version = MONITOR_VERSION,
@@ -2404,21 +2420,22 @@ static void write_boot(void)
         .shared = { AT_SHARED, sizeof(MonitorShared) },
         .ram = { ram.offset_within_address_space, ms->ram_size },
         .low_base = 1ULL << rs->low_bit,
-        .arm_entry = env->pc,
-        .arm_x0 = rs->x0_set ? rs->x0 : env->xregs[0],
+        .arm_entry = wider ? was.arm_entry : env->pc,
+        .arm_x0 = wider ? was.arm_x0 : rs->x0_set ? rs->x0 : env->xregs[0],
         .counter_hz = cpu->gt_cntfrq_hz,
         .tsc_hz = khz * 1000ULL,
         .pa_bits = rs->low_bit,
         .spis = rs->spis,
         .gicd = gicd,
         .gicr = gicr,
-        .firmware = firmware_span(ram.mr, env->pc),
+        .firmware = wider ? was.firmware : firmware_span(ram.mr, env->pc),
         .engine = rs->engine,
         .store_len = rs->store_fd < 0 ? 0 : rs->store_size,
         .cpu_numbers = cpu_numbers(image),
         .midr = cpu_midr(image),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
+        .wide = wider ? MONITOR_WIDE : MONITOR_MAY_WIDEN,
     };
     memory_region_unref(ram.mr);
     rs->booted = true;
@@ -2928,6 +2945,11 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         }
         a->parked = true;
         return EXCP_INTERRUPT;
+    case MONITOR_CALL_WIDER:
+        /* It waits for the park as one that sleeps does. */
+        qatomic_set(&rs->wants_wide, true);
+        qemu_bh_schedule(rs->widen);
+        return 0;
     case MONITOR_CALL_SAVE:
         /* KVM takes this one where there is a file. */
         return 0;
@@ -3856,22 +3878,19 @@ static void copy_registers(CPUState *cpu, const MonitorRegisters *r)
 /* Where a vCPU was too late nobody waits for it again so soon. */
 #define PARK_AGAIN 30000
 
-/*
- * Reads the registers of all vCPUs into QEMU's copies. What cannot be read
- * stays as it was: at a start that is the state there.
- */
-static void park(void)
+/* False: they can't be asked to. True: those that were not too late are. */
+static bool park_all(void)
 {
     int64_t end = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + PARK_TIME, left;
     CPUState *cpu;
 
     if (qatomic_read(&rs->ended) || rs->parking) {
-        return;
+        return false;
     }
     CPU_FOREACH(cpu) {
         /* Not started, or the monitor has not said that it can do it */
         if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
-            return;
+            return false;
         }
     }
 
@@ -3913,7 +3932,20 @@ static void park(void)
         warn_report("rootstock: the monitor's own vCPU did not come to a stop "
                     "in time");
     }
+    return true;
+}
 
+/*
+ * Reads the registers of all vCPUs into QEMU's copies. What cannot be read
+ * stays as it was: at a start that is the state there.
+ */
+static void park(void)
+{
+    CPUState *cpu;
+
+    if (!park_all()) {
+        return;
+    }
     CPU_FOREACH(cpu) {
         if (cpu->accel->parked) {
             copy_registers(cpu, registers(cpu->cpu_index));
@@ -4092,6 +4124,9 @@ static void state_changed(void *opaque, bool running, RunState state)
         rs->ran = true;
         counter_goes_on();
         release();
+        if (qatomic_read(&rs->wants_wide)) {
+            qemu_bh_schedule(rs->widen);
+        }
     }
     own_go(running);
     if (!running) {
@@ -4161,42 +4196,145 @@ static bool rootstock_cpu_thread_is_idle(CPUState *cpu)
     return false;
 }
 
+/* A new monitor, once all vCPUs are out of the guest. @wider: write_boot() */
+static void new_monitor(bool wider)
+{
+    bool there = rs->own->there;
+
+    if (there) {
+        own_hold();
+    }
+    own_reset();
+    if (rs->store_fd >= 0) {
+        store_hold(INT_MAX);
+        tell_ahead();
+    }
+    rs->ended = false;
+    rs->park_failed = 0;
+    qatomic_set(&rs->wants_wide, false);
+    rs->not_wide = 0;
+    write_tables();
+    write_boot(wider);
+    if (rs->store_fd >= 0) {
+        qatomic_set(&rs->store_held, false);
+    }
+    own_release();
+}
+
 /* All vCPUs are out of the guest. The first one is told of a reset first. */
 static void rootstock_synchronize_post_reset(CPUState *cpu)
 {
     if (cpu == first_cpu) {
-        bool there = rs->own->there;
-
-        if (there) {
-            own_hold();
-        }
-        own_reset();
-        if (rs->store_fd >= 0) {
-            store_hold(INT_MAX);
-            tell_ahead();
-        }
-        rs->ended = false;
-        rs->park_failed = 0;
-        write_tables();
-        write_boot();
-        if (rs->store_fd >= 0) {
-            qatomic_set(&rs->store_held, false);
-        }
-        own_release();
+        new_monitor(false);
     }
     cpu->vcpu_dirty = true;
     cpu->accel->parked = false;
 }
 
-/* Where the monitor looks for the state that it is to go on from */
-static void show_state(const SavedState *saved)
+/* Has the monitor go on from there instead of beginning with a reset. */
+static void go_on_from(const uint8_t *state, uint32_t len)
 {
     MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
 
-    memcpy(rs->low + AT_STATE, saved->state, saved->len);
-    boot->state = (MonitorSpan) {
-        AT_STATE, ROUND_UP(saved->len, 4 * KiB)
-    };
+    boot->state = (MonitorSpan) { AT_STATE, ROUND_UP(len, 4 * KiB) };
+    memset(rs->low + AT_STATE, 0, boot->state.len);
+    memcpy(rs->low + AT_STATE, state, len);
+}
+
+/*
+ * The monitor's state once all vCPUs have parked, for a monitor that goes on
+ * from there. NULL: there is none, and @errp says why.
+ */
+static const uint8_t *parked_state(uint32_t *size, Error **errp)
+{
+    uint64_t at = shared()->state_at, len = shared()->state_len;
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
+            error_setg(errp, "the VM has only just been started, and can't be "
+                       "saved yet");
+            return NULL;
+        }
+        if (!is_parked(cpu->accel, cpu->cpu_index)) {
+            error_setg(errp, "vCPU %d has not come to a stop between two "
+                       "instructions", cpu->cpu_index);
+            return NULL;
+        }
+    }
+    if (rs->own->there && !is_parked(&rs->own->a, rs->own->index)) {
+        error_setg(errp, "the monitor's own vCPU has not come to a stop");
+        return NULL;
+    }
+    if (!len || len > MONITOR_STATE_LEN || at < AT_IMAGE ||
+        at > LOW_SIZE - len) {
+        error_setg(errp, "the monitor has not saved its state");
+        return NULL;
+    }
+    *size = len;
+    return rs->low + at;
+}
+
+/*
+ * A kernel with 48 bits of address in each half has begun, as those of most
+ * Linux distributions are. For that the monitor lays out its memory in another
+ * way, so another one takes the machine over: from the state that this one has
+ * once all vCPUs are parked, as if the machine had been saved and loaded. The
+ * guest's memory, the devices and the translation file stay as they are.
+ *
+ * If the machine has just been stopped that comes first, for a save it may be,
+ * and this once it runs again. A reset begins with a monitor that may be asked
+ * for it.
+ */
+static void widen(void *opaque)
+{
+    enum { TRIES = 5, AGAIN = 1 };                      /* seconds */
+    static QEMUTimer *again;
+    g_autofree uint8_t *state = NULL;
+    const uint8_t *there = NULL;
+    Error *err = NULL;
+    uint32_t len = 0;
+    CPUState *cpu;
+
+    if (!qatomic_read(&rs->wants_wide) || !runstate_is_running()) {
+        return;
+    }
+    if (park_all()) {
+        there = parked_state(&len, &err);
+    } else {
+        error_setg(&err, "its vCPUs could not be stopped");
+    }
+    if (qatomic_read(&rs->ended) || !runstate_is_running()) {
+        /* Somebody else has the machine now, and lets the vCPUs go on. */
+        error_free(err);
+        return;
+    }
+    if (!there) {
+        release();
+        if (++rs->not_wide < TRIES) {
+            error_free(err);
+            if (!again) {
+                again = timer_new_ms(QEMU_CLOCK_REALTIME, widen, NULL);
+            }
+            timer_mod(again, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                             AGAIN * 1000);
+            return;
+        }
+        error_prepend(&err, "rootstock: this guest needs 48 bits of address, "
+                      "and the machine can't be made anew for that: ");
+        error_report_err(err);
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return;
+    }
+    state = g_memdup2(there, len);
+    print_log();
+
+    new_monitor(true);
+    CPU_FOREACH(cpu) {
+        cpu->vcpu_dirty = true;
+    }
+    go_on_from(state, len);
+    release();
 }
 
 /*
@@ -4212,7 +4350,7 @@ static void rootstock_synchronize_post_init(CPUState *cpu)
         return;
     }
     rs->resumes = false;
-    show_state(saved);
+    go_on_from(saved->state, saved->len);
     memcpy(shared()->level, saved->level, sizeof(saved->level));
     memcpy(shared()->raised, saved->raised, sizeof(saved->raised));
 }
@@ -4497,9 +4635,9 @@ static bool look_at_files(SavedState *saved, const char **names, Error **errp)
 static bool put_state(void *opaque, Error **errp)
 {
     SavedState *saved = rs->saved;
-    uint64_t at = shared()->state_at, len = shared()->state_len;
     const char *names[MAX_FILES];
-    CPUState *cpu;
+    const uint8_t *state;
+    uint32_t len;
 
     if (!rs->saving) {
         error_setg(errp, "a VM is saved to a file of its own, by a migration, "
@@ -4510,32 +4648,15 @@ static bool put_state(void *opaque, Error **errp)
         error_setg(errp, "the VM has run while it was being saved");
         return false;
     }
-    CPU_FOREACH(cpu) {
-        if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
-            error_setg(errp, "the VM has only just been started, and can't be "
-                       "saved yet");
-            return false;
-        }
-        if (!is_parked(cpu->accel, cpu->cpu_index)) {
-            error_setg(errp, "vCPU %d has not come to a stop between two "
-                       "instructions", cpu->cpu_index);
-            return false;
-        }
-    }
-    if (rs->own->there && !is_parked(&rs->own->a, rs->own->index)) {
-        error_setg(errp, "the monitor's own vCPU has not come to a stop");
-        return false;
-    }
-    if (!len || len > MONITOR_STATE_LEN || at < AT_IMAGE ||
-        at > LOW_SIZE - len) {
-        error_setg(errp, "the monitor has not saved its state");
+    state = parked_state(&len, errp);
+    if (!state) {
         return false;
     }
     describe_machine(saved);
     memcpy(saved->level, shared()->level, sizeof(saved->level));
     memcpy(saved->raised, shared()->raised, sizeof(saved->raised));
     memset(saved->state, 0, sizeof(saved->state));
-    memcpy(saved->state, rs->low + at, len);
+    memcpy(saved->state, state, len);
     saved->len = len;
     rs->tied = true;
     return look_at_files(saved, names, errp);
@@ -4582,7 +4703,7 @@ static bool monitor_looks(const SavedState *saved, Error **errp)
     if (!(image->own_cpus & MONITOR_LOOKS)) {
         return true;            /* It can only say it when it is to run. */
     }
-    show_state(saved);
+    go_on_from(saved->state, saved->len);
     boot->looks_only = true;
     boot->store_len = 0;
     boot->own_cpus = 0;
@@ -4822,6 +4943,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     accel_blocker_init();
     qemu_mutex_init(&rs->log_lock);
     qemu_cond_init(&rs->park_cond);
+    rs->widen = qemu_bh_new(widen, NULL);
     qemu_add_vm_change_state_handler_prio(state_changed, NULL, INT_MAX);
     add_stats_callbacks(STATS_PROVIDER_KVM, query_stats, query_stats_schemas);
     /* The debugger may look, but not step: it is not let in without this. */

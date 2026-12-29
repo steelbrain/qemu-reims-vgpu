@@ -61,6 +61,7 @@ void *memcpy(void *to, const void *from, size_t n)
 #define HANG     9
 #define MISPLACED 10
 #define SLOW     11
+#define WIDEN    13
 #define STATE_LEN 5000
 
 struct frame { u64 rip, cs, flags, rsp, ss; };
@@ -1320,6 +1321,13 @@ static void to_be_saved(void)
     shared->state_len = STATE_LEN;
     shared->state_at = (u64)state;
     slow = boot->arm_x0 == SLOW;
+    if (boot->arm_x0 == WIDEN) {
+        say("wants 48 bits", 0, 0, 0);
+        call(MONITOR_CALL_WIDER);
+        for (;;) {
+            asm volatile("pause");
+        }
+    }
     for (;;) {
         old = parks;
         say("save now", 0, 0, 0);
@@ -1460,6 +1468,8 @@ void start(MonitorBoot *b, u64 cpu)
 
     boot = b;
     shared = (MonitorShared *)b->shared.at;
+    /* A stop may ask for a park before was_saved() has looked at them. */
+    keeps = b->state.len != 0;
     if (b->magic != MONITOR_MAGIC || b->version != MONITOR_VERSION ||
         shared->log_end || ready) {
         call(MONITOR_CALL_CRASH);
@@ -1503,6 +1513,10 @@ void start(MonitorBoot *b, u64 cpu)
     if (boot->arm_x0 == LOOK) {
         wait_for_debugger();
     }
+    if (boot->wide != (boot->arm_x0 == WIDEN && boot->state.len ?
+                       MONITOR_WIDE : MONITOR_MAY_WIDEN)) {
+        crash("this machine is wide in way %", boot->wide, 0, 0);
+    }
     if (boot->state.len) {
         if (boot->arm_x0 == REFUSE) {
             say("not this one", 0, 0, 0);
@@ -1520,7 +1534,8 @@ void start(MonitorBoot *b, u64 cpu)
         say("all tests passed, off", 0, 0, 0);
         leave(MONITOR_CALL_OFF);
     }
-    if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW) {
+    if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW ||
+        boot->arm_x0 == WIDEN) {
         to_be_saved();
     }
     if (boot->arm_x0 == HANG || boot->arm_x0 == MISPLACED) {

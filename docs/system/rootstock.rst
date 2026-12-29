@@ -70,9 +70,11 @@ A guest
   qemu-system-aarch64 -M virt -accel rootstock -smp 4 -m 1G -nographic \
     -kernel Image -append console=ttyAMA0
 
-The monitor has 47 bits of address for the guest, so a Linux kernel for 48 does
-not start. The CPU is the monitor's own: of ``-cpu`` only the name counts, the
-number that a guest reads in ``MIDR_EL1``, and what the CPU can do stays the same.
+A Linux kernel for 48 bits of address, as most distributions have, starts like
+any other: once it asks for them, the machine goes on in a monitor that is laid
+out for that. A monitor that is too old for it refuses such a kernel. The CPU is
+the monitor's own: of ``-cpu`` only the name counts, the number that a guest reads
+in ``MIDR_EL1``, and what the CPU can do stays the same.
 
 The monitor's memory is not the guest's. It takes up to half of what the host has
 beside the guest's RAM, at least 1 GiB and at most 4 GiB, as it needs it.
