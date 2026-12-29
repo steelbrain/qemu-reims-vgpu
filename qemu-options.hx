@@ -28,7 +28,7 @@ DEF("machine", HAS_ARG, QEMU_OPTION_machine, \
     "-machine [type=]name[,prop=value[,...]]\n"
     "                selects emulated machine ('-machine help' for list)\n"
     "                property accel=accel1[:accel2[:...]] selects accelerator\n"
-    "                supported accelerators are kvm, xen, hvf, nitro, nvmm, whpx, mshv or tcg (default: tcg)\n"
+    "                supported accelerators are kvm, xen, hvf, nitro, nvmm, whpx, mshv, rootstock or tcg (default: tcg)\n"
     "                vmport=on|off|auto controls emulation of vmport (default: auto)\n"
     "                dump-guest-core=on|off include guest memory in a core dump (default=on)\n"
     "                mem-merge=on|off controls memory merge support (default: on)\n"
@@ -70,7 +70,7 @@ SRST
 
     ``accel=accels1[:accels2[:...]]``
         This is used to enable an accelerator. Depending on the target
-        architecture, kvm, xen, hvf, nitro, nvmm, whpx, mshv or tcg can be
+        architecture, kvm, xen, hvf, nitro, nvmm, whpx, mshv, rootstock or tcg can be
         available. By default, tcg is used. If there is more than one
         accelerator specified, the next one is used if the previous one
         fails to initialize.
@@ -241,7 +241,7 @@ ERST
 
 DEF("accel", HAS_ARG, QEMU_OPTION_accel,
     "-accel [accel=]accelerator[,prop=value[,...]]\n"
-    "                select accelerator (kvm, xen, hvf, nitro, nvmm, whpx, mshv or tcg; use 'help' for a list)\n"
+    "                select accelerator (kvm, xen, hvf, nitro, nvmm, whpx, mshv, rootstock or tcg; use 'help' for a list)\n"
     "                igd-passthru=on|off (enable Xen integrated Intel graphics passthrough, default=off)\n"
     "                kernel-irqchip=on|off|split controls accelerated irqchip support (default=on)\n"
     "                kvm-shadow-mem=size of KVM shadow MMU in bytes\n"
@@ -252,11 +252,15 @@ DEF("accel", HAS_ARG, QEMU_OPTION_accel,
     "                eager-split-size=n (KVM Eager Page Split chunk size, default 0, disabled. ARM only)\n"
     "                notify-vmexit=run|internal-error|disable,notify-window=n (enable notify VM exit and set notify window, x86 only)\n"
     "                thread=single|multi (enable multi-threaded TCG)\n"
-    "                device=path (KVM device path, default /dev/kvm)\n", QEMU_ARCH_ALL)
+    "                device=path (KVM device path, default /dev/kvm)\n"
+    "                monitor=file (Rootstock's monitor, default rootstock.bin)\n"
+    "                store=file (Rootstock's translation file, default by the machine's uuid)\n"
+    "                store-size=size (its limit, default 64G or a tenth of the disk's room)\n"
+    "                check=on|abi|version (say whether this host can run it, and end)\n", QEMU_ARCH_ALL)
 SRST
 ``-accel name[,prop=value[,...]]``
     This is used to enable an accelerator. Depending on the target
-    architecture, kvm, xen, hvf, nitro, nvmm, whpx, mshv or tcg can be available.
+    architecture, kvm, xen, hvf, nitro, nvmm, whpx, mshv, rootstock or tcg can be available.
     By default, tcg is used. If there is more than one accelerator
     specified, the next one is used if the previous one fails to
     initialize.
@@ -322,6 +326,37 @@ SRST
         PAGE_SIZE respectively. Be wary of specifying a higher size as it will
         have an impact on the memory. By default, this feature is disabled
         (eager-split-size=0).
+
+    ``monitor=file``
+        The monitor that Rootstock starts in the virtual machine, which
+        translates the guest. Without it, ``rootstock.bin`` beside QEMU's
+        firmware is used.
+
+    ``store=file``
+        The file in which Rootstock keeps the guest's translated code from
+        one start to the next, one for each virtual machine. It is made if
+        it is missing. If the file cannot be written or read, the guest goes
+        on without it. Without the option its name is the machine's uuid
+        (that of ``vmapple,uuid=`` or ``-uuid``), in the directory that the
+        environment variable ``ROOTSTOCK_STORE`` names or else in
+        ``rootstock`` in the user's cache directory (``$XDG_CACHE_HOME``, or
+        ``~/.cache``); a machine without a uuid has none. A start names the
+        files there that no start has used for 60 days, and deletes nothing.
+        An empty ``store=`` turns the file off.
+
+    ``store-size=size``
+        That file is not made longer than this. The default is 64G, but at
+        most a tenth of what its disk has free.
+
+    ``check=on|abi|version``
+        Says in one sentence on standard output whether this host can run
+        Rootstock, and ends, with 0 if it can, 1 if it cannot, and 2 if that
+        cannot be told. It looks at KVM, the CPU, the host's clock and the
+        monitor's file, and starts no guest: ``-machine none -accel
+        rootstock,check=on``. A CPU that nobody has tried gets a test of a
+        second. With a version of macOS in place of ``on``, as ``check=27.3``,
+        it is 2 too if nobody has tried that macOS. ``check=abi`` only compares the monitor's
+        file with this QEMU, and needs no KVM.
 
     ``notify-vmexit=run|internal-error|disable,notify-window=n``
         Enables or disables notify VM exit support on x86 host and specify
