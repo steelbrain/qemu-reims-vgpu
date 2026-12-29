@@ -18,7 +18,7 @@
  * REFUSE it does not go on.
  * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places, and
  * LOOKS where it tells before it runs whether it would go on, and NUMBERS where
- * it is to hear how the CPUs are numbered.
+ * it is to hear how the CPUs are numbered, NAMES what their MIDR_EL1 reads.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1499,6 +1499,7 @@ void start(MonitorBoot *b, u64 cpu)
     say("start %, % vCPUs of the monitor's own", ++*starts, b->own_cpus, 0);
     say("mwait leaves the machine: %", b->mwait_leaves, 0, 0);
     say("the CPUs are numbered in way %", b->cpu_numbers, 0, 0);
+    say("the CPUs' name is to be #", b->midr, 0, 0);
     if (boot->arm_x0 == LOOK) {
         wait_for_debugger();
     }

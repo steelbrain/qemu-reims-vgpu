@@ -2333,6 +2333,24 @@ static uint32_t cpu_numbers(const MonitorImageHeader *image)
     return MONITOR_CPUS_IN_A_ROW;
 }
 
+/*
+ * What the guest reads in MIDR_EL1: what the board or the user gave the CPUs, or
+ * 0, with which the monitor shows a number of its own.
+ */
+static uint32_t cpu_midr(const MonitorImageHeader *image)
+{
+    static bool told;
+    uint32_t midr = GET_IDREG(&ARM_CPU(first_cpu)->isar, MIDR);
+
+    if (midr && !(image->own_cpus & MONITOR_NAMES_CPU) && !told) {
+        told = true;
+        info_report("rootstock: the monitor '%s' gives the guest a CPU number "
+                    "of its own (MIDR_EL1), not this machine's",
+                    rs->monitor ?: "rootstock.bin");
+    }
+    return midr;
+}
+
 static void write_boot(void)
 {
     MachineState *ms = current_machine;
@@ -2398,6 +2416,7 @@ static void write_boot(void)
         .engine = rs->engine,
         .store_len = rs->store_fd < 0 ? 0 : rs->store_size,
         .cpu_numbers = cpu_numbers(image),
+        .midr = cpu_midr(image),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
     };

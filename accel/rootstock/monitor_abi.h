@@ -25,6 +25,8 @@
 #define MONITOR_LOOKS 0x200
 /* And there: it knows cpu_numbers of the boot's. */
 #define MONITOR_NUMBERS_CPUS 0x400
+/* And there: it knows midr of the boot's. One without this shows its own number, whatever stands there. */
+#define MONITOR_NAMES_CPU 0x1000
 /* In cpu_numbers of the boot: CPU n is n % 16 in affinity 0 and n / 16 in affinity 1, or n in affinity 0. */
 #define MONITOR_CPUS_BY_16 0
 #define MONITOR_CPUS_IN_A_ROW 1
@@ -85,6 +87,9 @@ typedef struct MonitorBoot {
     uint32_t own_cpus;
     /* Not 0 where the CPU leaves the machine for mwait and mwaitx: KVM did not take KVM_X86_DISABLE_EXITS_MWAIT. */
     uint32_t mwait_leaves;
+    uint32_t free_392;
+    /* What MIDR_EL1 reads, or 0 for the monitor's own number. A machine that goes on from `state` keeps the one that it has shown. */
+    uint32_t midr;
 } MonitorBoot;
 
 #define MONITOR_LOG_LEN (16384 - 496)
@@ -173,7 +178,7 @@ enum MonitorCall {
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
-static_assert(sizeof(MonitorBoot) == 392, "MonitorBoot");
+static_assert(sizeof(MonitorBoot) == 400, "MonitorBoot");
 static_assert(offsetof(MonitorBoot, image) == 16, "image");
 static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
@@ -185,6 +190,7 @@ static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
 static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
 static_assert(offsetof(MonitorBoot, mwait_leaves) == 388, "mwait_leaves");
+static_assert(offsetof(MonitorBoot, midr) == 396, "midr");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");

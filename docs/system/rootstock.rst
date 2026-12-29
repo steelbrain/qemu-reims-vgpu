@@ -71,7 +71,8 @@ A guest
     -kernel Image -append console=ttyAMA0
 
 The monitor has 47 bits of address for the guest, so a Linux kernel for 48 does
-not start. The CPU is the monitor's own: ``-cpu`` changes nothing.
+not start. The CPU is the monitor's own: of ``-cpu`` only the name counts, the
+number that a guest reads in ``MIDR_EL1``, and what the CPU can do stays the same.
 
 The monitor's memory is not the guest's. It takes up to half of what the host has
 beside the guest's RAM, at least 1 GiB and at most 4 GiB, as it needs it.

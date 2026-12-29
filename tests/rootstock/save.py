@@ -320,6 +320,13 @@ def main():
     went = Machine(old, SAVE, "-incoming", f"file:{path}").go_on().end(0)
     assert "all tests passed" in went
 
+    # The name of the CPUs is none of the state's: the monitor has it in its own.
+    as_then()
+    named = command + ["-cpu", "max,midr=0x410fd490"]
+    went = Machine(named, SAVE, "-incoming", f"file:{path}").go_on().end(0)
+    assert "all tests passed" in went
+    assert "name is to be 0x410fd490" in went, went
+
     # One that was saved under TCG is refused with a sentence.
     if "tcg" in subprocess.run([command[0], "-accel", "help"], text=True,
                                stdout=subprocess.PIPE).stdout.split():

@@ -127,6 +127,8 @@ static void cpu_max_initfn(Object *obj)
         unset_feature(&cpu->env, ARM_FEATURE_PMU);
         /* For the debugger's way through the guest's page tables */
         FIELD_DP64_IDREG(&cpu->isar, ID_AA64MMFR0, TGRAN16, 1);
+        /* No name of its own: the monitor's, unless a machine gives one */
+        SET_IDREG(&cpu->isar, MIDR, 0);
     }
 }
 

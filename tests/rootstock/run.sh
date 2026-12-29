@@ -12,7 +12,7 @@ trap 'rm -r "$dir"' EXIT
 # --emit-relocs shows an absolute address, which would be wrong where it runs.
 build() {
 ${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -DNUMBERS=${3:-1} \
-    -std=gnu11 -O2 -Wall -Wextra \
+    -DNAMES=${4:-1} -std=gnu11 -O2 -Wall -Wextra \
     -Wno-unused-parameter -ffreestanding \
     -fpie -fcf-protection=none -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-jump-tables -mno-red-zone \
@@ -349,6 +349,21 @@ for of in "16 1 in way 0" "17 1 in way $row" "16 0 in way 0" "17 0 "; do
         exit 1
     fi
     grep "$said" "$dir/log"
+done
+
+# And it hears what MIDR_EL1 is to read: 0 where nobody has said it, for its own.
+# One that doesn't know it runs all the same.
+for of in "1 0x0 max" "1 0x410fd490 max,midr=0x410fd490" "0 0x41 max,midr=65"
+do
+    knows=${of%% *} cpu=${of##* } said=${of#* }
+    build 1 1 1 "$knows"
+    if timeout 60 "$qemu" -M "$machine" -m 4G -smp 4 -display none -cpu "$cpu" \
+        -accel rootstock,monitor="$dir/monitor.bin",x-x0=8 -monitor none \
+        -serial none -bios "$dir/firmware.bin" "$@" > "$dir/log" 2>&1; then
+        exit 1
+    fi
+    grep "name is to be ${said% *}\$" "$dir/log"
+    test $(grep -c "gives the guest a CPU number" "$dir/log") = $((1 - knows))
 done
 build 1
 
