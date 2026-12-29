@@ -250,6 +250,45 @@ mv "$dir/store" "$dir/read"
 wait $!
 grep -q "all tests passed" "$dir/log"
 grep "reads of the translation file\|came too early\|longest call" "$dir/log"
+# No vCPU waits for the file, whatever holds a read up: here half a second. First
+# on a file system that can't read without waiting, then on one whose way to do so
+# waits where a page isn't there. What was written can only be lost once the disk
+# has it.
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/late.c" -o "$dir/late.so" -ldl
+for LATE in any ahead; do
+    export LATE
+    rm -f "$dir/store"
+    python3 - "$dir/store" <<'EOF' &
+import os
+import sys
+import time
+
+begin = time.monotonic()
+while not os.path.exists(sys.argv[1]) and time.monotonic() < begin + 20:
+    time.sleep(0.01)
+fd = os.open(sys.argv[1], os.O_RDONLY)
+while os.path.exists(sys.argv[1]) and time.monotonic() < begin + 60:
+    os.fdatasync(fd)
+    time.sleep(0.01)
+EOF
+    export LD_PRELOAD="$dir/late.so"
+    run -monitor none "$@"
+    unset LD_PRELOAD
+    rm -f "$dir/store"
+    wait $!
+    grep -q "all tests passed" "$dir/log"
+    longest=$(sed -n 's/.*the longest call for reads took \([0-9]*\) ns.*/\1/p' \
+        "$dir/log" | sort -n | tail -n 1)
+    echo "$longest ns at most for a call, with reads that wait: $LATE"
+    test "$longest" -lt 250000000
+done
+# Not each host has such a file system.
+if grep -q "file are tried without waiting" "$dir/log"; then
+    grep "of 5000 reads were done by the first" "$dir/log"
+    if grep "5000 of 5000 reads were done by the first" "$dir/log"; then
+        exit 1
+    fi
+fi
 # A call for a place that has no read stops the machine.
 limit=,x-x0=7
 {

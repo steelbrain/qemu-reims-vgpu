@@ -161,6 +161,12 @@ typedef struct SavedState {
     uint64_t end;               /* SAVED_END, behind all else */
 } SavedState;
 
+/* What a thread has read, until a thread frees it: spend() */
+typedef struct FetchBuffer {
+    QSLIST_ENTRY(FetchBuffer) next;
+    uint8_t bytes[];
+} FetchBuffer;
+
 /* A part of the translation file that a thread reads for the monitor */
 typedef struct Fetch {
     uint64_t at, len;
@@ -168,7 +174,7 @@ typedef struct Fetch {
         state;
     bool stale;                 /* the file was written there meanwhile */
     int64_t when;               /* it was asked for or done; microseconds */
-    uint8_t *buffer;            /* what it has read, if FETCH_DONE */
+    FetchBuffer *buffer;        /* what it has read, if FETCH_DONE */
 } Fetch;
 
 /* What is wanted beyond that is wanted again soon, if it still is then. */
@@ -226,7 +232,6 @@ struct RootstockState {
     uint64_t store_limit;       /* as the user gave it, or 0 */
     int store_fd;               /* -1: none */
     uint64_t store_size;
-    uint8_t *store_look;        /* all_in_memory() asks about it, or NULL */
     QemuMutex store_lock;       /* of the fields below */
     QemuCond store_cond;
     MonitorItem items[MONITOR_ITEMS]; /* the list that is done now */
@@ -242,8 +247,9 @@ struct RootstockState {
     int store_call;             /* an eventfd for MONITOR_CALL_SAVE */
     bool store_held;            /* no more lists: the machine stands */
     bool writes;                /* the thread for lists is at one */
-    enum { READ_NOWAIT, READ_LOOKS, READ_BLIND } at_once;
-    QemuMutex fetch_lock;       /* of these */
+    bool at_once;               /* the file can be read without waiting */
+    QSLIST_HEAD(, FetchBuffer) spent; /* atomic: to be freed */
+    QemuMutex fetch_lock;       /* of these. A vCPU never waits for it. */
     QemuCond fetch_cond;        /* there is something to fetch */
     Fetch fetches[FETCHES];
     bool fetch_failed;          /* and the user was told of it */
@@ -332,7 +338,6 @@ static RootstockState *rs;
 static uint64_t host_memory(void);
 static uint64_t monitor_memory(uint64_t guest);
 static uint64_t monitor_heap_end(uint64_t size);
-static uint64_t store_pages(void);
 static void own_hold(void);
 static void own_release(void);
 
@@ -1141,10 +1146,17 @@ static bool item_do(const MonitorItem *item)
  * host's kernel.
  *
  * What is to be read the vCPU reads by itself, on its own thread, if the host
- * has it in memory. That takes a microsecond or two, and waking a thread much
- * longer on a busy host. What has to come from the disk a thread reads into a
- * buffer of its own, and the vCPU asks again later and takes it from there. So
- * nobody but a vCPU in its call ever writes to the monitor's memory.
+ * has it in memory and its file system can read without waiting. That takes some
+ * microseconds, and waking a thread much longer on a busy host. All else a
+ * thread reads into a buffer of its own, and the vCPU asks again later and takes
+ * it from there. So nobody but a vCPU in its call ever writes to the monitor's
+ * memory.
+ *
+ * In that call the vCPU takes no interrupts, so nothing there may wait: not for
+ * the disk or the file system, nor for a lock that another thread may hold as it
+ * loses its CPU, nor for the one of the process's memory, which asking by
+ * mincore() or freeing a large buffer takes. The monitor asks again soon, and
+ * translates by itself what it can't have in time.
  */
 
 /* As many as a disk serves at once with a gain; most of the time all sleep. */
@@ -1186,10 +1198,29 @@ static bool list_waits(void)
            qatomic_load_acquire(&shared()->given) != shared()->saved;
 }
 
+/* Leaves @buffer, or NULL, to a thread that may wait: free_spent() */
+static void spend(FetchBuffer *buffer)
+{
+    if (buffer) {
+        QSLIST_INSERT_HEAD_ATOMIC(&rs->spent, buffer, next);
+    }
+}
+
+/* On a thread that reads, without fetch_lock */
+static void free_spent(void)
+{
+    QSLIST_HEAD(, FetchBuffer) spent;
+    FetchBuffer *buffer, *next;
+
+    QSLIST_MOVE_ATOMIC(&spent, &rs->spent);
+    QSLIST_FOREACH_SAFE(buffer, &spent, next, next) {
+        g_free(buffer);
+    }
+}
+
 static void drop_fetch(Fetch *f)
 {
-    g_free(f->buffer);
-    f->buffer = NULL;
+    spend(g_steal_pointer(&f->buffer));
     f->state = FETCH_NONE;
 }
 
@@ -1292,113 +1323,80 @@ static bool read_can_be(const MonitorItem *item)
     return true;
 }
 
-/*
- * Whether a read there finds all in memory. cachestat() cannot say it: it
- * counts pages too that are on their way from the disk, for which a read waits.
- * The mapping is there to be asked about, and nobody looks into it.
- */
-static bool all_in_memory(uint64_t at, uint64_t len)
-{
-    const uint64_t page = qemu_real_host_page_size();
-    uint64_t from = ROUND_DOWN(at, page);
-    unsigned int n = DIV_ROUND_UP(at + len - from, page);
-    unsigned char is[MiB / (4 * KiB) + 1];
-
-    if (n > sizeof(is) || !rs->store_look ||
-        mincore(rs->store_look + from, n * page, is) < 0) {
-        return false;
-    }
-    for (unsigned int i = 0; i < n; i++) {
-        if (!(is[i] & 1)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool look_at_store(void)
-{
-    void *look = mmap(NULL, store_pages(), PROT_NONE, MAP_SHARED, rs->store_fd,
-                      0);
-
-    rs->store_look = look == MAP_FAILED ? NULL : look;
-    return rs->store_look;
-}
-
-/* Finds out how to read what is in memory without waiting for the disk. */
+/* Finds out whether what is in memory can be read without waiting. */
 static void try_reads(void)
 {
     g_autofree uint8_t *page = g_malloc(4 * KiB);
     struct iovec to = { page, 4 * KiB };
-    const char *how;
 
-    if (preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
-        errno == EAGAIN) {
-        rs->at_once = READ_NOWAIT;
-        how = "are tried without waiting";
-    } else if (look_at_store() && pread(rs->store_fd, page, 4 * KiB, 0) >= 0 &&
-               all_in_memory(0, 4 * KiB)) {
-        /* Not every file system knows it: bcachefs and NFS do not. */
-        rs->at_once = READ_LOOKS;
-        how = "look first whether they would wait";
-    } else {
-        rs->at_once = READ_BLIND;
-        how = "all go through a thread first";
-    }
-    info_report("rootstock: reads of the translation file %s", how);
+    /*
+     * Not every file system knows it: bcachefs and NFS do not. Before Linux 6.5
+     * there is no cachestat() to say when it would wait even so. And it may
+     * wait to store the time of access, where that is not to be had without:
+     * store_no_atime().
+     */
+    rs->at_once = (preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
+                   errno == EAGAIN) && in_memory(0, 4 * KiB) >= 0 &&
+                  fcntl(rs->store_fd, F_GETFL) & O_NOATIME;
+    info_report("rootstock: reads of the translation file %s", rs->at_once ?
+                "are tried without waiting" : "all go through a thread");
 }
 
 /*
  * A read of what is not in memory. 1: a thread has read it since the last call,
  * and here it is. 2: that has failed. 3: a thread is still to read it, or there
- * is no place for that now.
+ * is no place for that now, or the lock is held, and then @held is set.
  */
-static uint32_t fetch(const MonitorItem *item)
+static uint32_t fetch(const MonitorItem *item, bool *held)
 {
-    g_autofree uint8_t *buffer = NULL;
+    FetchBuffer *buffer = NULL;
     Fetch *place = NULL;
+    uint32_t answer = 0;
 
-    WITH_QEMU_LOCK_GUARD(&rs->fetch_lock) {
-        drop_old_fetches();
-        for (unsigned int i = 0; i < FETCHES; i++) {
-            Fetch *f = &rs->fetches[i];
+    if (qemu_mutex_trylock(&rs->fetch_lock)) {
+        *held = true;
+        return 3;
+    }
+    for (unsigned int i = 0; i < FETCHES && !answer; i++) {
+        Fetch *f = &rs->fetches[i];
 
-            if (f->state == FETCH_NONE) {
-                if (!place || place->state != FETCH_NONE) {
-                    place = f;
-                }
-            } else if (f->at == item->to && f->len == item->len) {
-                if (!fetch_is_over(f)) {
-                    return 3;
-                }
-                buffer = g_steal_pointer(&f->buffer);
-                f->state = FETCH_NONE;
-                if (!buffer) {
-                    return 2;
-                }
-                break;
-            } else if (fetch_is_over(f) &&
-                       (!place || (place->state != FETCH_NONE &&
-                                   f->when < place->when))) {
+        if (f->state == FETCH_NONE) {
+            if (!place || place->state != FETCH_NONE) {
                 place = f;
             }
-        }
-        if (!buffer) {
-            if (place) {
-                drop_fetch(place);
-                *place = (Fetch) {
-                    .at = item->to,
-                    .len = item->len,
-                    .state = FETCH_WAITS,
-                    .when = g_get_monotonic_time(),
-                };
-                qemu_cond_signal(&rs->fetch_cond);
+        } else if (f->at == item->to && f->len == item->len) {
+            if (fetch_is_over(f)) {
+                buffer = g_steal_pointer(&f->buffer);
+                f->state = FETCH_NONE;
+                answer = buffer ? 1 : 2;
+            } else {
+                answer = 3;
             }
-            return 3;
+        } else if (fetch_is_over(f) &&
+                   (!place || (place->state != FETCH_NONE &&
+                               f->when < place->when))) {
+            place = f;
         }
     }
-    memcpy(rs->low + item->at, buffer, item->len);
-    return 1;
+    if (!answer) {
+        if (place) {
+            drop_fetch(place);
+            *place = (Fetch) {
+                .at = item->to,
+                .len = item->len,
+                .state = FETCH_WAITS,
+                .when = g_get_monotonic_time(),
+            };
+            qemu_cond_signal(&rs->fetch_cond);
+        }
+        answer = 3;
+    }
+    qemu_mutex_unlock(&rs->fetch_lock);
+    if (buffer) {
+        memcpy(rs->low + item->at, buffer->bytes, item->len);
+        spend(buffer);
+    }
+    return answer;
 }
 
 /* Under fetch_lock: what was asked for first, or NULL */
@@ -1458,10 +1456,18 @@ static void *fetch_thread(void *arg)
     QEMU_LOCK_GUARD(&rs->fetch_lock);
     for (;;) {
         Fetch *f = next_fetch();
-        uint8_t *buffer;
+        FetchBuffer *buffer;
 
         if (!f) {
-            if (drop_old_fetches()) {
+            bool left = drop_old_fetches();
+
+            if (qatomic_read(&rs->spent.slh_first)) {
+                qemu_mutex_unlock(&rs->fetch_lock);
+                free_spent();
+                qemu_mutex_lock(&rs->fetch_lock);
+                continue;
+            }
+            if (left) {
                 qemu_cond_timedwait(&rs->fetch_cond, &rs->fetch_lock,
                                     FETCH_KEEPS / 1000);
             } else {
@@ -1472,9 +1478,10 @@ static void *fetch_thread(void *arg)
         /* Nobody takes its place before it is done. */
         f->state = FETCH_BEGUN;
         qemu_mutex_unlock(&rs->fetch_lock);
+        free_spent();
         read_around(f->at, f->len);
-        buffer = g_malloc(f->len);
-        if (!store_read(buffer, f->at, f->len)) {
+        buffer = g_malloc(sizeof(*buffer) + f->len);
+        if (!store_read(buffer->bytes, f->at, f->len)) {
             g_free(g_steal_pointer(&buffer));
         }
         qemu_mutex_lock(&rs->fetch_lock);
@@ -1488,36 +1495,38 @@ static void *fetch_thread(void *arg)
     return NULL;
 }
 
-/* What of @item the host has in memory: how many of its first bytes */
-static ssize_t read_at_once(const MonitorItem *item)
+/*
+ * Whether all pages of a read are in memory, or on their way there from the
+ * disk. To ask takes no lock and begins nothing.
+ */
+static bool may_be_read(uint64_t at, uint64_t len)
+{
+    const uint64_t page = qemu_real_host_page_size();
+    uint64_t from = ROUND_DOWN(at, page), end = ROUND_UP(at + len, page);
+
+    return in_memory(from, end - from) >= (int64_t)(end - from);
+}
+
+/*
+ * RWF_NOWAIT alone is not enough: for a page that isn't there it begins to read
+ * ahead, and where memory is short that waits until some is free. For a page
+ * that is still on its way it does nothing, and says so.
+ *
+ * 1: it is there. 2: it never will be. 3: the monitor may ask again. With @held
+ * the lock was held at a read before, and nobody looks again in this call.
+ */
+static uint32_t read_one(const MonitorItem *item, bool *held)
 {
     struct iovec to = { rs->low + item->at, item->len };
 
-    switch (rs->at_once) {
-    case READ_NOWAIT:
-        return preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT);
-    case READ_LOOKS:
-        /*
-         * A page that goes in between is waited for. That is right, only slow,
-         * and rare: nobody had wanted it for long.
-         */
-        if (all_in_memory(item->to, item->len)) {
-            return pread(rs->store_fd, to.iov_base, to.iov_len, item->to);
-        }
-        break;
-    case READ_BLIND:
-        break;
-    }
-    return -1;
-}
-
-/* 1: it is there. 2: it never will be. 3: the monitor may ask again. */
-static uint32_t read_one(const MonitorItem *item)
-{
     if (!read_can_be(item)) {
         return 2;
     }
-    return read_at_once(item) == item->len ? 1 : fetch(item);
+    if (rs->at_once && may_be_read(item->to, item->len) &&
+        preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT) == item->len) {
+        return 1;
+    }
+    return *held ? 3 : fetch(item, held);
 }
 
 /*
@@ -1528,6 +1537,7 @@ static void reads_now(uint32_t place, uint32_t count)
 {
     uint64_t at = qatomic_load_acquire(&shared()->reads_at);
     MonitorItem *items;
+    bool held = false;
 
     if (rs->store_fd < 0 || at < AT_HEAP || at % 8 ||
         at > rs->low_used - MONITOR_ITEMS * sizeof(*items)) {
@@ -1546,7 +1556,7 @@ static void reads_now(uint32_t place, uint32_t count)
             store_broken("read that it calls for", item.what);
             return;
         }
-        qatomic_store_release(&items[i].done, read_one(&item));
+        qatomic_store_release(&items[i].done, read_one(&item, &held));
     }
 }
 
@@ -1628,11 +1638,6 @@ static void store_exit(Notifier *n, void *data)
     tell_ahead();
 }
 
-static uint64_t store_pages(void)
-{
-    return ROUND_UP(rs->store_size, qemu_real_host_page_size());
-}
-
 /*
  * Gives the file the length that it keeps. It is as long as the user allows, or
  * 64 GiB but not more than a tenth of what the disk has free, and never cut.
@@ -1686,8 +1691,8 @@ static bool store_lengthen(Error **errp)
 /*
  * A read of a file that was written since the last one stores the time of
  * access, and a vCPU that reads would wait for the file system's journal with
- * that. The host refuses it for the file of somebody else: then it is as
- * before. Whatever reads or maps the file does so by this one descriptor.
+ * that. The host refuses it for the file of somebody else: then all reads go
+ * through a thread. Whatever reads the file does so by this one descriptor.
  */
 static void store_no_atime(void)
 {

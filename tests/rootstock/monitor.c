@@ -657,7 +657,7 @@ static void check_empty(u64 at, u64 size)
 /* The file has batch 1 at FAR, and the rest is as it is. */
 static void reads(void)
 {
-    u64 len = FILE_LEN, t, i, j, k, most = 0, at_once = 0;
+    u64 len = FILE_LEN, t, i, j, k, most = 0, at_once = 0, sum = 0;
     const struct { u64 to, at, len; } bad[] = {
         { READ_TO, len, 4096 },
         { READ_TO, len - 4096, 4097 },
@@ -692,6 +692,7 @@ static void reads(void)
                   READS[n].done, 0);
         }
         t = now() - t;
+        sum += t;
         most = t > most ? t : most;
         for (j = 0; j < size; j += j < 8 || j + 9 > size ? 1 : size - j - 8) {
             u64 word = 1ULL << 32 | (at + j) / 8;
@@ -701,8 +702,9 @@ static void reads(void)
             }
         }
     }
-    say("% of 5000 reads were done by the first call, the longest took % ns",
-        at_once, ns(most), 0);
+    say("% of 5000 reads were done by the first call, one took % ns, the "
+        "longest %", at_once, ns(sum / 5000), ns(most));
+    sum = 0;
     /* All places at once, in two calls */
     for (k = 0; k < 20; k++) {
         for (i = 0; i < MONITOR_ITEMS; i++) {
@@ -713,6 +715,31 @@ static void reads(void)
         t = now();
         call_for(0, MONITOR_ITEMS / 2 + k);
         call_for(MONITOR_ITEMS / 2 + k, MONITOR_ITEMS / 2 - k);
+        /* What is still missing together, as the monitor asks */
+        for (u64 left = 1, end = now() + boot->tsc_hz * 20; left; ) {
+            u64 then = now() + boot->tsc_hz / 20000;
+
+            for (i = left = 0; i < MONITOR_ITEMS; i++) {
+                left += READS[i].done == 3;
+            }
+            if (!left) {
+                break;
+            }
+            if (now() > end) {
+                crash("% of many reads were not done", left, 0, 0);
+            }
+            again += left;
+            while (now() < then) {
+                asm volatile("pause");
+            }
+            for (i = 0; i < MONITOR_ITEMS; i++) {
+                if (READS[i].done == 3) {
+                    call_for(i, 1);
+                }
+            }
+        }
+        t = now() - t;
+        most = !k || t < most ? t : most;
         for (i = 0; i < MONITOR_ITEMS; i++) {
             u64 *p = (u64 *)(READ_TO + (i << 20)), word = i * 512;
             u64 last = (i % 16 + 1) * 512 - 1;
@@ -722,10 +749,11 @@ static void reads(void)
                 crash("read % of many brought # and #", i, p[0], p[last]);
             }
         }
-        t = now() - t;
+        sum += t;
     }
-    say("% reads together took % ns, and % calls so far came too early",
-        MONITOR_ITEMS, ns(t), again);
+    say("% reads together took % ns, and % at the quickest", MONITOR_ITEMS,
+        ns(sum / 20), ns(most));
+    say("% calls for reads so far came too early", again, 0, 0);
     say("the longest call for reads took % ns", ns(longest), 0, 0);
 }
 
