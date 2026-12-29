@@ -46,6 +46,7 @@
 #include "system/rootstock.h"
 #include "system/runstate.h"
 #include "system/system.h"
+#include "system/vcpu-gate.h"
 #include "host.h"
 #include "lines.h"
 #include "log-later.h"
@@ -70,6 +71,9 @@ QEMU_BUILD_BUG_ON(AT_TABLES + TABLES_SIZE > AT_BOOT);
 QEMU_BUILD_BUG_ON(AT_BOOT + sizeof(MonitorBoot) > AT_SHARED);
 QEMU_BUILD_BUG_ON(AT_SHARED + sizeof(MonitorShared) > AT_IMAGE);
 QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
+
+/* A shorter hold than this the guest's clocks may see. In ms */
+#define CLOCK_STOPS_AFTER 5
 
 #define PTE_P   (1ULL << 0)
 #define PTE_W   (1ULL << 1)
@@ -96,7 +100,9 @@ QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
     F(WHvCancelRunVirtualProcessor) \
     F(WHvGetVirtualProcessorRegisters) \
     F(WHvSetVirtualProcessorRegisters) \
-    F(WHvRequestInterrupt)
+    F(WHvRequestInterrupt) \
+    F(WHvSuspendPartitionTime) \
+    F(WHvResumePartitionTime)
 
 static struct {
 #define CALL(name) typeof(name) *name;
@@ -164,6 +170,7 @@ struct AccelCPUState {
     /* In the call MONITOR_CALL_PARKED, from which only release() lets it on */
     bool parked;
     bool there;                 /* the platform has the vCPU */
+    VcpuGateSlot gate;
     /* The last access that it was to make again, and how often it came out */
     uint64_t again_rip, again_at;
     unsigned int agains;
@@ -1159,6 +1166,33 @@ static int handle_exit(AccelCPUState *a, unsigned int index,
     }
 }
 
+/* For who holds the guest: on any thread, with no lock. */
+static void gate_kick(void *opaque)
+{
+    CPUState *cpu = opaque;
+
+    whp.WHvCancelRunVirtualProcessor(rs->partition, cpu->cpu_index, 0);
+}
+
+/*
+ * Has the machine's clocks stand, and its timers with them, while all vCPUs are
+ * out of the guest. The platform refuses that if one is not.
+ */
+static bool clock_stop(void)
+{
+    return SUCCEEDED(whp.WHvSuspendPartitionTime(rs->partition));
+}
+
+/*
+ * They go on from where they stood, so there is no time to take off, and nothing
+ * of ours compares the host's clock with them. If this fails, they go on with
+ * the first vCPU that runs.
+ */
+static void clock_go_on(int64_t ns)
+{
+    whp.WHvResumePartitionTime(rs->partition);
+}
+
 /*
  * Runs until something is to be done under the BQL: what that is comes back
  * from monitor_call(), or is EXCP_INTERRUPT where @leave asks for it, or -1.
@@ -1182,10 +1216,12 @@ static int run_until(CPUState *cpu, const bool *leave)
             ret = EXCP_INTERRUPT;
             break;
         }
+        vcpu_gate_enter(&cpu->accel->gate);
         accel_cpu_ioctl_begin(cpu);
         hr = whp.WHvRunVirtualProcessor(rs->partition, cpu->cpu_index, &out,
                                         sizeof(out));
         accel_cpu_ioctl_end(cpu);
+        vcpu_gate_leave(&cpu->accel->gate);
         if (FAILED(hr)) {
             finish_log();
             error_report("rootstock: running a vCPU: error 0x%08lx",
@@ -1408,6 +1444,7 @@ static void *vcpu_thread(void *arg)
     cpu->thread_id = qemu_get_thread_id();
     current_cpu = cpu;
     cpu->accel = g_new0(AccelCPUState, 1);
+    vcpu_gate_add(&cpu->accel->gate, cpu);
     cpu->vcpu_dirty = true;
     cpu_thread_signal_created(cpu);
     qemu_guest_random_seed_thread_part2(cpu->random_seed);
@@ -1424,6 +1461,7 @@ static void *vcpu_thread(void *arg)
         }
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+    vcpu_gate_remove(&cpu->accel->gate);
     if (cpu->accel->there) {
         MUST(WHvDeleteVirtualProcessor, rs->partition, cpu->cpu_index);
     }
@@ -1735,6 +1773,8 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     rs = ROOTSTOCK_ACCEL(as);
     object_property_add_child(OBJECT(ms), "rootstock", OBJECT(rs));
     accel_blocker_init();
+    vcpu_gate_init(gate_kick);
+    vcpu_gate_set_clock(CLOCK_STOPS_AFTER, clock_stop, clock_go_on);
     qemu_mutex_init(&rs->log_lock);
     qemu_cond_init(&rs->park_cond);
     qemu_add_vm_change_state_handler_prio(state_changed, NULL, INT_MAX);
