@@ -159,6 +159,7 @@
 #include "system/runstate-action.h"
 #include "system/system.h"
 #include "system/tcg.h"
+#include "system/vcpu-gate.h"
 #include "system/whpx.h"
 #include "block/thread-pool.h"
 #include "hw/nvram/fw_cfg.h"
@@ -299,6 +300,9 @@ struct ReimsGraphicsPCIState {
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
     Notifier host_wake; /* the guest's clock at the host's wake */
     QEMUTimer *whole_second; /* and at the host's next whole second */
+    /* And where holds have made it late: what it was told of, in ns, atomic */
+    QEMUBH *clock_late_bh;
+    int64_t left_out_told;
     NotifierWithReturn mig_notifier;
     NotifierWithReturn precopy_notifier;
     bool mig_notifier_added;
@@ -1528,6 +1532,46 @@ static void reims_graphics_guest_sets_clock_cb(void *ctx, bool sets)
 {
     BQL_LOCK_GUARD();
     qemu_set_guest_sets_clock(sets);
+}
+
+/* So late the guest's time of day may be by what its clocks left out. In ns */
+#define CLOCK_LATE_MAX (NANOSECONDS_PER_SECOND / 2)
+
+/*
+ * The library's guest_hold, on a thread of its own that may hold its locks: by
+ * the gate alone, never the BQL (system/vcpu-gate.h). The accelerator can have
+ * the guest's clocks leave out a long hold, so the guest is told to set its
+ * time of day each time that comes to half a second. That is on the main loop,
+ * as nothing of the library's is called here.
+ */
+static bool reims_graphics_guest_hold_cb(void *ctx, bool hold)
+{
+    ReimsGraphicsPCIState *s = ctx;
+    bool lasted;
+
+    if (hold) {
+        return vcpu_gate_hold();
+    }
+    lasted = vcpu_gate_release();
+    if (vcpu_gate_left_out() - qatomic_read(&s->left_out_told) >=
+        CLOCK_LATE_MAX) {
+        qemu_bh_schedule(s->clock_late_bh);
+    }
+    return lasted;
+}
+
+/*
+ * Whether the library may hold the guest. Not on a Mac yet, though its gate is
+ * there: no macOS guest has run on a Mac with holds. The library then says in
+ * its log what may be lost, as it does where there is no gate.
+ */
+static bool reims_graphics_can_hold(void)
+{
+#ifdef CONFIG_DARWIN
+    return false;
+#else
+    return vcpu_gate_can_hold();
+#endif
 }
 
 /* The teardown's, under the BQL: every route goes, and none is taken after. */
@@ -3021,6 +3065,18 @@ static void reims_graphics_pci_await_second(ReimsGraphicsPCIState *s)
     timer_mod(s->whole_second, second * NANOSECONDS_PER_SECOND);
 }
 
+/* Nothing where the device has closed. A stopped VM is told as it runs. */
+static void reims_graphics_pci_clock_late_bh(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    qatomic_set(&s->left_out_told, vcpu_gate_left_out());
+    if (s->vm_state && runstate_is_running()) {
+        rvg_graphics_device_resumed(s->device);
+        reims_graphics_pci_await_second(s);
+    }
+}
+
 /*
  * At QEMU's quit, once the main loop ended and vm_shutdown stopped the VM for
  * good, its vCPUs paused, with the BQL held: the device is torn down while
@@ -3707,6 +3763,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
         .guest_sets_clock = reims_graphics_guest_sets_clock_cb,
+        .guest_hold =
+            reims_graphics_can_hold() ? reims_graphics_guest_hold_cb : NULL,
     };
     /* Each display's window, its callbacks' ctx the display's head. */
     RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
@@ -3876,6 +3934,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     s->event_bh = qemu_bh_new(reims_graphics_event_bh, s);
     s->pool_bh = qemu_bh_new(reims_graphics_pool_bh, s);
     s->watch_bh = qemu_bh_new(reims_graphics_watch_bh, s);
+    s->clock_late_bh = qemu_bh_new(reims_graphics_pci_clock_late_bh, s);
     status = rvg_graphics_device_create(&config, &s->device);
     if (status != RVG_OK) {
         error_setg(errp, "%s: rvg_graphics_device_create: %s",
@@ -4078,6 +4137,10 @@ static void reims_graphics_pci_finalize(Object *obj)
     }
     g_ptr_array_free(s->pool_pieces, true);
     reims_pool_asks_destroy(&s->pool_asks);
+    if (s->clock_late_bh) {
+        qemu_bh_delete(s->clock_late_bh);
+        s->clock_late_bh = NULL;
+    }
     if (s->watch_bh) {
         qemu_bh_delete(s->watch_bh);
     }
