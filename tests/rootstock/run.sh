@@ -245,11 +245,19 @@ while os.path.exists(sys.argv[1]) and time.monotonic() < begin + 60:
     time.sleep(0.0005)
 EOF
 : > "$dir/log"
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/around.c" \
+    -o "$dir/around.so" -ldl
+export LD_PRELOAD="$dir/around.so"
 run -monitor none "$@"
+unset LD_PRELOAD
 mv "$dir/store" "$dir/read"
 wait $!
 grep -q "all tests passed" "$dir/log"
 grep "reads of the translation file\|came too early\|longest call" "$dir/log"
+# What was read before and is missing again gets less than a whole block.
+if ! grep -q "5000 of 5000 reads were done by the first" "$dir/log"; then
+    grep "read around: [1-9][0-9]* whole blocks and [1-9]" "$dir/log"
+fi
 # No vCPU waits for the file, whatever holds a read up: here half a second. First
 # on a file system that can't read without waiting, then on one whose way to do so
 # waits where a page isn't there. What was written can only be lost once the disk

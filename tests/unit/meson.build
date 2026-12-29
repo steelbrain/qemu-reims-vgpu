@@ -39,6 +39,8 @@ tests = {
   # all code tested by test-rootstock-ahead is inside
   # accel/rootstock/ahead-room.h
   'test-rootstock-ahead': [],
+  # and by test-rootstock-around inside accel/rootstock/read-around.h
+  'test-rootstock-around': [],
   # and by test-rootstock-pages inside accel/rootstock/next-block.h
   'test-rootstock-pages': [],
   # and by test-rootstock-lines inside accel/rootstock/lines.h

@@ -29,6 +29,7 @@
 #include <sys/utsname.h>
 #include <linux/kvm.h>
 
+#include "qemu/bitmap.h"
 #include "qemu/cutils.h"
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
@@ -70,6 +71,7 @@
 #include "log-later.h"
 #include "monitor_abi.h"
 #include "next-block.h"
+#include "read-around.h"
 
 /*
  * The monitor's own memory, one mapping at guest-physical 0. The pages the
@@ -253,6 +255,7 @@ struct RootstockState {
     QemuCond fetch_cond;        /* there is something to fetch */
     Fetch fetches[FETCHES];
     bool fetch_failed;          /* and the user was told of it */
+    unsigned long *around;      /* atomic bits: the blocks read before */
 
     /* Under the BQL, but for `park_over`, which vCPUs look at without it */
     unsigned int parking;       /* vCPUs that are still on their way */
@@ -995,6 +998,7 @@ static void read_ahead(uint64_t at, uint64_t end, unsigned int start,
             }
             n = MIN(n, rs->ahead_limit - rs->ahead_read);
         }
+        around_seen(rs->around, at, at + n);
         here = MIN(MAX(in_memory(at, n), 0), n);
         if (here < n) {
             posix_fadvise(rs->store_fd, at, n, POSIX_FADV_WILLNEED);
@@ -1301,6 +1305,9 @@ static void forget_fetches(const MonitorItem *item)
     if (item->what != MONITOR_DO_WRITE && item->what != MONITOR_DO_GIVE_BACK) {
         return;
     }
+    if (item->to <= rs->store_size && item->len <= rs->store_size - item->to) {
+        around_changed(rs->around, item->to, item->to + item->len);
+    }
     QEMU_LOCK_GUARD(&rs->fetch_lock);
     for (unsigned int i = 0; i < FETCHES; i++) {
         Fetch *f = &rs->fetches[i];
@@ -1506,18 +1513,19 @@ static bool store_read(uint8_t *to, uint64_t at, uint64_t len)
 }
 
 /*
- * What lies beside a piece is mostly wanted soon after it. The kernel's own way
- * to read ahead is not for this file: it marks a page in front of the end of
- * what it has read, and whoever comes to that page begins the next read, be it
- * a vCPU that finds all it wants in memory. This leaves no marks.
+ * Reads what lies beside a piece too: read-around.h. The kernel's own way to read
+ * ahead is not for this file: it marks a page in front of the end of what it has
+ * read, and whoever comes to that page begins the next read, be it a vCPU that
+ * finds all it wants in memory. This leaves no marks.
  */
 static void read_around(uint64_t at, uint64_t len)
 {
-    const uint64_t block = 128 * KiB;
-    uint64_t from = ROUND_DOWN(at, block);
+    uint64_t end = at + len, from;
 
-    posix_fadvise(rs->store_fd, from, ROUND_UP(at + len, block) - from,
-                  POSIX_FADV_WILLNEED);
+    while (at < end) {
+        at = around_next(rs->around, at, end, &from);
+        posix_fadvise(rs->store_fd, from, at - from, POSIX_FADV_WILLNEED);
+    }
 }
 
 static void *fetch_thread(void *arg)
@@ -1927,9 +1935,10 @@ static void store_open(MachineState *ms)
     qemu_cond_init(&rs->store_cond);
     qemu_mutex_init(&rs->ahead_lock);
     qemu_cond_init(&rs->ahead_cond);
+    rs->store_size = lseek(rs->store_fd, 0, SEEK_END);
+    rs->around = bitmap_new(around_blocks(rs->store_size));
     qemu_thread_create(&thread, "rootstock-ahead", ahead_thread, NULL,
                        QEMU_THREAD_DETACHED);
-    rs->store_size = lseek(rs->store_fd, 0, SEEK_END);
     store_threads();
     qemu_add_exit_notifier(&notifier);
 }
