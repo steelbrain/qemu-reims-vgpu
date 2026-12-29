@@ -270,6 +270,7 @@ unset LD_PRELOAD
 mv "$dir/store" "$dir/read"
 wait $!
 grep -q "all tests passed" "$dir/log"
+grep "asks for a read of the translation file" "$dir/log"
 grep "reads of the translation file\|came too early\|longest call" "$dir/log"
 # What was read before and is missing again gets less than a whole block.
 if ! grep -q "5000 of 5000 reads were done by the first" "$dir/log"; then

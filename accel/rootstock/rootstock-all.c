@@ -165,6 +165,11 @@ typedef struct SavedState {
     uint64_t end;               /* SAVED_END, behind all else */
 } SavedState;
 
+/* How a vCPU's ask for a read of the translation file went */
+enum {
+    READ_AT_ONCE, READ_NOT_THERE, READ_WOULD_WAIT, READ_NOT_TRIED, N_READS
+};
+
 /* What a thread has read, until a thread frees it: spend() */
 typedef struct FetchBuffer {
     QSLIST_ENTRY(FetchBuffer) next;
@@ -255,6 +260,7 @@ struct RootstockState {
     /* How a vCPU reads what the host has in memory */
     enum { READ_BLIND, READ_NOWAIT, READ_LOOKS } at_once;
     uint8_t *store_look;        /* for READ_LOOKS: all_in_memory() */
+    unsigned int reads[N_READS]; /* atomic: how they went, for the log */
     QSLIST_HEAD(, FetchBuffer) spent; /* atomic: to be freed */
     QemuMutex fetch_lock;       /* of these. A vCPU never waits for it. */
     QemuCond fetch_cond;        /* there is something to fetch */
@@ -1415,6 +1421,25 @@ static bool read_can_be(const MonitorItem *item)
     return true;
 }
 
+/* For the end of the log and for a reset */
+static void tell_reads(void)
+{
+    unsigned int n[N_READS], all = 0;
+
+    for (int how = 0; how < N_READS; how++) {
+        n[how] = qatomic_xchg(&rs->reads[how], 0);
+        all += n[how];
+    }
+    if (all) {
+        info_report("rootstock: of %u asks for a read of the translation "
+                    "file %u were done at once, %u had pieces that were not in "
+                    "memory, %u would have waited though all was there, and %u "
+                    "went to a thread untried", all, n[READ_AT_ONCE],
+                    n[READ_NOT_THERE], n[READ_WOULD_WAIT],
+                    n[READ_NOT_TRIED]);
+    }
+}
+
 /*
  * Whether all of a read is in memory, by the mapping that is there to be asked
  * about: nobody looks into it. A page on its way from the disk does not count.
@@ -1710,9 +1735,13 @@ static uint32_t read_one(const MonitorItem *item, ReadSteps *steps)
             n = preadv2(rs->store_fd, &to, 1, item->to, looks ? 0 : RWF_NOWAIT);
             step_done(steps, &steps->copy);
         }
+        qatomic_inc(&rs->reads[n == item->len ? READ_AT_ONCE :
+                               there ? READ_WOULD_WAIT : READ_NOT_THERE]);
         if (n == item->len) {
             return 1;
         }
+    } else {
+        qatomic_inc(&rs->reads[READ_NOT_TRIED]);
     }
     return steps->held ? 3 : fetch(item, steps);
 }
@@ -1847,6 +1876,7 @@ static void store_exit(Notifier *n, void *data)
                     rs->store_path);
     }
     tell_ahead();
+    tell_reads();
 }
 
 /*
@@ -4281,6 +4311,7 @@ static void new_monitor(uint32_t wide, const uint8_t *state, uint32_t len)
     if (rs->store_fd >= 0) {
         store_hold(INT_MAX);
         tell_ahead();
+        tell_reads();
     }
     rs->ended = false;
     rs->park_failed = 0;
