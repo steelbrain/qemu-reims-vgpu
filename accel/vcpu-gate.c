@@ -232,7 +232,7 @@ static void vcpu_gate_goes_on(void)
  */
 static bool vcpu_gate_wait(VcpuGateSlot *slot)
 {
-    int64_t left, now, stop_in;
+    int64_t left, now, stop_in, ran_out = 0;
     bool goes;
 
     qemu_mutex_lock(&gate.lock);
@@ -248,9 +248,7 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
             left = gate.limit - vcpu_gate_seen(slot, now);
         }
         if (left <= 0) {
-            error_report_once("the guest was held for %" PRId64 " ms, and runs "
-                              "on: a write of its own may be lost",
-                              (now - slot->waits_since) / SCALE_MS);
+            ran_out = now - slot->waits_since;
             vcpu_gate_goes_on();
             put_back_vcpus();
             gate.overrun = true;
@@ -280,6 +278,11 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
         qatomic_set(&slot->in_guest, true);
     }
     qemu_mutex_unlock(&gate.lock);
+    /* Without the lock: this blocks where the log's disk or reader is late. */
+    if (ran_out) {
+        error_report_once("the guest was held for %" PRId64 " ms, and runs on: "
+                          "a write of its own may be lost", ran_out / SCALE_MS);
+    }
     return goes;
 }
 

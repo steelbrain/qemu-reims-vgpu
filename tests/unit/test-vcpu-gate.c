@@ -6,6 +6,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifndef _WIN32
+#include <glib-unix.h>
+#endif
 #include "qemu/atomic.h"
 #include "qemu/thread.h"
 #include "qemu/timer.h"
@@ -472,6 +475,62 @@ static void *hold_too_long(void *opaque)
     return NULL;
 }
 
+#ifndef _WIN32
+/*
+ * The rest of the guest goes on after a hold that ran out, though the line that
+ * says so can't be written: standard error is a full pipe. In a process of its
+ * own, as it is said once.
+ */
+static void test_a_log_that_blocks(void)
+{
+    uint64_t before[VCPUS];
+    char bytes[4096] = { };
+    int i, went = 0, err, fds[2];
+    bool lasted;
+
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, PATIENCE_MS * (uint64_t)1000, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+    err = dup(STDERR_FILENO);
+    g_assert_cmpint(err, >=, 0);
+    g_assert_cmpint(pipe(fds), ==, 0);
+    g_assert_true(g_unix_set_fd_nonblocking(fds[1], true, NULL));
+    while (write(fds[1], bytes, sizeof(bytes)) > 0 ||
+           write(fds[1], bytes, 1) > 0) {
+        /* Until not a byte more goes in */
+    }
+    g_assert_true(g_unix_set_fd_nonblocking(fds[1], false, NULL));
+    g_assert_cmpint(dup2(fds[1], STDERR_FILENO), >=, 0);
+
+    start();
+    hold();
+    g_usleep(WAIT_MS * 4 * 1000);
+    for (i = 0; i < VCPUS; i++) {
+        before[i] = qatomic_read(&vcpus[i].runs);
+        kick(&vcpus[i]);
+    }
+    g_usleep(WAIT_MS * 4 * 1000);
+    for (i = 0; i < VCPUS; i++) {
+        went += qatomic_read(&vcpus[i].runs) != before[i];
+    }
+
+    g_assert_true(g_unix_set_fd_nonblocking(fds[0], true, NULL));
+    while (read(fds[0], bytes, sizeof(bytes)) > 0) {
+        /* Until it is empty, and the line gets written */
+    }
+    lasted = vcpu_gate_release();
+    all_go_on(-1);
+    finish();
+    /* Only now: macOS ends a write that a dup2() onto its file meets. */
+    g_assert_cmpint(dup2(err, STDERR_FILENO), >=, 0);
+    /* All but the one that says so */
+    g_assert_cmpint(went, >=, VCPUS - 1);
+    g_assert_false(lasted);
+}
+#endif
+
 /* One that is asked for just as the guest goes on beside another says no. */
 static void test_a_hold_as_one_runs_out(void)
 {
@@ -715,6 +774,9 @@ int main(int argc, char **argv)
     g_test_add_func("/vcpu-gate/asked-while-held", test_asked_while_held);
     g_test_add_func("/vcpu-gate/short-holds-in-a-row",
                     test_short_holds_in_a_row);
+#ifndef _WIN32
+    g_test_add_func("/vcpu-gate/a-log-that-blocks", test_a_log_that_blocks);
+#endif
     g_test_add_func("/vcpu-gate/a-hold-as-one-runs-out",
                     test_a_hold_as_one_runs_out);
     g_test_add_func("/vcpu-gate/the-longest-wait", test_the_longest_wait);
