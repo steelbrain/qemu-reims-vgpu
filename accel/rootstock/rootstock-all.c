@@ -4222,7 +4222,8 @@ static bool cpu_was_tried(unsigned int *family, unsigned int *model)
  */
 static G_NORETURN void tell_check(Error *err)
 {
-    static const char *const macos[] = { "26", "27" };
+    /* 14 and 15 have run on AMD's Zen 4, and not on Intel yet. */
+    static const char *const macos[] = { "14", "15", "26", "27" };
     unsigned int family, model;
     size_t major = strcspn(rs->check, ".");
     bool tried = !strcmp(rs->check, "on"), cpu_known;

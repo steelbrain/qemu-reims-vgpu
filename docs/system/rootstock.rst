@@ -35,7 +35,8 @@ whether that is so::
 It ends with 0 if the host can run it, with 1 if it cannot, and with 2 if that
 cannot be told. A CPU that nobody has tried gets a test of a second. With a
 version of macOS in place of ``on``, as in ``check=27.3``, it ends with 2 too if
-nobody has tried that one.
+nobody has tried that one. macOS 14, 15, 26 and 27 have been tried, 14 and 15 on
+AMD's Zen 4 and not on Intel yet.
 ``check=abi`` only compares the monitor's file with this QEMU, and needs no KVM.
 
 A guest

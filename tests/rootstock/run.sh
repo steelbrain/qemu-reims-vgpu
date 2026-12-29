@@ -349,8 +349,10 @@ checked() {
 checked "$dir/monitor.bin"
 case $code in 0|2) ;; *) exit 1 ;; esac
 was=$code
-checked "$dir/monitor.bin" 27.3
-test $code = $was
+for macos in 14.6.1 15.6.1 26.6 27.3; do
+    checked "$dir/monitor.bin" "$macos"
+    test $code = $was
+done
 checked "$dir/monitor.bin" 13.7
 test $code = 2
 checked "$dir/monitor.bin" abi
