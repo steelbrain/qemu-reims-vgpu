@@ -117,6 +117,7 @@ endif
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],
+    'test-vcpu-gate': ['../../accel/vcpu-gate.c'],
   }
 
   if seccomp.found()

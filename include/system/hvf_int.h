@@ -16,6 +16,7 @@
 #include "gdbstub/enums.h"
 #include "qom/object.h"
 #include "accel/accel-ops.h"
+#include "system/vcpu-gate.h"
 
 #ifdef __aarch64__
 #include <Hypervisor/Hypervisor.h>
@@ -50,6 +51,7 @@ struct AccelCPUState {
     bool vtimer_masked;
     bool guest_debug_enabled;
     struct QEMUTimer *wfi_timer;
+    VcpuGateSlot gate;
 #endif
 };
 

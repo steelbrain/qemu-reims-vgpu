@@ -1321,6 +1321,7 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu)
 
 void hvf_arch_vcpu_destroy(CPUState *cpu)
 {
+    vcpu_gate_remove(&cpu->accel->gate);
     if (!hvf_irqchip_in_kernel()) {
         timer_free(cpu->accel->wfi_timer);
         cpu->accel->wfi_timer = NULL;
@@ -1447,6 +1448,7 @@ int hvf_arch_init_vcpu(CPUState *cpu)
 #undef DEF_SYSREG_15_02
     }
     env->aarch64 = true;
+    vcpu_gate_add(&cpu->accel->gate, cpu);
 
     /* system count frequency sanity check */
     assert(arm_cpu->gt_cntfrq_hz == get_cntfrq_el0());
@@ -2679,7 +2681,9 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
 
         bql_unlock();
         cpu_exec_start(cpu);
+        vcpu_gate_enter(&cpu->accel->gate);
         r = hv_vcpu_run(cpu->accel->fd);
+        vcpu_gate_leave(&cpu->accel->gate);
         cpu_exec_end(cpu);
         bql_lock();
         switch (r) {
@@ -2824,8 +2828,17 @@ static void hvf_host_woke(Notifier *notifier, void *data)
 
 static Notifier hvf_host_wake = { .notify = hvf_host_woke };
 
+/* The gate's kick (system/vcpu-gate.h): on any thread, with no lock. */
+static void hvf_gate_kick(void *opaque)
+{
+    CPUState *cpu = opaque;
+
+    hv_vcpus_exit(&cpu->accel->fd, 1);
+}
+
 int hvf_arch_init(void)
 {
+    vcpu_gate_init(hvf_gate_kick);
     hvf_state->vtimer_offset = mach_absolute_time();
     vtimer.asleep = hvf_host_asleep();
     qemu_add_host_wake_notifier(&hvf_host_wake);

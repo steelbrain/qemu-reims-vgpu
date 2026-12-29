@@ -2,7 +2,10 @@
 #ifndef SYSTEM_WHPX_COMMON_H
 #define SYSTEM_WHPX_COMMON_H
 
+#include "system/vcpu-gate.h"
+
 struct AccelCPUState {
+    VcpuGateSlot gate;
     bool window_registered;
     int window_priority;
     bool interruptable;

@@ -322,6 +322,7 @@ void whpx_destroy_vcpu(CPUState *cpu)
 {
     struct whpx_state *whpx = &whpx_global;
 
+    vcpu_gate_remove(&cpu->accel->gate);
     whp_dispatch.WHvDeleteVirtualProcessor(whpx->partition, cpu->cpu_index);
     whpx_arch_destroy_vcpu(cpu);
     g_free(cpu->accel);
@@ -333,6 +334,12 @@ void whpx_vcpu_kick(CPUState *cpu)
     struct whpx_state *whpx = &whpx_global;
     whp_dispatch.WHvCancelRunVirtualProcessor(
         whpx->partition, cpu->cpu_index, 0);
+}
+
+/* The gate's kick (system/vcpu-gate.h): on any thread, with no lock. */
+static void whpx_gate_kick(void *cpu)
+{
+    whpx_vcpu_kick(cpu);
 }
 
 /*
@@ -742,6 +749,7 @@ void whpx_memory_init(const WHV_CAPABILITY_FEATURES *features)
     whpx_global.dirty_tracking = features->DirtyPageTracking &&
                                  whp_dispatch.WHvQueryGpaRangeDirtyBitmap;
     accel_blocker_init();
+    vcpu_gate_init(whpx_gate_kick);
     memory_listener_register(&whpx_memory_listener, &address_space_memory);
 }
 

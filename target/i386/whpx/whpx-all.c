@@ -2788,12 +2788,15 @@ int whpx_vcpu_run(CPUState *cpu)
 
         whpx_inject_exceptions(cpu);
 
-        /* Not while whpx_set_tracking maps a range again. */
+        /* Not while a device's thread holds the guest. */
+        vcpu_gate_enter(&cpu->accel->gate);
+        /* Nor while whpx_set_tracking maps a range again. */
         accel_cpu_ioctl_begin(cpu);
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
         accel_cpu_ioctl_end(cpu);
+        vcpu_gate_leave(&cpu->accel->gate);
 
         if (FAILED(hr)) {
             error_report("WHPX: Failed to exec a virtual processor,"
@@ -3329,6 +3332,7 @@ int whpx_init_vcpu(CPUState *cpu)
     vcpu->interruptable = true;
     cpu->vcpu_dirty = true;
     cpu->accel = vcpu;
+    vcpu_gate_add(&vcpu->gate, cpu);
     max_vcpu_index = max(max_vcpu_index, cpu->cpu_index);
     qemu_add_vm_change_state_handler(whpx_cpu_update_state, env);
     if (whp_dispatch.WHvSuspendPartitionTime) {
