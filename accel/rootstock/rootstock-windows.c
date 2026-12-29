@@ -415,13 +415,14 @@ static void low_wanted(uint64_t at)
 {
     bool there = need_low(at, 1);
 
+    /* Whoever wants the lock doesn't wait for stderr: log_later(). */
     WITH_QEMU_LOCK_GUARD(&rs->low_lock) {
         if (there && rs->low_waits) {
-            warn_report("rootstock: there is memory again, and the machine "
-                        "goes on");
+            log_later("rootstock: there is memory again, and the machine goes "
+                      "on");
         } else if (!there && !rs->low_waits) {
-            warn_report("rootstock: Windows has no memory left. The machine "
-                        "stands still until other programs give some back");
+            log_later("rootstock: Windows has no memory left. The machine "
+                      "stands still until other programs give some back");
         }
         rs->low_waits = !there;
     }
