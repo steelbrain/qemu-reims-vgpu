@@ -3172,25 +3172,37 @@ static void own_unpark(void)
     }
 }
 
-/* Waits until it is parked like the others, or for @ms. True: it is. */
+/*
+ * Waits until it is parked like the others, or for @ms. True: it is. Where the
+ * machine stands still already it runs for so long.
+ */
 static bool own_parks(int64_t ms)
 {
     OwnCPU *own = rs->own;
     int64_t end = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + ms;
+    bool ran;
 
     if (!own->there) {
         return true;
     }
     QEMU_LOCK_GUARD(&own->lock);
-    while (!own->a.parked || own->inside) {
+    ran = own->runs;
+    own->runs = true;
+    qemu_cond_broadcast(&own->cond);
+    while ((!own->a.parked || own->inside) && own->runs) {
         int64_t left = end - qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 
-        if (left <= 0 || !own->runs) {
-            return false;
+        if (left <= 0) {
+            break;
         }
         qemu_cond_timedwait(&own->cond, &own->lock, left);
     }
-    return true;
+    /* It stays as it was, also where it has failed meanwhile. */
+    own->runs &= ran;
+    if (!own->runs) {
+        own_wait_out(own);
+    }
+    return own->a.parked && !own->inside;
 }
 
 /*
@@ -3294,6 +3306,14 @@ static const MonitorRegisters *registers(unsigned int index)
     return (MonitorRegisters *)(rs->low + at + size * index);
 }
 
+/* It has parked as it was asked to the last time, and not only before that. */
+static bool is_parked(const AccelCPUState *a, unsigned int index)
+{
+    const MonitorRegisters *r = registers(index);
+
+    return a->parked && r && r->parked == rs->parks;
+}
+
 static void copy_registers(CPUState *cpu, const MonitorRegisters *r)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -3357,6 +3377,15 @@ static void park(void)
         }
     }
 
+    /*
+     * Some may have parked the last time, when another was too late. The
+     * monitor has the state of the machine once all have by one number, and
+     * counts how often it is called by that: so all are asked anew, each once.
+     */
+    CPU_FOREACH(cpu) {
+        cpu->accel->parked = false;
+    }
+    own_unpark();
     qatomic_set(&rs->park_over, false);
     rs->parks = rs->parks + 1 ?: 1;
     qatomic_set(&shared()->park, rs->parks);
@@ -3647,9 +3676,11 @@ static void rootstock_synchronize_state(CPUState *cpu)
     /*
      * A vCPU's own thread, in a device's work, cannot wait for the others. And
      * whoever asks for one vCPU after the other waits for one that hangs only
-     * once: the copies are then as they were read, or never were.
+     * once: the copies are then as they were read, or never were. Nobody asks
+     * during a save: a vCPU that was late for the stop would go on for a
+     * moment, and might change memory that is saved already.
      */
-    if (!current_cpu && !cpu->accel->parked &&
+    if (!current_cpu && !cpu->accel->parked && !rs->saving &&
         (!rs->park_failed || now - rs->park_failed > PARK_AGAIN)) {
         park();
     }
@@ -3922,13 +3953,13 @@ static bool put_state(void *opaque, Error **errp)
         return false;
     }
     CPU_FOREACH(cpu) {
-        if (!cpu->accel->parked) {
+        if (!is_parked(cpu->accel, cpu->cpu_index)) {
             error_setg(errp, "vCPU %d has not come to a stop between two "
                        "instructions", cpu->cpu_index);
             return false;
         }
     }
-    if (rs->own->there && !rs->own->a.parked) {
+    if (rs->own->there && !is_parked(&rs->own->a, rs->own->index)) {
         error_setg(errp, "the monitor's own vCPU has not come to a stop");
         return false;
     }

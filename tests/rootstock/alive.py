@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""QEMU answers while a vCPU hangs, and saves nothing of such a machine.
+"""QEMU answers while a vCPU hangs, and saves nothing of such a machine. One
+whose vCPU is only slow is saved whole, or not at all.
 
   alive.py QEMU'S COMMAND, with x-x0= at the end of -accel's
 
@@ -17,7 +18,7 @@ import time
 
 import child
 
-HANG = 9
+HANG, SLOW = 9, 11
 
 
 class Machine:
@@ -74,19 +75,22 @@ class Machine:
         return None
 
 
-def save(machine, path):
-    """A stop and a save at once behind registers that were not to be had"""
+def stop_late(machine):
+    """A stop that comes back without one vCPU"""
     _, took = machine.do("stop")
-    assert took < 3.5, took
+    assert 1.5 < took < 3.5, took
+
+
+def save(machine, path, status):
     machine.do("migrate", uri=f"file:{path}")
     end = time.monotonic() + 20
-    while (now := machine.do("query-migrate")[0])["status"] != "failed":
-        assert now["status"] != "completed", "a vCPU that hangs was saved"
+    now = {"status": "setup"}
+    while now["status"] not in ("completed", "failed"):
         assert time.monotonic() < end, now
         time.sleep(0.02)
-    assert "has not come to a stop" in now["error-desc"], now
-    assert machine.do("query-status")[0]["status"] == "paused"
-    print("hangs: a save of it fails:", now["error-desc"])
+        now, _ = machine.do("query-migrate")
+    assert now["status"] == status, now
+    return now
 
 
 def load(path):
@@ -99,7 +103,69 @@ def load(path):
         print("hangs: what is left of the save:", "".join(left.said[-2:]))
 
 
+def slow_machine():
+    """One of its vCPUs takes no interrupts for 3 s from now on."""
+    machine = Machine(SLOW)
+    machine.do("qmp_capabilities")
+    assert machine.until("vCPU 1 is slow", 20), "".join(machine.said)
+    if not any("save now" in line for line in machine.said):
+        assert machine.until("save now", 1), "".join(machine.said)
+    return machine
+
+
+def goes_on(path):
+    """What was saved there does."""
+    machine = Machine(SLOW, "-incoming", f"file:{path}")
+    machine.do("qmp_capabilities")
+    end = time.monotonic() + 20
+    while machine.do("query-status")[0]["status"] != "paused":
+        assert time.monotonic() < end, "it is still being loaded"
+        time.sleep(0.02)
+    machine.do("cont")
+    assert machine.until("all tests passed", 20), "".join(machine.said)
+    assert machine.qemu.wait(20) == 0
+
+
+def slow():
+    """It is too late for a stop: the save fails, and the next one does not."""
+    with tempfile.TemporaryDirectory() as place:
+        path = os.path.join(place, "saved")
+        machine = slow_machine()
+        stop_late(machine)
+        now = save(machine, path + "-not", "failed")
+        assert "has not come to a stop" in now["error-desc"], now
+        # Memory that it changes behind the save of that would be lost.
+        assert not machine.until("no longer slow", 4), "".join(machine.said)
+        machine.do("cont")
+        assert machine.until("no longer slow", 20), "".join(machine.said)
+        machine.do("stop")
+        save(machine, path, "completed")
+        machine.do("quit")
+        machine.qemu.wait(5)
+        goes_on(path)
+    print("slow: a VM is not saved without a vCPU that was late, and is later")
+
+
+def looked_at():
+    """Between a stop that it was too late for and the save somebody looks at
+    the registers. That asks it again, if 30 s are over."""
+    with tempfile.TemporaryDirectory() as place:
+        path = os.path.join(place, "saved")
+        machine = slow_machine()
+        stop_late(machine)
+        time.sleep(31)
+        machine.do("human-monitor-command",
+                   **{"command-line": "info registers -a"})
+        save(machine, path, "completed")
+        machine.do("quit")
+        machine.qemu.wait(5)
+        goes_on(path)
+    print("slow: once it has stopped for somebody else, the VM is saved")
+
+
 def main():
+    slow()
+    looked_at()
     machine = Machine(HANG)
     machine.do("qmp_capabilities")
     assert machine.until("vCPU 1 hangs", 20), "".join(machine.said)
@@ -110,7 +176,11 @@ def main():
         assert took < limit and text.count("CPU#") == 4, (took, text)
     with tempfile.TemporaryDirectory() as place:
         path = os.path.join(place, "saved")
-        save(machine, path)
+        stop_late(machine)
+        now = save(machine, path, "failed")
+        assert "has not come to a stop" in now["error-desc"], now
+        assert machine.do("query-status")[0]["status"] == "paused"
+        print("hangs: a save of it fails:", now["error-desc"])
         for command in "cont", "stop", "quit":
             _, took = machine.do(command)
             assert took < 3.5, (command, took)

@@ -11,7 +11,8 @@
  * With FILL it writes to the translation file until it is ended: slow.py.
  * With MISTAKE it calls for a read that there is none of, and with FOREIGN it
  * says that it can't run the guest: run.sh.
- * With HANG two vCPUs take no interrupts any more: alive.py.
+ * With HANG two vCPUs take no interrupts any more: alive.py. With SLOW one does
+ * so for 3 s, in a machine that can be saved.
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
  * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places.
@@ -55,6 +56,7 @@ void *memcpy(void *to, const void *from, size_t n)
 #define MISTAKE  7
 #define FOREIGN  8
 #define HANG     9
+#define SLOW     11
 #define STATE_LEN 5000
 
 struct frame { u64 rip, cs, flags, rsp, ss; };
@@ -76,7 +78,7 @@ static uint8_t *state;             /* STATE_LEN bytes */
 static volatile u64 parks;         /* that are over */
 static volatile u32 keeps;         /* the interrupts stay untaken */
 static u64 *test_table, test_pages, faults;
-static volatile u32 hangs;
+static volatile u32 hangs, slow;
 
 static inline u64 now(void)
 {
@@ -225,6 +227,8 @@ static __attribute__((interrupt)) void page_fault(struct frame *f, u64 code)
     test_table[at] = (test_pages + at * 4096) | 3;
     faults++;
 }
+static u64 stopped;                 /* a park's number, and how many have */
+
 /* Registers that debug.py knows, but for X0: how often this vCPU has parked. */
 static void park(void)
 {
@@ -266,12 +270,24 @@ static void park(void)
             crash("parked by the last park's number", 0, 0, 0);
         }
     }
-    if (cpu == 0 && state) {
-        for (i = 0; i < STATE_LEN; i++) {
-            state[i] = i * 7;
+    /*
+     * As the real one's, the state is whole once all have parked by one number,
+     * and wrong before.
+     */
+    if (state) {
+        u64 was = __atomic_load_n(&stopped, __ATOMIC_ACQUIRE), is;
+
+        __atomic_store_n(&state[1], 0, __ATOMIC_RELEASE);
+        do {
+            is = was >> 32 == number ? was + 1 : (u64)number << 32 | 1;
+        } while (!__atomic_compare_exchange_n(&stopped, &was, is, 0,
+                                              __ATOMIC_ACQ_REL,
+                                              __ATOMIC_ACQUIRE));
+        if ((u32)is == boot->cpus) {
+            for (i = 0; i < STATE_LEN; i++) {
+                state[i] = i * 7;
+            }
         }
-        shared->state_len = STATE_LEN;
-        shared->state_at = (u64)state;
     }
     r->parked = number;
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1259,6 +1275,9 @@ static void to_be_saved(void)
     if (page() != (u64 *)(state + 4096)) {
         crash("the pages for the state are apart", 0, 0, 0);
     }
+    shared->state_len = STATE_LEN;
+    shared->state_at = (u64)state;
+    slow = boot->arm_x0 == SLOW;
     for (;;) {
         old = parks;
         say("save now", 0, 0, 0);
@@ -1303,6 +1322,20 @@ static void __attribute__((noreturn, noinline)) hang(void)
     __builtin_unreachable();
 }
 
+/* Longer than a stop waits for it. */
+static void be_slow(void)
+{
+    u64 end = now() + boot->tsc_hz * 3;
+
+    slow = 0;
+    say("vCPU % is slow", self(), 0, 0);
+    while (now() < end) {
+        asm volatile("pause");
+    }
+    asm volatile("sti; nop; nop; cli");
+    say("vCPU % is no longer slow", self(), 0, 0);
+}
+
 /* The monitor's own hangs too. One works, one sleeps, and this has a timer. */
 static void __attribute__((noreturn)) let_hang(void)
 {
@@ -1339,6 +1372,9 @@ void start(MonitorBoot *b, u64 cpu)
             asm volatile("cli");
             if (hangs && cpu == 1) {
                 hang();
+            }
+            if (slow && cpu == 1) {
+                be_slow();
             }
             if (cpu == 1 && arm_tables) {
                 look_at_counter();
@@ -1415,7 +1451,7 @@ void start(MonitorBoot *b, u64 cpu)
         say("all tests passed, off", 0, 0, 0);
         leave(MONITOR_CALL_OFF);
     }
-    if (boot->arm_x0 == SAVE) {
+    if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW) {
         to_be_saved();
     }
     if (boot->arm_x0 == HANG) {
