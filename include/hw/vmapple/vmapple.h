@@ -14,6 +14,9 @@
 
 #define TYPE_APPLE_AES "apple-aes"
 
+/* Tells the accelerator which keys the engine has of its own. */
+void apple_aes_tell_keys(void);
+
 #define TYPE_VMAPPLE_BDIF "vmapple-bdif"
 
 #define TYPE_VMAPPLE_CFG "vmapple-cfg"

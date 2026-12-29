@@ -18,7 +18,7 @@ config VMAPPLE_VIRTIO_BLK
 config VMAPPLE
     bool
     depends on AARCH64
-    depends on TCG || HVF
+    depends on TCG || HVF || ROOTSTOCK
     default y
     imply PCI_DEVICES
     select ARM_GICV3

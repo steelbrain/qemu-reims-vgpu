@@ -23,6 +23,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "system/dma.h"
+#include "system/rootstock.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(AESState, APPLE_AES)
 
@@ -113,6 +114,16 @@ static Key builtin_keys[CMD_KEY_SELECT_MAX_IDX + 1] = {
         .key = { 0x3 },
     }
 };
+
+void apple_aes_tell_keys(void)
+{
+    for (unsigned int i = 1; i < ARRAY_SIZE(builtin_keys); i++) {
+        if (builtin_keys[i].key_len) {
+            rootstock_add_engine_key(i, builtin_keys[i].key,
+                                     builtin_keys[i].key_len);
+        }
+    }
+}
 
 struct AESState {
     SysBusDevice parent_obj;

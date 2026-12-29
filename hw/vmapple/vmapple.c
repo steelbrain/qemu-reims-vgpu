@@ -49,6 +49,7 @@
 #include "qobject/qlist.h"
 #include "standard-headers/linux/input.h"
 #include "system/hvf.h"
+#include "system/rootstock.h"
 #include "system/kvm.h"
 #include "system/reset.h"
 #include "system/runstate.h"
@@ -245,6 +246,11 @@ static void create_aes(VMAppleMachineState *vms, MemoryRegion *mem)
     sysbus_mmio_map(aes, 1, vms->memmap[VMAPPLE_AES_2].base);
     sysbus_connect_irq(aes, 0, qdev_get_gpio_in(vms->gic, irq));
     sysbus_realize_and_unref(aes, &error_fatal);
+    if (rootstock_enabled()) {
+        rootstock_set_engine(vms->memmap[VMAPPLE_AES_1].base,
+                             GIC_INTERNAL + irq);
+        apple_aes_tell_keys();
+    }
 }
 
 static int arm_gic_ppi_index(int cpu_nr, int ppi_index)
@@ -508,6 +514,8 @@ static void vmapple_pool_room(VMAppleMachineState *vms, MachineState *machine)
 
     if (kvm_enabled()) {
         bits = MIN(bits, kvm_arm_get_max_vm_ipa_size(machine, &fixed_ipa));
+    } else if (rootstock_enabled()) {
+        bits = MIN(bits, rootstock_pa_bits());
     }
     end = 1ULL << bits;
     vms->pool_room_base = base;
@@ -592,12 +600,12 @@ static void mach_vmapple_init(MachineState *machine)
         }
 
         /*
-         * Run TCG's counter at 24 MHz, the frequency of Apple silicon's
-         * system counter, which HVF passes through to the guest. The device
-         * tree's timebase must match it: Ambrosia before 0.1.4 always gives
-         * 24 MHz, and later ones give the counter's own frequency.
+         * Run TCG's and Rootstock's counter at 24 MHz, the frequency of Apple
+         * silicon's system counter, which HVF passes through to the guest. The
+         * device tree's timebase must match it: Ambrosia before 0.1.4 always
+         * gives 24 MHz, and later ones give the counter's own frequency.
          */
-        if (tcg_enabled()) {
+        if (tcg_enabled() || rootstock_enabled()) {
             object_property_set_uint(cpu, "cntfrq", 24 * 1000 * 1000,
                                      &error_fatal);
         }
