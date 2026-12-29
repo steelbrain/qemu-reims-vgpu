@@ -15,10 +15,10 @@ typedef enum Whole {
 } Whole;
 
 /*
- * Takes a second, and one more where the cores are of two kinds. @all_kinds
- * becomes false where this process may not use all cores of such a CPU. Its
- * threads run where they did before once this is over.
+ * Takes a second, and one more where the cores are of two kinds or have more
+ * than one L3 cache. @all_cores becomes false where this process may not use all
+ * cores of such a CPU. Its threads run where they did before once this is over.
  */
-Whole whole_check(bool *all_kinds);
+Whole whole_check(bool *all_cores);
 
 #endif

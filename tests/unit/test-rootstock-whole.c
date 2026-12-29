@@ -11,6 +11,8 @@ struct Kind;
 static void store_here(const struct Kind *kind, uint8_t *to, int size,
                        uint8_t byte);
 #define STORE store_here
+static const char *cpu_directory = "/sys/devices/system/cpu";
+#define CPU_DIRECTORY cpu_directory
 #include "../../accel/rootstock/whole.c"
 
 static uint32_t torn_design;
@@ -45,6 +47,73 @@ static void test_a_kind_that_tears_is_found(void)
     torn_design = 0;
 }
 
+/* A made-up host, on which @cpu's L3 cache is that of the CPUs in @list */
+static void has_l3(int cpu, const char *list)
+{
+    g_autofree char *dir = g_strdup_printf("%s/cpu%d/cache/index3",
+                                           cpu_directory, cpu);
+    g_autofree char *name = g_strdup_printf("%s/shared_cpu_list", dir);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(name, list, -1, NULL));
+}
+
+/* Each CPU has a cache of its own: the one store tears, the others don't. */
+static void test_a_store_from_another_l3(void)
+{
+    const char *real = cpu_directory;
+    g_autofree char *made_up = g_dir_make_tmp("rootstock-whole-XXXXXX", NULL);
+    g_autofree char *remove = g_strdup_printf("rm -r '%s'", made_up);
+    bool all_cores = true;
+    cpu_set_t mine, now;
+    Kind two[2];
+    int first = 0;
+
+    g_assert_cmpint(sched_getaffinity(0, sizeof(mine), &mine), ==, 0);
+    while (!CPU_ISSET(first, &mine)) {
+        first++;
+    }
+    cpu_directory = made_up;
+    /* None that Linux names */
+    g_assert_false(two_l3(two, &all_cores));
+    g_assert_true(all_cores);
+    /* One for all */
+    has_l3(first, "0-1023\n");
+    g_assert_false(two_l3(two, &all_cores));
+    g_assert_true(all_cores);
+    if (CPU_COUNT(&mine) > 1) {
+        g_autofree char *alone = g_strdup_printf("%d,%d-%d\n", first,
+                                                 CPU_SETSIZE - 2,
+                                                 CPU_SETSIZE - 1);
+        has_l3(first, alone);
+        g_assert_true(two_l3(two, &all_cores));
+        g_assert_true(all_cores);
+        g_assert_cmpint(CPU_COUNT(&two[0].cpus), ==, 1);
+        g_assert_true(CPU_ISSET(first, &two[0].cpus));
+        g_assert_cmpint(CPU_COUNT(&two[1].cpus), ==, CPU_COUNT(&mine) - 1);
+        g_assert_false(CPU_ISSET(first, &two[1].cpus));
+
+        if (__builtin_cpu_supports("avx2")) {
+            two[0].design = torn_design = 1;
+            g_assert_cmpint(check_l3(two), ==, WHOLE_TORN);
+            torn_design = 0;
+            g_assert_cmpint(check_l3(two), !=, WHOLE_TORN);
+            /* This thread looked from the others. */
+            g_assert_cmpint(sched_getaffinity(0, sizeof(now), &now), ==, 0);
+            g_assert_true(CPU_EQUAL(&now, &two[1].cpus));
+        }
+
+        /* This process may use the one alone. */
+        g_assert_cmpint(sched_setaffinity(0, sizeof(mine), &two[0].cpus), ==,
+                        0);
+        g_assert_false(two_l3(two, &all_cores));
+        g_assert_cmpint(all_cores, ==, sysconf(_SC_NPROCESSORS_ONLN) <= 3);
+        g_assert_cmpint(sched_setaffinity(0, sizeof(mine), &mine), ==, 0);
+    }
+    cpu_directory = real;
+    g_assert_cmpint(system(remove), ==, 0);
+}
+
 /* An access that nobody promises to be whole: the look has to see it. */
 static void test_a_torn_value_is_seen(void)
 {
@@ -70,10 +139,10 @@ static void test_the_kinds_of_cores(void)
     Kind kinds[KINDS];
     cpu_set_t all, before;
     int n, cpus = 0;
-    bool all_kinds;
+    bool all_cores;
 
     g_assert_cmpint(sched_getaffinity(0, sizeof(before), &before), ==, 0);
-    n = kinds_of_cores(kinds, &all_kinds);
+    n = kinds_of_cores(kinds, &all_cores);
     g_assert_cmpint(sched_getaffinity(0, sizeof(all), &all), ==, 0);
     g_assert_true(CPU_EQUAL(&all, &before));
     for (int i = 0; i < n; i++) {
@@ -81,19 +150,19 @@ static void test_the_kinds_of_cores(void)
                        kinds[i].design);
         cpus += CPU_COUNT(&kinds[i].cpus);
     }
-    g_test_message(all_kinds ? "all kinds" : "some cores are out of reach");
+    g_test_message(all_cores ? "all kinds" : "some cores are out of reach");
     g_assert_cmpint(cpus, ==, CPU_COUNT(&all));
 }
 
 static void test_no_other_is_torn(void)
 {
-    bool all_kinds;
+    bool all_cores;
 
     if (!__builtin_cpu_supports("avx2")) {
         g_test_skip("this CPU has no AVX2");
         return;
     }
-    g_assert_cmpint(whole_check(&all_kinds), !=, WHOLE_TORN);
+    g_assert_cmpint(whole_check(&all_cores), !=, WHOLE_TORN);
 }
 
 int main(int argc, char **argv)
@@ -103,6 +172,8 @@ int main(int argc, char **argv)
     g_test_add_func("/rootstock-whole/kinds", test_the_kinds_of_cores);
     g_test_add_func("/rootstock-whole/torn-kind",
                     test_a_kind_that_tears_is_found);
+    g_test_add_func("/rootstock-whole/another-l3",
+                    test_a_store_from_another_l3);
     g_test_add_func("/rootstock-whole/check", test_no_other_is_torn);
     return g_test_run();
 }

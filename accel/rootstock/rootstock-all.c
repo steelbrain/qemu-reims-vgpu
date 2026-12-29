@@ -4479,7 +4479,7 @@ static G_NORETURN void tell_check(Error *err)
     unsigned int family, model;
     size_t major = strcspn(rs->check, ".");
     bool tried = !strcmp(rs->check, "on"), cpu_known;
-    bool all_kinds = true;
+    bool all_cores = true;
     Whole whole;
 
     for (unsigned int i = 0; i < ARRAY_SIZE(macos); i++) {
@@ -4496,7 +4496,7 @@ static G_NORETURN void tell_check(Error *err)
         exit(0);
     }
     cpu_known = cpu_was_tried(&family, &model);
-    whole = cpu_known ? WHOLE : whole_check(&all_kinds);
+    whole = cpu_known ? WHOLE : whole_check(&all_cores);
     if (whole == WHOLE_TORN) {
         printf("Rootstock can't run here: this PC's CPU (family %u, model %u) "
                "shows values that are half written\n", family, model);
@@ -4519,8 +4519,8 @@ static G_NORETURN void tell_check(Error *err)
         printf("Rootstock can run here: nobody has tried it on such a CPU "
                "(family %u, model %u), and its own test found nothing wrong%s\n",
                family, model,
-               all_kinds ? "" : ". It could not use all of the CPU's cores, "
-               "so one kind of them may be untested");
+               all_cores ? "" : ". It could not use all of the CPU's cores, "
+               "so some of them are untested");
     }
     exit(0);
 }

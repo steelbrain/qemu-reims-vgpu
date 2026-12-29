@@ -9,7 +9,8 @@
  * other ones each time, and another looks for 8 of them that are not.
  *
  * A CPU may have cores of two kinds or three, which are different designs. What
- * one kind does says nothing of another, so each stores for each.
+ * one kind does says nothing of another, so each stores for each. Groups of
+ * cores with an L3 cache of their own are a border too, whatever their kind.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -33,17 +34,17 @@ typedef struct Kind {
 enum { KINDS = 4 };
 
 /*
- * Answers how many kinds there are, at least one. @all_kinds becomes false
+ * Answers how many kinds there are, at least one. @all_cores becomes false
  * where some core is out of reach that may be of another.
  */
-static int kinds_of_cores(Kind *kinds, bool *all_kinds)
+static int kinds_of_cores(Kind *kinds, bool *all_cores)
 {
     uint32_t a, b, c, d = 0;
     cpu_set_t all;
     int n = 0;
 
     memset(kinds, 0, KINDS * sizeof(*kinds));
-    *all_kinds = true;
+    *all_cores = true;
     if (sched_getaffinity(0, sizeof(all), &all) != 0) {
         return 1;               /* No CPU in it: it stays where it is. */
     }
@@ -53,7 +54,7 @@ static int kinds_of_cores(Kind *kinds, bool *all_kinds)
         return 1;
     }
     if (CPU_COUNT(&all) < sysconf(_SC_NPROCESSORS_ONLN)) {
-        *all_kinds = false;
+        *all_cores = false;
     }
     for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
         cpu_set_t one;
@@ -65,7 +66,7 @@ static int kinds_of_cores(Kind *kinds, bool *all_kinds)
             continue;
         }
         if (sched_setaffinity(0, sizeof(one), &one) != 0) {
-            *all_kinds = false;
+            *all_cores = false;
             continue;
         }
         __cpuid_count(0x1a, 0, a, b, c, d);
@@ -81,6 +82,70 @@ static int kinds_of_cores(Kind *kinds, bool *all_kinds)
     }
     sched_setaffinity(0, sizeof(all), &all);
     return MAX(n, 1);
+}
+
+/* Where the unit test may have other caches than this CPU's */
+#ifndef CPU_DIRECTORY
+#define CPU_DIRECTORY "/sys/devices/system/cpu"
+#endif
+
+/* The CPUs that share @cpu's L3 cache. False: Linux names none. */
+static bool same_l3(int cpu, cpu_set_t *cpus)
+{
+    g_autofree char *name = g_strdup_printf("%s/cpu%d/cache/index3/"
+                                            "shared_cpu_list", CPU_DIRECTORY,
+                                            cpu);
+    g_autofree char *list = NULL;
+    g_auto(GStrv) ranges = NULL;
+
+    if (!g_file_get_contents(name, &list, NULL, NULL)) {
+        return false;
+    }
+    CPU_ZERO(cpus);
+    ranges = g_strsplit(g_strstrip(list), ",", -1);
+    for (int i = 0; ranges[i]; i++) {
+        int first, last, n = sscanf(ranges[i], "%d-%d", &first, &last);
+
+        if (n < 1 || first < 0) {
+            return false;
+        }
+        last = n == 1 ? first : last;
+        for (int at = first; at <= last && at < CPU_SETSIZE; at++) {
+            CPU_SET(at, cpus);
+        }
+    }
+    return CPU_ISSET(cpu, cpus);
+}
+
+/*
+ * One L3 cache's CPUs, and all others. False: this process may use only one's.
+ * @all_cores becomes false then if the host has another.
+ */
+static bool two_l3(Kind *two, bool *all_cores)
+{
+    cpu_set_t mine, l3;
+    int cpu = 0;
+
+    memset(two, 0, 2 * sizeof(*two));
+    if (sched_getaffinity(0, sizeof(mine), &mine) != 0) {
+        return false;
+    }
+    /* Some small cores have none. */
+    while (cpu < CPU_SETSIZE && !(CPU_ISSET(cpu, &mine) && same_l3(cpu, &l3))) {
+        cpu++;
+    }
+    if (cpu == CPU_SETSIZE) {
+        return false;
+    }
+    CPU_AND(&two[0].cpus, &mine, &l3);
+    CPU_XOR(&two[1].cpus, &mine, &two[0].cpus);
+    if (CPU_COUNT(&two[1].cpus)) {
+        return true;
+    }
+    if (CPU_COUNT(&l3) < sysconf(_SC_NPROCESSORS_ONLN)) {
+        *all_cores = false;
+    }
+    return false;
 }
 
 static void run_on(const Kind *kind)
@@ -224,16 +289,30 @@ static Whole check_kinds(const Kind *kinds, int n)
     return whole;
 }
 
-Whole whole_check(bool *all_kinds)
+/* The one stores, and this thread looks from the other. */
+static Whole check_l3(const Kind *two)
 {
-    Kind kinds[KINDS], all = { };
-    int n = kinds_of_cores(kinds, all_kinds);
+    g_autofree uint8_t *memory = g_malloc0(4 * PAGE);
+
+    run_on(&two[1]);
+    return check_kind(&two[0], QEMU_ALIGN_PTR_UP(memory, PAGE), 10);
+}
+
+Whole whole_check(bool *all_cores)
+{
+    Kind kinds[KINDS], two[2], all = { };
+    int n = kinds_of_cores(kinds, all_cores);
     Whole whole;
 
     if (sched_getaffinity(0, sizeof(all.cpus), &all.cpus) != 0) {
         CPU_ZERO(&all.cpus);
     }
     whole = check_kinds(kinds, n);
+    if (whole != WHOLE_TORN && two_l3(two, all_cores)) {
+        Whole found = check_l3(two);
+
+        whole = found == WHOLE ? whole : found;
+    }
     run_on(&all);
     return whole;
 }
