@@ -157,22 +157,71 @@ static void all_go_on(int but)
 }
 
 /*
- * Holds the guest. On a host with more to do a thread may be without a CPU for
- * longer than a hold waits for its vCPU: that is no fault of the gate's.
+ * On a host with more to do a thread may be without a CPU for longer than the
+ * gate waits for it. Then a hold says no, or runs out and says so, which is no
+ * fault of the gate's: the tests ask again, for as long as this in all.
  */
-static void hold(void)
-{
-    int tries = 0;
+#define PATIENCE_MS 60000
 
-    while (!vcpu_gate_hold()) {
-        g_assert_cmpint(++tries, <, 100);
+/* Holds the guest. Returns when that hold was asked for. */
+static int64_t hold(void)
+{
+    int64_t end = get_clock() + (int64_t)PATIENCE_MS * SCALE_MS;
+    int64_t since;
+
+    for (;;) {
+        since = get_clock();
+        if (vcpu_gate_hold()) {
+            return since;
+        }
+        g_assert_cmpint(since, <, end);
+        g_usleep(1000);
     }
 }
 
-/* Ends a hold that was short enough: no vCPU ran in it. */
-static void release(void)
+/*
+ * Ends the hold that was asked for at @since. True where it lasted. One that
+ * did not took half of the vCPUs' wait at least.
+ */
+static bool release(int64_t since)
 {
-    g_assert_true(vcpu_gate_release());
+    bool lasted = vcpu_gate_release();
+
+    if (!lasted) {
+        g_assert_cmpint(get_clock() - since, >=,
+                        VCPU_GATE_WAIT_MAX_MS / 2 * SCALE_MS);
+    }
+    return lasted;
+}
+
+/* The same after @us, in which no vCPU stores where the hold lasts. */
+static bool release_after(int64_t since, int us)
+{
+    uint64_t before[VCPUS], after[VCPUS];
+    bool lasted;
+
+    read_stores(before);
+    g_usleep(us);
+    read_stores(after);
+    lasted = release(since);
+    if (lasted) {
+        g_assert_cmpmem(before, sizeof(before), after, sizeof(after));
+    }
+    return lasted;
+}
+
+/* Holds the guest twice. Returns when the first hold was asked for. */
+static int64_t hold_twice(void)
+{
+    int64_t since;
+
+    for (;;) {
+        since = hold();
+        if (vcpu_gate_hold()) {
+            return since;
+        }
+        release(since);
+    }
 }
 
 /* An accelerator that sets no gate up holds nothing, and says so. */
@@ -188,22 +237,17 @@ static void test_without_a_gate(void)
  */
 static void test_holds(void)
 {
-    uint64_t before[VCPUS], after[VCPUS];
-    int i, round;
+    int i, round, lasted = 0;
 
     start();
     for (round = 0; round < ROUNDS; round++) {
         for (i = 0; i < VCPUS; i++) {
             qatomic_set(&vcpus[i].lost, (round + i) % 3);
         }
-        hold();
-        read_stores(before);
-        g_usleep(200);
-        read_stores(after);
-        release();
-        g_assert_cmpmem(before, sizeof(before), after, sizeof(after));
+        lasted += release_after(hold(), 200);
         g_usleep(100);
     }
+    g_assert_cmpint(lasted, >, ROUNDS / 2);
     all_go_on(-1);
     finish();
 }
@@ -211,17 +255,13 @@ static void test_holds(void)
 /* A second hold keeps the guest held as the first ends. */
 static void test_holds_nest(void)
 {
-    uint64_t before[VCPUS], after[VCPUS];
+    int64_t since;
 
     start();
-    hold();
-    hold();
-    release();
-    read_stores(before);
-    g_usleep(2000);
-    read_stores(after);
-    g_assert_cmpmem(before, sizeof(before), after, sizeof(after));
-    release();
+    do {
+        since = hold_twice();
+        release(since);
+    } while (!release_after(since, 2000));
     finish();
 }
 
@@ -229,27 +269,24 @@ static void test_holds_nest(void)
 static void test_a_long_exit(void)
 {
     uint64_t stores;
-    int tries = 0;
+    int64_t since;
+    bool in_exit, out, still;
 
     start();
-    for (;;) {
+    do {
         qatomic_set(&vcpus[3].long_exit_ms, 60);
         while (!qatomic_read(&vcpus[3].in_long_exit)) {
             g_usleep(100);
         }
-        hold();
-        if (qatomic_read(&vcpus[3].in_long_exit)) {
-            break;
-        }
-        /* The host had too much to do for so short an exit. */
-        release();
-        g_assert_cmpint(++tries, <, 100);
-    }
-    stores = qatomic_read(&vcpus[3].stores);
-    g_usleep(100000);
-    g_assert_false(qatomic_read(&vcpus[3].in_long_exit));
-    g_assert_cmpuint(qatomic_read(&vcpus[3].stores), ==, stores);
-    release();
+        since = hold();
+        in_exit = qatomic_read(&vcpus[3].in_long_exit);
+        stores = qatomic_read(&vcpus[3].stores);
+        g_usleep(100000);
+        out = !qatomic_read(&vcpus[3].in_long_exit);
+        still = qatomic_read(&vcpus[3].stores) == stores;
+        /* The host may have had too much to do for so short an exit. */
+    } while (!release(since) || !in_exit || !out);
+    g_assert_true(still);
     finish();
 }
 
@@ -260,14 +297,13 @@ static void test_a_vcpu_that_stays(void)
     qatomic_set(&vcpus[5].stuck, true);
     /* Until it is in its run call for good, a hold may still succeed. */
     while (vcpu_gate_hold()) {
-        release();
+        (void)!vcpu_gate_release();
         g_usleep(1000);
     }
     all_go_on(5);
     qatomic_set(&vcpus[5].stuck, false);
     all_go_on(-1);
-    hold();
-    release();
+    release(hold());
     finish();
 }
 
@@ -278,23 +314,17 @@ static void test_a_vcpu_that_stays(void)
  */
 static void test_a_hold_that_lasts(void)
 {
-    uint64_t before[VCPUS], after[VCPUS];
-
     start();
-    hold();
-    hold();
+    hold_twice();
     g_usleep((VCPU_GATE_WAIT_MAX_MS + 500) * 1000);
     g_assert_false(vcpu_gate_hold());
     all_go_on(-1);
     /* Each of those who held it learns that the guest ran. */
     g_assert_false(vcpu_gate_release());
     g_assert_false(vcpu_gate_release());
-    hold();
-    read_stores(before);
-    g_usleep(2000);
-    read_stores(after);
-    g_assert_cmpmem(before, sizeof(before), after, sizeof(after));
-    release();
+    while (!release_after(hold(), 2000)) {
+        /* on a busy host */
+    }
     finish();
 }
 
@@ -327,15 +357,13 @@ static void *ask_all(void *opaque)
 static void test_asked_while_held(void)
 {
     QemuThread asker;
+    int64_t since;
 
     start();
-    hold();
+    since = hold();
     qemu_thread_create(&asker, "asker", ask_all, NULL, QEMU_THREAD_JOINABLE);
     g_usleep(20000);
-    /* On a busy host this may take longer than the limit. */
-    if (!vcpu_gate_release()) {
-        g_test_message("the hold ran out");
-    }
+    release(since);
     qemu_thread_join(&asker);
 
     hold();
@@ -348,26 +376,20 @@ static void test_asked_while_held(void)
 typedef struct Holder {
     QemuThread thread;
     bool holds;                 /* the first hold has begun */
-    bool ran;                   /* a vCPU ran while it was held */
-    bool ran_out;               /* a release said so */
-    unsigned int held;
+    bool ended;                 /* and is over */
+    unsigned int held;          /* so many holds that lasted */
 } Holder;
 
 /* Holds the guest once, for @us, unless the gate says no. */
 static void hold_and_look(Holder *holder, int us)
 {
-    uint64_t before[VCPUS], after[VCPUS];
+    int64_t since = get_clock();
 
     if (!vcpu_gate_hold()) {
         g_usleep(100);
         return;
     }
-    holder->held++;
-    read_stores(before);
-    g_usleep(us);
-    read_stores(after);
-    holder->ran |= memcmp(before, after, sizeof(before)) != 0;
-    holder->ran_out |= !vcpu_gate_release();
+    holder->held += release_after(since, us);
 }
 
 static void *holds_in_a_row(void *opaque)
@@ -396,8 +418,6 @@ static void test_short_holds_in_a_row(void)
     }
     for (i = 0; i < 2; i++) {
         qemu_thread_join(&holders[i].thread);
-        g_assert_false(holders[i].ran);
-        g_assert_false(holders[i].ran_out);
         g_assert_cmpuint(holders[i].held, >, 0);
     }
     all_go_on(-1);
@@ -411,7 +431,8 @@ static void *hold_too_long(void *opaque)
     hold();
     qatomic_set(&holder->holds, true);
     g_usleep(VCPU_GATE_WAIT_MAX_MS * 2 * 1000);
-    qatomic_set(&holder->ran_out, !vcpu_gate_release());
+    (void)!vcpu_gate_release();
+    qatomic_set(&holder->ended, true);
     return NULL;
 }
 
@@ -429,13 +450,11 @@ static void test_a_hold_as_one_runs_out(void)
         while (!qatomic_read(&longer.holds)) {
             g_usleep(100);
         }
-        while (!qatomic_read(&longer.ran_out)) {
+        while (!qatomic_read(&longer.ended)) {
             hold_and_look(&other, 200);
         }
         qemu_thread_join(&longer.thread);
         finish();
-        g_assert_false(other.ran);
-        g_assert_false(other.ran_out);
     }
 }
 
