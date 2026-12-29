@@ -467,6 +467,7 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
          */
         cpu_affid = ((cpu_affid & 0xFF00000000ULL) >> 8) |
                      (cpu_affid & 0xFFFFFF);
+        s->has_ranges |= (cpu_affid & 0xff) >= GICV3_TARGETLIST_BITS;
         s->cpu[i].gicr_typer = (cpu_affid << 32) |
             (1 << 24) |
             (i << 8);

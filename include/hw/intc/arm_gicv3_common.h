@@ -243,6 +243,7 @@ struct GICv3State {
     bool force_8bit_prio;
     bool irq_reset_nonsecure;
     bool gicd_no_migration_shift_bug;
+    bool has_ranges; /* a CPU has Aff0 above 15: SGIs have a range selector */
 
     int dev_fd; /* kvm device fd if backed by kvm vgic support */
     Error *migration_blocker;

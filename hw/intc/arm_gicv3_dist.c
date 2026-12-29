@@ -404,6 +404,7 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
     {
         /* For this implementation:
          * No1N == 1 (1-of-N SPI interrupts not supported)
+         * RSS == 1 (SGIs reach Aff0 above 15) if a CPU has such a number
          * A3V == 1 (non-zero values of Affinity level 3 supported)
          * IDbits == 0xf (we support 16-bit interrupt identifiers)
          * DVIS == 1 (Direct virtual LPI injection supported) if GICv4
@@ -426,6 +427,7 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
         bool dvis = s->revision >= 4;
 
         *data = (1 << 25) | (1 << 24) | (dvis << 18) | (sec_extn << 10) |
+            (s->has_ranges << GICD_TYPER_RSS_SHIFT) |
             (s->nmi_support << GICD_TYPER_NMI_SHIFT) |
             (s->lpi_enable << GICD_TYPER_LPIS_SHIFT) |
             (0xf << 19) | itlinesnumber;

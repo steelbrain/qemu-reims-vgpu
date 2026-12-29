@@ -2053,6 +2053,8 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
     uint32_t targetlist = extract64(value, 0, 16);
     uint32_t irq = extract64(value, 24, 4);
     bool irm = extract64(value, 40, 1);
+    /* RES0 where the GIC has no range selector */
+    unsigned int range = s->has_ranges ? extract64(value, 44, 4) : 0;
     int i;
 
     if (grp == GICV3_G1 && s->gicd_ctlr & GICD_CTLR_DS) {
@@ -2075,8 +2077,8 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
                 continue;
             }
         } else {
-            /* IRM == 0 : route to Aff3.Aff2.Aff1.n for all n in [0..15]
-             * where the corresponding bit is set in targetlist
+            /* IRM == 0 : route to Aff3.Aff2.Aff1.(range * 16 + n) for all n
+             * in [0..15] where the corresponding bit is set in targetlist
              */
             int aff0;
 
@@ -2084,7 +2086,8 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
                 continue;
             }
             aff0 = extract64(ocs->gicr_typer, 32, 8);
-            if (aff0 > 15 || extract32(targetlist, aff0, 1) == 0) {
+            if (aff0 / 16 != range ||
+                extract32(targetlist, aff0 % 16, 1) == 0) {
                 continue;
             }
         }
@@ -2453,6 +2456,11 @@ static void icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)
     cs->icc_ctlr_el3 = ICC_CTLR_EL3_NDS | ICC_CTLR_EL3_A3V |
         (1 << ICC_CTLR_EL3_IDBITS_SHIFT) |
         ((cs->pribits - 1) << ICC_CTLR_EL3_PRIBITS_SHIFT);
+    if (cs->gic->has_ranges) {
+        cs->icc_ctlr_el1[GICV3_S] |= ICC_CTLR_EL1_RSS;
+        cs->icc_ctlr_el1[GICV3_NS] |= ICC_CTLR_EL1_RSS;
+        cs->icc_ctlr_el3 |= ICC_CTLR_EL3_RSS;
+    }
 
     memset(cs->ich_apr, 0, sizeof(cs->ich_apr));
     cs->ich_hcr_el2 = 0;

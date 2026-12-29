@@ -73,6 +73,7 @@
 
 #define GICD_TYPER_NMI_SHIFT           9
 #define GICD_TYPER_LPIS_SHIFT          17
+#define GICD_TYPER_RSS_SHIFT           26
 
 /* 16 bits EventId */
 #define GICD_TYPER_IDBITS            0xf
@@ -177,6 +178,7 @@ FIELD(GICR_VPENDBASER, VALID, 63, 1)
 #define ICC_CTLR_EL1_IDBITS_SHIFT 11
 #define ICC_CTLR_EL1_SEIS           (1U << 14)
 #define ICC_CTLR_EL1_A3V            (1U << 15)
+#define ICC_CTLR_EL1_RSS            (1U << 18)
 
 #define ICC_PMR_PRIORITY_MASK    0xff
 #define ICC_BPR_BINARYPOINT_MASK 0x07
@@ -194,6 +196,7 @@ FIELD(GICR_VPENDBASER, VALID, 63, 1)
 #define ICC_CTLR_EL3_SEIS (1U << 14)
 #define ICC_CTLR_EL3_A3V (1U << 15)
 #define ICC_CTLR_EL3_NDS (1U << 17)
+#define ICC_CTLR_EL3_RSS (1U << 18)
 
 #define ICC_AP1R_EL1_NMI (1ULL << 63)
 #define ICC_RPR_EL1_NSNMI (1ULL << 62)
