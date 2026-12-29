@@ -177,7 +177,7 @@ struct AccelCPUState {
     bool parked;
     bool there;                 /* the platform has the vCPU */
     VcpuGateSlot gate;
-    /* The last access that it was to make again, and how often it came out */
+    /* The access that it is making again, and how often it came out in a row */
     uint64_t again_rip, again_at;
     unsigned int agains;
 };
@@ -1254,6 +1254,8 @@ static int run_until(CPUState *cpu, const bool *leave)
     cpu_exec_start(cpu);
 
     do {
+        AccelCPUState *a = cpu->accel;
+        unsigned int agains = a->agains;
         HRESULT hr;
 
         /*
@@ -1277,7 +1279,10 @@ static int run_until(CPUState *cpu, const bool *leave)
             ret = -1;
             break;
         }
-        ret = handle_exit(cpu->accel, cpu->cpu_index, &out);
+        ret = handle_exit(a, cpu->cpu_index, &out);
+        if (a->agains == agains) {
+            a->agains = 0;      /* It came out for something else: it gets on. */
+        }
     } while (ret == 0);
 
     cpu_exec_end(cpu);
