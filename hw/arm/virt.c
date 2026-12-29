@@ -48,6 +48,7 @@
 #include "system/kvm.h"
 #include "system/hvf.h"
 #include "system/whpx.h"
+#include "system/rootstock.h"
 #include "system/qtest.h"
 #include "system/system.h"
 #include "hw/core/loader.h"
@@ -1448,7 +1449,7 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
 
     if (!kvm_irqchip_in_kernel() &&
         !(hvf_enabled() && hvf_irqchip_in_kernel())) {
-        if (vms->tcg_its) {
+        if (vms->tcg_its && !rootstock_enabled()) {
             object_property_set_link(OBJECT(vms->gic), "sysmem", OBJECT(mem),
                                      &error_fatal);
             qdev_prop_set_bit(vms->gic, "has-lpi", true);
@@ -2723,7 +2724,7 @@ static void finalize_gic_version(VirtMachineState *vms)
         /* KVM w/o kernel irqchip can only deal with GICv2 */
         gics_supported |= VIRT_GIC_VERSION_2_MASK;
         accel_name = "KVM with kernel-irqchip=off";
-    } else if (whpx_enabled()) {
+    } else if (whpx_enabled() || rootstock_enabled()) {
         gics_supported |= VIRT_GIC_VERSION_3_MASK;
     } else if (hvf_enabled()) {
         if (!hvf_irqchip_in_kernel()) {
@@ -2777,7 +2778,7 @@ static void finalize_msi_controller(VirtMachineState *vms)
     if (vms->msi_controller == VIRT_MSI_CTRL_AUTO) {
         if (vms->gic_version == VIRT_GIC_VERSION_2) {
             vms->msi_controller = VIRT_MSI_CTRL_GICV2M;
-        } else if (whpx_enabled()) {
+        } else if (whpx_enabled() || rootstock_enabled()) {
             vms->msi_controller = VIRT_MSI_CTRL_GICV2M;
         }  else if (hvf_enabled() && hvf_irqchip_in_kernel()) {
             vms->msi_controller = VIRT_MSI_CTRL_GICV2M;
@@ -2805,6 +2806,10 @@ static void finalize_msi_controller(VirtMachineState *vms)
         }
         if (whpx_enabled()) {
             error_report("ITS not supported on WHPX.");
+            exit(1);
+        }
+        if (rootstock_enabled()) {
+            error_report("ITS not supported on Rootstock.");
             exit(1);
         }
         if (hvf_enabled() && hvf_irqchip_in_kernel()) {
@@ -2925,6 +2930,9 @@ static void machvirt_init(MachineState *machine)
         armcpu = ARM_CPU(cpuobj);
 
         pa_bits = arm_pamax(armcpu);
+        if (rootstock_enabled()) {
+            pa_bits = MIN(pa_bits, rootstock_pa_bits());
+        }
 
         object_unref(cpuobj);
 
