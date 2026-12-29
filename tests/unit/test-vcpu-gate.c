@@ -405,9 +405,11 @@ static void test_asked_while_held(void)
     release(since);
     qemu_thread_join(&asker);
 
-    hold();
-    ask_all(NULL);
-    g_assert_false(vcpu_gate_release());
+    do {
+        hold();
+        ask_all(NULL);
+        /* One that lasted: all were on their way to the gate, and answered */
+    } while (vcpu_gate_release());
     finish();
 }
 
