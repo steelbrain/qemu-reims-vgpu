@@ -296,6 +296,21 @@ static void test_address_valid(void)
 }
 
 /*
+ * RFLAGS as an Intel host gives them with every exit on a memory access, RF
+ * set: the short path takes the instruction, and RF is clear after it. A
+ * guest that single-steps is left to the emulator.
+ */
+static void test_rflags(void)
+{
+    g_assert_true(whpx_mmio32_rflags_valid(0x246));
+    g_assert_true(whpx_mmio32_rflags_valid(0x10246));
+    g_assert_false(whpx_mmio32_rflags_valid(0x346));
+    g_assert_false(whpx_mmio32_rflags_valid(0x10346));
+    g_assert_cmphex(whpx_mmio32_rflags_done(0x10246), ==, 0x246);
+    g_assert_cmphex(whpx_mmio32_rflags_done(0x246), ==, 0x246);
+}
+
+/*
  * The three together, as the fast path runs them on an exit: a doorbell's
  * MOV [rdi+0x10], eax at RDI 0xffffff8012340ff0 is taken; the same store
  * 2 bytes lower, across the page's end, is not.
@@ -328,6 +343,7 @@ int main(int argc, char **argv)
     g_test_add_func("/whpx-mmio/decode/refused", test_decode_refused);
     g_test_add_func("/whpx-mmio/effective-address", test_effective_address);
     g_test_add_func("/whpx-mmio/address-valid", test_address_valid);
+    g_test_add_func("/whpx-mmio/rflags", test_rflags);
     g_test_add_func("/whpx-mmio/doorbell-store", test_doorbell_store);
     return g_test_run();
 }

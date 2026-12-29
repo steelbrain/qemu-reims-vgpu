@@ -1265,7 +1265,7 @@ static int whpx_try_mmio_write32(CPUState *cpu,
         !vp->ExecutionState.EferLma || !vp->Cs.Long ||
         vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
         vp->ExecutionState.InterruptionPending ||
-        (vp->Rflags & (TF_MASK | RF_MASK)) || cpu_single_stepping(cpu) ||
+        !whpx_mmio32_rflags_valid(vp->Rflags) || cpu_single_stepping(cpu) ||
         cpu->vcpu_dirty ||
         !whpx_decode_mov_store32(mem->InstructionBytes,
                                  mem->InstructionByteCount,
@@ -1319,18 +1319,23 @@ static int whpx_try_mmio_write32(CPUState *cpu,
     }
 
     /* As in the emulator, writes to unassigned addresses complete. */
-    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
+    WHV_REGISTER_VALUE done[2] = {
+        { .Reg64 = vp->Rip + store.len },
+        { .Reg64 = whpx_mmio32_rflags_done(vp->Rflags) },
+    };
     if (cpu->vcpu_dirty) {
-        X86_CPU(cpu)->env.eip = rip.Reg64;
+        X86_CPU(cpu)->env.eip = done[0].Reg64;
+        X86_CPU(cpu)->env.eflags = done[1].Reg64;
         return 0;
     }
 
-    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
+    static const WHV_REGISTER_NAME done_names[2] = {
+        WHvX64RegisterRip, WHvX64RegisterRflags,
+    };
     HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-        whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
+        whpx_global.partition, cpu->cpu_index, done_names, 2, done);
     if (FAILED(hr)) {
-        error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
-                     hr);
+        error_report("WHPX: Failed to finish an MMIO write, hr=%08lx", hr);
         return -1;
     }
     return 0;

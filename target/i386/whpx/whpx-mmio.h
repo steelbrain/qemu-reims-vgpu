@@ -37,6 +37,28 @@ static inline bool whpx_mmio_write32_address_valid(uint64_t gpa, uint64_t gva,
            (gpa & 0xfff) == (ea & 0xfff);
 }
 
+/*
+ * RFLAGS at an exit. A guest that single-steps (TF) is left to the emulator.
+ * RF is no reason for that: on an Intel host it is set at every exit on a
+ * memory access.
+ */
+#define WHPX_RFLAGS_TF (1ULL << 8)
+#define WHPX_RFLAGS_RF (1ULL << 16)
+
+static inline bool whpx_mmio32_rflags_valid(uint64_t rflags)
+{
+    return !(rflags & WHPX_RFLAGS_TF);
+}
+
+/*
+ * RFLAGS once the instruction is done, which clears RF: left set, it would
+ * hide an instruction breakpoint on the next one from the guest.
+ */
+static inline uint64_t whpx_mmio32_rflags_done(uint64_t rflags)
+{
+    return rflags & ~WHPX_RFLAGS_RF;
+}
+
 static inline uint32_t whpx_mov_read_le32(const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
