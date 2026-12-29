@@ -20,6 +20,7 @@
 #include "hw/pci/msix.h"
 #include "hw/pci/pci.h"
 #include "hw/xen/xen.h"
+#include "system/rootstock.h"
 #include "system/xen.h"
 #include "migration/qemu-file-types.h"
 #include "migration/vmstate.h"
@@ -229,6 +230,16 @@ static void msix_table_mmio_write(void *opaque, hwaddr addr,
 
     was_masked = msix_is_masked(dev, vector);
     pci_set_long(dev->msix_table + addr, val);
+    if (rootstock_enabled() && !was_masked && !msix_is_masked(dev, vector) &&
+        addr % PCI_MSIX_ENTRY_SIZE < PCI_MSIX_ENTRY_VECTOR_CTRL) {
+        /*
+         * Another message, by a guest that does not mask the vector for it.
+         * Whoever raises the old one without this has to hear of it.
+         */
+        msix_fire_vector_notifier(dev, vector, true);
+        msix_fire_vector_notifier(dev, vector, false);
+        return;
+    }
     msix_handle_mask_update(dev, vector, was_masked);
 }
 
