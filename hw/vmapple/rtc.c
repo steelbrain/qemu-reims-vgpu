@@ -43,6 +43,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "system/rootstock.h"
 #include "system/rtc.h"
 #include "system/system.h"
 
@@ -63,7 +64,11 @@ struct VMAppleRTCState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    /* Seconds from the rtc clock to the guest's time, as the PL031 keeps */
+    MemoryRegion counter;       /* the first register, under Rootstock */
+    /*
+     * Seconds from the rtc clock to the guest's time, as the PL031 keeps. It is
+     * set once, before the first access, and never again.
+     */
     int64_t tick_offset;
     uint64_t ctrl;
     uint64_t int_en;
@@ -165,6 +170,17 @@ static void vmapple_rtc_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &vmapple_rtc_ops, s, "vmapple-rtc",
                           VMAPPLE_RTC_SIZE);
+    if (rootstock_enabled()) {
+        /*
+         * The guest asks for the time of day in the middle of anything, and
+         * nothing behind the counter ever changes but the host's clock. So it
+         * does without the main lock, which others may hold for long.
+         */
+        memory_region_init_io(&s->counter, obj, &vmapple_rtc_ops, s,
+                              "vmapple-rtc-counter", sizeof(uint64_t));
+        memory_region_enable_lockless_io(&s->counter);
+        memory_region_add_subregion(&s->iomem, REG_COUNTER, &s->counter);
+    }
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 
     qemu_get_timedate(&tm, 0);
