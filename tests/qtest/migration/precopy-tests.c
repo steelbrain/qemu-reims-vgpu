@@ -21,10 +21,12 @@
 #include "ppc-util.h"
 #include "qobject/qlist.h"
 #include "qapi-types-migration.h"
+#include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
 #include "qemu/range.h"
 #include "qemu/sockets.h"
+#include "qemu/units.h"
 
 
 /*
@@ -507,6 +509,159 @@ static void test_multifd_postcopy_tcp_cancel(char *name, MigrateCommon *args)
 {
     test_multifd_tcp_cancel(args, true);
 }
+
+#ifndef _WIN32
+/* What a multifd channel begins with, before its first packet */
+#define MULTIFD_INIT_LEN 64
+
+/* One connection of a migration, and all that passes over it */
+typedef struct {
+    int fd;
+    GByteArray *data;
+    GThread *thread;
+} Channel;
+
+static gpointer channel_receive(gpointer opaque)
+{
+    Channel *c = opaque;
+    g_autofree uint8_t *buf = g_malloc(1 * MiB);
+    ssize_t len;
+
+    while ((len = RETRY_ON_EINTR(read(c->fd, buf, 1 * MiB))) > 0) {
+        g_byte_array_append(c->data, buf, len);
+    }
+    g_assert_cmpint(len, ==, 0);
+    close(c->fd);
+    return NULL;
+}
+
+static gpointer channel_send(gpointer opaque)
+{
+    Channel *c = opaque;
+    size_t sent = 0;
+
+    while (sent < c->data->len) {
+        ssize_t len = RETRY_ON_EINTR(send(c->fd, c->data->data + sent,
+                                          c->data->len - sent, MSG_NOSIGNAL));
+        if (len <= 0) {
+            /* The target gave up, as it should */
+            break;
+        }
+        sent += len;
+    }
+    return NULL;
+}
+
+/*
+ * The target of a multifd migration must fail, and not wait for ever, when
+ * a channel ends before all of its data is there while the main channel
+ * goes on, as when what forwards them dies or loses a connection.
+ *
+ * The migration is kept as it leaves the source, and given to the target
+ * with one channel cut @len bytes after its beginning, or before its end
+ * where @len is negative. Where it is 0, the main channel comes again in that
+ * channel's place, as when what forwards them is started anew.
+ */
+static void test_multifd_unix_channel_cut(MigrateCommon *args, ssize_t len)
+{
+    g_autofree char *path = g_strdup_printf("%s/migsocket", tmpfs);
+    g_autofree char *uri = g_strdup_printf("unix:%s", path);
+    /* The main channel first: the source connects the others after it */
+    Channel channels[3] = {};
+    QTestState *from, *to;
+    QDict *rsp;
+    int listener;
+
+    args->start.hide_stderr = true;
+    args->start.caps[MIGRATION_CAPABILITY_MULTIFD] = true;
+
+    if (migrate_start(&from, &to, &args->start)) {
+        return;
+    }
+    migrate_set_parameter_int(from, "multifd-channels", 2);
+    migrate_set_parameter_int(to, "multifd-channels", 2);
+    migrate_ensure_converge(from);
+    qtest_qmp_assert_success(from, "{ 'execute': 'stop' }");
+
+    listener = unix_listen(path, &error_abort);
+    migrate_qmp(from, to, uri, NULL, "{}");
+    for (int i = 0; i < ARRAY_SIZE(channels); i++) {
+        Channel *c = &channels[i];
+
+        c->fd = RETRY_ON_EINTR(accept(listener, NULL, NULL));
+        g_assert_cmpint(c->fd, >=, 0);
+        c->data = g_byte_array_new();
+        c->thread = g_thread_new("receive", channel_receive, c);
+    }
+    wait_for_migration_complete(from);
+    for (int i = 0; i < ARRAY_SIZE(channels); i++) {
+        g_thread_join(channels[i].thread);
+    }
+    close(listener);
+    unlink(path);
+
+    g_assert_cmpint(channels[2].data->len, >, MULTIFD_INIT_LEN + ABS(len));
+    if (len) {
+        g_byte_array_set_size(channels[2].data,
+                              len < 0 ? channels[2].data->len + len : len);
+    } else {
+        g_byte_array_set_size(channels[2].data, 0);
+        g_byte_array_append(channels[2].data, channels[0].data->data,
+                            channels[0].data->len);
+    }
+
+    migrate_incoming_qmp(to, uri, NULL, "{}");
+    for (int i = 0; i < ARRAY_SIZE(channels); i++) {
+        channels[i].fd = unix_connect(path, &error_abort);
+        channels[i].thread = g_thread_new("send", channel_send, &channels[i]);
+    }
+    if (len) {
+        g_thread_join(channels[2].thread);
+        close(channels[2].fd);
+    }
+
+    migration_event_wait(to, "failed");
+    /* It still answers, and never ran */
+    rsp = qtest_qmp_assert_success_ref(to, "{ 'execute': 'query-status' }");
+    g_assert_false(qdict_get_bool(rsp, "running"));
+    qobject_unref(rsp);
+
+    for (int i = 0; i < (len ? 2 : 3); i++) {
+        /* The target may never read the rest */
+        shutdown(channels[i].fd, SHUT_RDWR);
+        g_thread_join(channels[i].thread);
+        close(channels[i].fd);
+    }
+    for (int i = 0; i < ARRAY_SIZE(channels); i++) {
+        g_byte_array_unref(channels[i].data);
+    }
+    migrate_end(from, to, false);
+}
+
+static void test_multifd_unix_channel_cut_between_packets(char *name,
+                                                          MigrateCommon *args)
+{
+    test_multifd_unix_channel_cut(args, MULTIFD_INIT_LEN);
+}
+
+static void test_multifd_unix_channel_cut_in_packet(char *name,
+                                                    MigrateCommon *args)
+{
+    test_multifd_unix_channel_cut(args, MULTIFD_INIT_LEN + 4);
+}
+
+static void test_multifd_unix_channel_cut_in_last_packet(char *name,
+                                                         MigrateCommon *args)
+{
+    test_multifd_unix_channel_cut(args, -1);
+}
+
+static void test_multifd_unix_channel_cut_main_again(char *name,
+                                                     MigrateCommon *args)
+{
+    test_multifd_unix_channel_cut(args, 0);
+}
+#endif
 
 static void test_cancel_src_after_failed(QTestState *from, QTestState *to,
                                          const char *uri, const char *phase,
@@ -1090,6 +1245,16 @@ static void migration_test_add_precopy_smoke(MigrationTestEnv *env)
     migration_test_add("/migration/precopy/tcp/plain", test_precopy_tcp_plain);
     migration_test_add("/migration/multifd/tcp/uri/plain/none",
                        test_multifd_tcp_uri_none);
+#ifndef _WIN32
+    migration_test_add("/migration/multifd/unix/channel-cut/between-packets",
+                       test_multifd_unix_channel_cut_between_packets);
+    migration_test_add("/migration/multifd/unix/channel-cut/in-packet",
+                       test_multifd_unix_channel_cut_in_packet);
+    migration_test_add("/migration/multifd/unix/channel-cut/in-last-packet",
+                       test_multifd_unix_channel_cut_in_last_packet);
+    migration_test_add("/migration/multifd/unix/channel-cut/main-again",
+                       test_multifd_unix_channel_cut_main_again);
+#endif
     migration_test_add("/migration/multifd/tcp/plain/cancel",
                        test_multifd_precopy_tcp_cancel);
     if (env->has_uffd) {

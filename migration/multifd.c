@@ -84,12 +84,15 @@ struct {
     int count;
     /*
      * This is always posted by the recv threads, the migration thread
-     * uses it to wait for recv threads to finish assigned tasks.
+     * uses it to wait for recv threads to finish assigned tasks.  A
+     * recv thread that ends posts it once more, after setting @ended.
      */
     QemuSemaphore sem_sync;
     /* global number of generated multifd packets */
     uint64_t packet_num;
     int exiting;
+    /* Has any recv thread ended?  Use atomic operations. */
+    bool ended;
     /* multifd ops */
     const MultiFDMethods *ops;
 } *multifd_recv_state;
@@ -1172,14 +1175,21 @@ void multifd_recv_cleanup(void)
     multifd_recv_cleanup_state();
 }
 
-void multifd_recv_sync_main(void)
+/*
+ * Waits until every channel has done the work it was given, and releases
+ * them for the next.
+ *
+ * Returns true, or false where a channel ended instead, by an error or
+ * because the other side closed it: part of the guest's memory is missing.
+ */
+bool multifd_recv_sync_main(void)
 {
     int thread_count = migrate_multifd_channels();
     bool file_based = !multifd_use_packets();
     int i;
 
     if (!migrate_multifd()) {
-        return;
+        return true;
     }
 
     /*
@@ -1207,6 +1217,15 @@ void multifd_recv_sync_main(void)
     for (i = 0; i < thread_count; i++) {
         trace_multifd_recv_sync_main_wait(i);
         qemu_sem_wait(&multifd_recv_state->sem_sync);
+        /*
+         * A channel that is in step waits to be released below, so none
+         * can have ended before this unless it won't ever sync.
+         */
+        if (qatomic_read(&multifd_recv_state->ended)) {
+            error_report("multifd: a channel ended before all of its data "
+                         "was received");
+            return false;
+        }
     }
 
     if (file_based) {
@@ -1214,7 +1233,7 @@ void multifd_recv_sync_main(void)
          * For file-based loading is done in one iteration. We're
          * done.
          */
-        return;
+        return true;
     }
 
     /*
@@ -1232,6 +1251,8 @@ void multifd_recv_sync_main(void)
         qemu_sem_post(&p->sem_sync);
     }
     trace_multifd_recv_sync_main(multifd_recv_state->packet_num);
+
+    return true;
 }
 
 static int multifd_device_state_recv(MultiFDRecvParams *p, Error **errp)
@@ -1448,6 +1469,13 @@ static void *multifd_recv_thread(void *opaque)
     if (local_err) {
         multifd_recv_terminate_threads(local_err);
     }
+
+    /*
+     * The migration thread may be waiting for this channel to sync, which
+     * it won't any more.
+     */
+    qatomic_set(&multifd_recv_state->ended, true);
+    qemu_sem_post(&multifd_recv_state->sem_sync);
 
     rcu_unregister_thread();
     trace_multifd_recv_thread_end(p->id, p->packets_recved);

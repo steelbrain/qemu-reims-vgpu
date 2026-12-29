@@ -4485,8 +4485,8 @@ static int ram_load_precopy(QEMUFile *f)
              * (including all the guest memory pages within) are fully
              * loaded after this sync returns.
              */
-            if (migrate_mapped_ram()) {
-                multifd_recv_sync_main();
+            if (migrate_mapped_ram() && !multifd_recv_sync_main()) {
+                ret = -EIO;
             }
             break;
 
@@ -4513,7 +4513,9 @@ static int ram_load_precopy(QEMUFile *f)
             }
             break;
         case RAM_SAVE_FLAG_MULTIFD_FLUSH:
-            multifd_recv_sync_main();
+            if (!multifd_recv_sync_main()) {
+                ret = -EIO;
+            }
             break;
         case RAM_SAVE_FLAG_EOS:
             /* normal exit */
@@ -4523,8 +4525,9 @@ static int ram_load_precopy(QEMUFile *f)
                  * Mapped-ram migration flushes once and for all after
                  * parsing ramblocks. Always ignore EOS for it.
                  */
-                !migrate_mapped_ram()) {
-                multifd_recv_sync_main();
+                !migrate_mapped_ram() &&
+                !multifd_recv_sync_main()) {
+                ret = -EIO;
             }
             break;
         case RAM_SAVE_FLAG_HOOK:

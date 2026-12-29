@@ -876,8 +876,12 @@ bool migration_incoming_setup(QIOChannel *ioc, uint8_t channel, Error **errp)
 
     switch (channel) {
     case CH_MAIN:
+        if (mis->from_src_file) {
+            /* As where another sender begins anew: its data tells it apart */
+            error_setg(errp, "The migration has its main channel already");
+            return false;
+        }
         f = qemu_file_new_input(ioc);
-        assert(!mis->from_src_file);
         mis->from_src_file = f;
         qemu_file_set_blocking(f, false, &error_abort);
         trace_migration_main_channel_received();
