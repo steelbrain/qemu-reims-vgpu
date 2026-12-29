@@ -1159,6 +1159,49 @@ static bool item_do(const MonitorItem *item)
  * translates by itself what it can't have in time.
  */
 
+/*
+ * What the threads around the translation file wait for shows in the log: in
+ * the guest it is only a CPU that answers nobody for as long. Microseconds.
+ */
+#define SLOW            5000
+#define SLOW_BY_ITSELF  50000           /* so long gets a line in any case */
+
+typedef struct Slow {
+    int64_t told;                       /* atomic, as is all of it */
+    unsigned int more;
+} Slow;
+
+/* Whether something that took @took gets a line: of the shorter one a second */
+static bool tell_slow(Slow *s, int64_t took, int64_t now, unsigned int *more)
+{
+    if (took < SLOW) {
+        return false;
+    }
+    if (took < SLOW_BY_ITSELF &&
+        now - qatomic_read(&s->told) < G_USEC_PER_SEC) {
+        qatomic_inc(&s->more);
+        return false;
+    }
+    qatomic_set(&s->told, now);
+    *more = qatomic_xchg(&s->more, 0);
+    return true;
+}
+
+/* The steps of a vCPU's call for reads, and what each took */
+typedef struct ReadSteps {
+    int64_t at;                         /* the last look at the clock */
+    int64_t ask, copy, search, take;
+    bool held;                          /* fetch_lock was, by another thread */
+} ReadSteps;
+
+static void step_done(ReadSteps *s, int64_t *step)
+{
+    int64_t now = g_get_monotonic_time();
+
+    *step += now - s->at;
+    s->at = now;
+}
+
 /* As many as a disk serves at once with a gain; most of the time all sleep. */
 #define FETCHERS 8
 /* So long what they have read is kept for the monitor's next call. In us */
@@ -1272,6 +1315,30 @@ static void forget_fetches(const MonitorItem *item)
     }
 }
 
+/* item_do() for the list's thread, which vCPUs may wait for in the host */
+static bool item_do_timed(const MonitorItem *item)
+{
+    static const char *const names[] = {
+        [MONITOR_DO_WRITE] = "a write",
+        [MONITOR_DO_GIVE_BACK] = "giving back",
+        [MONITOR_DO_READ_AHEAD] = "an ask to read ahead",
+    };
+    static Slow slow;
+    int64_t begin = g_get_monotonic_time(), now;
+    bool good = item_do(item);
+    unsigned int more;
+
+    now = g_get_monotonic_time();
+    if (tell_slow(&slow, now - begin, now, &more)) {
+        log_later("rootstock: translation file: %s of %" PRIu64 " KiB took "
+                  "%.1f ms on its thread; %u others over %d ms before",
+                  item->what < ARRAY_SIZE(names) && names[item->what] ?
+                  names[item->what] : "?", item->len / KiB,
+                  (now - begin) / 1000.0, more, SLOW / 1000);
+    }
+    return good;
+}
+
 static void *list_thread(void *arg)
 {
     for (;;) {
@@ -1297,7 +1364,7 @@ static void *list_thread(void *arg)
             rs->writes = true;
             qemu_mutex_unlock(&rs->store_lock);
             for (unsigned int i = 0; i < n; i++) {
-                bool good = item_do(&rs->items[i]);
+                bool good = item_do_timed(&rs->items[i]);
 
                 forget_fetches(&rs->items[i]);
                 qatomic_set(&list[i].done, good ? 1 : 2);
@@ -1345,16 +1412,16 @@ static void try_reads(void)
 /*
  * A read of what is not in memory. 1: a thread has read it since the last call,
  * and here it is. 2: that has failed. 3: a thread is still to read it, or there
- * is no place for that now, or the lock is held, and then @held is set.
+ * is no place for that now, or the lock is held, and then @steps says so.
  */
-static uint32_t fetch(const MonitorItem *item, bool *held)
+static uint32_t fetch(const MonitorItem *item, ReadSteps *steps)
 {
     FetchBuffer *buffer = NULL;
     Fetch *place = NULL;
     uint32_t answer = 0;
 
     if (qemu_mutex_trylock(&rs->fetch_lock)) {
-        *held = true;
+        steps->held = true;
         return 3;
     }
     for (unsigned int i = 0; i < FETCHES && !answer; i++) {
@@ -1392,9 +1459,11 @@ static uint32_t fetch(const MonitorItem *item, bool *held)
         answer = 3;
     }
     qemu_mutex_unlock(&rs->fetch_lock);
+    step_done(steps, &steps->search);
     if (buffer) {
         memcpy(rs->low + item->at, buffer->bytes, item->len);
         spend(buffer);
+        step_done(steps, &steps->take);
     }
     return answer;
 }
@@ -1512,32 +1581,46 @@ static bool may_be_read(uint64_t at, uint64_t len)
  * ahead, and where memory is short that waits until some is free. For a page
  * that is still on its way it does nothing, and says so.
  *
- * 1: it is there. 2: it never will be. 3: the monitor may ask again. With @held
- * the lock was held at a read before, and nobody looks again in this call.
+ * 1: it is there. 2: it never will be. 3: the monitor may ask again. If the lock
+ * was held at a read before, nobody looks again in this call.
  */
-static uint32_t read_one(const MonitorItem *item, bool *held)
+static uint32_t read_one(const MonitorItem *item, ReadSteps *steps)
 {
     struct iovec to = { rs->low + item->at, item->len };
 
     if (!read_can_be(item)) {
         return 2;
     }
-    if (rs->at_once && may_be_read(item->to, item->len) &&
-        preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT) == item->len) {
-        return 1;
+    if (rs->at_once) {
+        bool there = may_be_read(item->to, item->len);
+        ssize_t n = -1;
+
+        step_done(steps, &steps->ask);
+        if (there) {
+            n = preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT);
+            step_done(steps, &steps->copy);
+        }
+        if (n == item->len) {
+            return 1;
+        }
     }
-    return *held ? 3 : fetch(item, held);
+    return steps->held ? 3 : fetch(item, steps);
 }
 
 /*
  * A vCPU's call: the reads in the @count places from @place on. The places are
  * the monitor's again as soon as `done` says so.
  */
-static void reads_now(uint32_t place, uint32_t count)
+static void reads_now(unsigned int index, uint32_t place, uint32_t count)
 {
+    static Slow slow;
     uint64_t at = qatomic_load_acquire(&shared()->reads_at);
+    const int64_t begin = g_get_monotonic_time();
+    ReadSteps steps = { .at = begin };
+    uint32_t said[4] = { 0 };
+    uint64_t bytes = 0;
+    unsigned int more;
     MonitorItem *items;
-    bool held = false;
 
     if (rs->store_fd < 0 || at < AT_HEAP || at % 8 ||
         at > rs->low_used - MONITOR_ITEMS * sizeof(*items)) {
@@ -1551,12 +1634,27 @@ static void reads_now(uint32_t place, uint32_t count)
     items = (MonitorItem *)(rs->low + at) + place;
     for (uint32_t i = 0; i < count; i++) {
         const MonitorItem item = items[i];
+        uint32_t done;
 
         if (item.what != MONITOR_DO_READ) {
             store_broken("read that it calls for", item.what);
             return;
         }
-        qatomic_store_release(&items[i].done, read_one(&item, &held));
+        done = read_one(&item, &steps);
+        qatomic_store_release(&items[i].done, done);
+        said[done]++;
+        bytes += item.len;
+    }
+    if (tell_slow(&slow, steps.at - begin, steps.at, &more)) {
+        log_later("rootstock: translation file: vCPU %u's call for %u reads of "
+                  "%" PRIu64 " KiB took %.1f ms: asking what is in memory "
+                  "%.1f, reading that %.1f, the search for what a thread has read %.1f, taking "
+                  "that %.1f%s. %u are done, %u failed, %u are to be asked for "
+                  "again; %u others over %d ms before",
+                  index, count, bytes / KiB, (steps.at - begin) / 1000.0,
+                  steps.ask / 1000.0, steps.copy / 1000.0,
+                  steps.search / 1000.0, steps.take / 1000.0, steps.held ? ", and the lock was held" :
+                  "", said[1], said[2], said[3], more, SLOW / 1000);
     }
 }
 
@@ -2002,6 +2100,7 @@ static BlockState look_at_block(unsigned int i, BlockState state)
 static void *large_pages(void *opaque)
 {
     enum { AHEAD = 8, LEAST = 20, MOST = 2000 };         /* blocks; ms */
+    static Slow slow;
     g_autofree uint8_t *state = g_new0(uint8_t, LOW_BLOCKS);
     unsigned int pause = LEAST;
     bool small = false;
@@ -2037,8 +2136,17 @@ static void *large_pages(void *opaque)
             }
         } else if (i >= 0) {
             do {
+                int64_t begin = g_get_monotonic_time(), end;
                 bool did = take_block(i);
+                unsigned int more;
 
+                end = g_get_monotonic_time();
+                if (tell_slow(&slow, end - begin, end, &more)) {
+                    log_later("rootstock: a large page took %.1f ms on its "
+                              "thread%s; %u others over %d ms before",
+                              (end - begin) / 1000.0, did ? "" :
+                              ", and there was none", more, SLOW / 1000);
+                }
                 state[i] = did ? BLOCK_TAKEN : BLOCK_REFUSED;
                 qatomic_set(&rs->ahead_blocks, rs->ahead_blocks + did);
                 i = next_block(state, LOW_BLOCKS, AHEAD);
@@ -2706,7 +2814,7 @@ static void forget_late(AccelCPUState *a, unsigned int index)
 static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
 {
     if ((call & 0xff) == MONITOR_CALL_READ) {
-        reads_now(call >> 8 & 0xff, call >> 16);
+        reads_now(index, call >> 8 & 0xff, call >> 16);
         return 0;
     }
     switch (call) {
