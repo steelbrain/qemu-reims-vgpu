@@ -125,8 +125,10 @@ class Machine:
         if not steps:
             return all(step < min(least, host - self.stood + 0.1)
                        for step, host in seen)
+        # What it did not see before that is in its step too, so the step may be
+        # longer than the stop. One that counts twice is longer by all of it.
         return bool(seen) and all(
-            least < step < host + 0.1 for step, host in seen)
+            least < step < host + self.stood / 2 for step, host in seen)
 
     def wrong(self):
         return [line for line in self.said if "the counter went back" in line or
