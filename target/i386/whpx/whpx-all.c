@@ -1252,13 +1252,13 @@ static int emulate_msr_instruction(CPUState *cpu,
 }
 
 /*
- * Whether an exit is of a plain 32-bit MOV to memory (@write) or from it that
+ * Whether an exit is of a plain MOV to memory (@write) or from it that
  * the short paths below take: @mov is then the MOV, and @source the value it
  * stores.
  */
-static bool whpx_decode_mmio32(CPUState *cpu,
-                               const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
-                               bool write, WhpxMov32 *mov, uint32_t *source)
+static bool whpx_decode_mmio(CPUState *cpu,
+                             const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
+                             bool write, WhpxMov *mov, uint64_t *source)
 {
     const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
     const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
@@ -1270,10 +1270,10 @@ static bool whpx_decode_mmio32(CPUState *cpu,
         !vp->ExecutionState.EferLma || !vp->Cs.Long ||
         vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
         vp->ExecutionState.InterruptionPending ||
-        !whpx_mmio32_rflags_valid(vp->Rflags) || cpu_single_stepping(cpu) ||
+        !whpx_mmio_rflags_valid(vp->Rflags) || cpu_single_stepping(cpu) ||
         cpu->vcpu_dirty ||
-        !whpx_decode_mov32(mem->InstructionBytes, mem->InstructionByteCount,
-                           vp->InstructionLength, !write, mov)) {
+        !whpx_decode_mov(mem->InstructionBytes, mem->InstructionByteCount,
+                         vp->InstructionLength, !write, mov)) {
         return false;
     }
 
@@ -1297,37 +1297,37 @@ static bool whpx_decode_mmio32(CPUState *cpu,
         return false;
     }
 
-    uint64_t ea = whpx_mov32_ea(
+    uint64_t ea = whpx_mov_ea(
         mov, vp->Rip, mov->has_base ? values[base_slot].Reg64 : 0,
         mov->has_index ? values[index_slot].Reg64 : 0);
-    if (!whpx_mmio32_address_valid(mem->Gpa, mem->Gva, ea)) {
+    if (!whpx_mmio_address_valid(mem->Gpa, mem->Gva, ea, mov->size)) {
         return false;
     }
 
     if (write) {
-        *source = mov->immediate ? mov->value : (uint32_t)values[0].Reg64;
+        *source = mov->immediate ? mov->value : values[0].Reg64;
     }
     return true;
 }
 
 /* Returns 1 if the original emulator must handle the exit. */
-static int whpx_try_mmio_write32(CPUState *cpu,
-                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+static int whpx_try_mmio_write(CPUState *cpu,
+                               const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
     const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
     const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
-    WhpxMov32 store;
-    uint32_t value;
+    WhpxMov store;
+    uint64_t value;
 
-    if (!whpx_decode_mmio32(cpu, exit_ctx, true, &store, &value)) {
+    if (!whpx_decode_mmio(cpu, exit_ctx, true, &store, &value)) {
         return 1;
     }
 
     /* Once dispatched, the write must never be replayed by the emulator. */
-    const uint32_t data = cpu_to_le32(value);
+    const uint64_t data = cpu_to_le64(value);
     MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
                                              MEMTXATTRS_UNSPECIFIED, &data,
-                                             sizeof(data));
+                                             store.size);
 
     if (result != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -1343,7 +1343,7 @@ static int whpx_try_mmio_write32(CPUState *cpu,
     /* As in the emulator, writes to unassigned addresses complete. */
     WHV_REGISTER_VALUE done[2] = {
         { .Reg64 = vp->Rip + store.len },
-        { .Reg64 = whpx_mmio32_rflags_done(vp->Rflags) },
+        { .Reg64 = whpx_mmio_rflags_done(vp->Rflags) },
     };
     if (cpu->vcpu_dirty) {
         X86_CPU(cpu)->env.eip = done[0].Reg64;
@@ -1369,28 +1369,29 @@ static int whpx_try_mmio_write32(CPUState *cpu,
  * needs it; what this path saves is the emulator's transfer of all of the
  * vCPU's registers, both ways, and its walk of the guest's page tables.
  */
-static int whpx_try_mmio_read32(CPUState *cpu,
-                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+static int whpx_try_mmio_read(CPUState *cpu,
+                              const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
     const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
     const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
-    WhpxMov32 load;
+    WhpxMov load;
 
-    if (!whpx_decode_mmio32(cpu, exit_ctx, false, &load, NULL)) {
+    if (!whpx_decode_mmio(cpu, exit_ctx, false, &load, NULL)) {
         return 1;
     }
 
     /* Once dispatched, the read must never be replayed by the emulator. */
-    uint32_t data = 0;
+    uint64_t data = 0;
     MemTxResult result = address_space_read(&address_space_memory, mem->Gpa,
                                             MEMTXATTRS_UNSPECIFIED, &data,
-                                            sizeof(data));
+                                            load.size);
 
     /* A 32-bit load clears the register's upper half. */
     WHV_REGISTER_VALUE done[3] = {
-        { .Reg64 = whpx_mmio_read32_value(result, le32_to_cpu(data)) },
+        { .Reg64 = whpx_mmio_read_value(result, le64_to_cpu(data),
+                                        load.size) },
         { .Reg64 = vp->Rip + load.len },
-        { .Reg64 = whpx_mmio32_rflags_done(vp->Rflags) },
+        { .Reg64 = whpx_mmio_rflags_done(vp->Rflags) },
     };
     if (cpu->vcpu_dirty) {
         X86_CPU(cpu)->env.regs[load.reg] = done[0].Reg64;
@@ -1420,8 +1421,8 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
 
     if (allow_fast_path) {
         ret = ctx->AccessInfo.AccessType == WHvMemoryAccessWrite ?
-            whpx_try_mmio_write32(cpu, exit_ctx) :
-            whpx_try_mmio_read32(cpu, exit_ctx);
+            whpx_try_mmio_write(cpu, exit_ctx) :
+            whpx_try_mmio_read(cpu, exit_ctx);
         if (ret <= 0) {
             return ret;
         }
