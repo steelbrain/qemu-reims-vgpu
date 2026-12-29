@@ -1699,16 +1699,23 @@ static void store_no_atime(void)
     }
 }
 
+/* $ROOTSTOCK_STORE, or else a directory in the user's cache */
+static char *cache_directory(void)
+{
+    const char *dir = getenv("ROOTSTOCK_STORE");
+
+    return dir && *dir ? g_strdup(dir) :
+           g_build_filename(g_get_user_cache_dir(), "rootstock", NULL);
+}
+
 /*
  * Without `store` the translation file bears the machine's uuid, in the
- * directory of $ROOTSTOCK_STORE or else in the user's cache. NULL: the machine
- * has no uuid by which the next start would find it.
+ * cache_directory(). NULL: the machine has no uuid by which the next start
+ * would find it.
  */
 static char *store_place(MachineState *ms)
 {
-    const char *dir = getenv("ROOTSTOCK_STORE");
-    g_autofree char *cache = g_build_filename(g_get_user_cache_dir(),
-                                              "rootstock", NULL);
+    g_autofree char *dir = cache_directory();
     g_autofree char *name = NULL;
     uint64_t uuid = 0;
 
@@ -1722,7 +1729,6 @@ static char *store_place(MachineState *ms)
     } else {
         return NULL;
     }
-    dir = dir && *dir ? dir : cache;
     /* If this fails, so does making the file, which says why. */
     g_mkdir_with_parents(dir, 0700);
     return g_build_filename(dir, name, NULL);
@@ -4472,6 +4478,23 @@ static bool cpu_was_tried(unsigned int *family, unsigned int *model)
 }
 
 /*
+ * The file that says that this very CPU, with the microcode that it has now,
+ * has passed whole_check().
+ */
+static char *passed_place(void)
+{
+    g_autofree char *dir = cache_directory(), *microcode = NULL, *name = NULL;
+
+    if (!g_file_get_contents("/sys/devices/system/cpu/cpu0/microcode/version",
+                             &microcode, NULL, NULL)) {
+        microcode = g_strdup("unknown");
+    }
+    name = g_strdup_printf("%08x-%08x-%s", leaf(0).ebx, leaf(1).eax,
+                           g_strstrip(microcode));
+    return g_build_filename(dir, "cpus", name, NULL);
+}
+
+/*
  * For `check=`: a sentence, and 0 it can, 1 it can't, 2 nobody knows. The check
  * is `abi`, of the monitor's file alone, `on`, or the macOS that is to run.
  */
@@ -4483,7 +4506,7 @@ static G_NORETURN void tell_check(Error *err)
     size_t major = strcspn(rs->check, ".");
     bool tried = !strcmp(rs->check, "on"), cpu_known;
     bool all_cores = true;
-    Whole whole;
+    Whole whole = WHOLE;
 
     for (unsigned int i = 0; i < ARRAY_SIZE(macos); i++) {
         tried |= major == strlen(macos[i]) &&
@@ -4499,7 +4522,11 @@ static G_NORETURN void tell_check(Error *err)
         exit(0);
     }
     cpu_known = cpu_was_tried(&family, &model);
-    whole = cpu_known ? WHOLE : whole_check(&all_cores);
+    if (!cpu_known) {
+        g_autofree char *passed = passed_place();
+
+        whole = whole_check_once(passed, &all_cores);
+    }
     if (whole == WHOLE_TORN) {
         printf("Rootstock can't run here: this PC's CPU (family %u, model %u) "
                "shows values that are half written\n", family, model);

@@ -16,9 +16,11 @@ static const char *cpu_directory = "/sys/devices/system/cpu";
 #include "../../accel/rootstock/whole.c"
 
 static uint32_t torn_design;
+static uint64_t stores;
 
 static void store_here(const Kind *kind, uint8_t *to, int size, uint8_t byte)
 {
+    qatomic_set(&stores, stores + 1);
     if (torn_design && kind->design == torn_design) {
         uint32_t half = byte * 0x01010101u;
 
@@ -165,6 +167,34 @@ static void test_no_other_is_torn(void)
     g_assert_cmpint(whole_check(&all_cores), !=, WHOLE_TORN);
 }
 
+/* What has passed is not tested again, and nothing else is kept. */
+static void test_a_cpu_is_tested_once(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("rootstock-whole-XXXXXX", NULL);
+    g_autofree char *remove = g_strdup_printf("rm -r '%s'", dir);
+    g_autofree char *passed = g_build_filename(dir, "cpus", "this", NULL);
+    bool all_cores;
+    uint64_t was;
+    Whole whole;
+
+    if (!__builtin_cpu_supports("avx2")) {
+        g_test_skip("this CPU has no AVX2");
+        return;
+    }
+    whole = whole_check_once(passed, &all_cores);
+    g_assert_cmpint(g_file_test(passed, G_FILE_TEST_EXISTS), ==,
+                    whole == WHOLE && all_cores);
+    was = stores;
+    g_assert_cmpuint(was, >, 0);
+    if (whole == WHOLE && all_cores) {
+        all_cores = false;
+        g_assert_cmpint(whole_check_once(passed, &all_cores), ==, WHOLE);
+        g_assert_true(all_cores);
+        g_assert_cmpuint(stores, ==, was);
+    }
+    g_assert_cmpint(system(remove), ==, 0);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -175,5 +205,6 @@ int main(int argc, char **argv)
     g_test_add_func("/rootstock-whole/another-l3",
                     test_a_store_from_another_l3);
     g_test_add_func("/rootstock-whole/check", test_no_other_is_torn);
+    g_test_add_func("/rootstock-whole/once", test_a_cpu_is_tested_once);
     return g_test_run();
 }

@@ -316,3 +316,21 @@ Whole whole_check(bool *all_cores)
     run_on(&all);
     return whole;
 }
+
+Whole whole_check_once(const char *passed, bool *all_cores)
+{
+    g_autofree char *dir = g_path_get_dirname(passed);
+    Whole whole;
+
+    *all_cores = true;
+    if (g_file_test(passed, G_FILE_TEST_IS_REGULAR)) {
+        return WHOLE;
+    }
+    whole = whole_check(all_cores);
+    /* If it can't be made, the next one has to look again, and that is all. */
+    if (whole == WHOLE && *all_cores &&
+        g_mkdir_with_parents(dir, 0700) == 0) {
+        g_file_set_contents(passed, "", 0, NULL);
+    }
+    return whole;
+}
