@@ -875,6 +875,61 @@ static void test_xhci_isoch_underrun(void)
     xhci_test_end(&x);
 }
 
+/*
+ * A halted controller runs no isoch TD and reports no empty ring, however long
+ * their timers have been due: a guest that halted it may use the rings' memory
+ * for something else. Both come once the controller runs again.
+ */
+static void test_xhci_isoch_halted(void)
+{
+    uint64_t ring, data;
+    unsigned int done;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-audiodev none,id=snd0 "
+                        "-device usb-audio,audiodev=snd0");
+    ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+    data = xhci_alloc_page(&x);
+    /* the TDs below are then for microframes long after those of a new start */
+    qtest_clock_step(x.qts, 8000 * XHCI_MICROFRAME_NS);
+
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    qtest_clock_step(x.qts, 2 * XHCI_MICROFRAME_NS);
+    xhci_one_underrun(&x);
+
+    /* usb-audio stalls the TDs: its streaming interface is not enabled */
+    for (i = 0; i < 20; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data, 64, TRB_TYPE(TR_ISOCH) |
+                       TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    }
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    qtest_clock_step(x.qts, 4 * XHCI_MICROFRAME_NS);
+    done = xhci_isoch_done(&x);
+    g_assert_cmpuint(done, <, 10);
+    /* for long, and for less than the next TD's timer */
+    for (i = 0; i < 2; i++) {
+        xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+        qtest_clock_step(x.qts, i ? 1000 : 100 * XHCI_MICROFRAME_NS);
+        g_assert_cmpuint(xhci_isoch_done(&x), ==, 0);
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+        qtest_clock_step(x.qts, 3 * XHCI_MICROFRAME_NS);
+        done += xhci_isoch_done(&x);
+        g_assert_cmpuint(done, >=, 3 * (i + 2));
+        g_assert_cmpuint(done, <, 20);
+    }
+
+    xhci_test_end(&x);
+}
+
 static unsigned int xhci_ep_state(XHCITest *x, unsigned int epid)
 {
     return qtest_readl(x->qts, x->dev_ctx + 0x20 * epid) & EP_STATE_MASK;
@@ -919,6 +974,67 @@ static void test_xhci_stopped_ep_wakeup(void)
     g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
 
     xhci_test_end(&x);
+}
+
+/*
+ * A keyboard goes on after the guest has halted the controller and run it
+ * again. A key pressed while it is halted wakes the endpoint, whose TD waits
+ * for the run. The next TD is for an interval later, not for as long after the
+ * start as the controller had run before.
+ */
+static void test_xhci_halted_keyboard(void)
+{
+    uint32_t status, control;
+    bool in_halt = false;
+    uint64_t ring, data;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    do {
+        in_halt = !in_halt;
+        xhci_test_start(&x, "-device usb-kbd");
+        ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 8);
+        data = xhci_alloc_page(&x);
+        qtest_clock_step(x.qts, 8000 * XHCI_MICROFRAME_NS);
+        /* a TD that waits for its interval first, and then for a key */
+        while (xhci_readl(&x, x.runtime + XHCI_MFINDEX) % 8 != 3) {
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS / 4);
+        }
+        for (i = 0; i < 2; i++) {
+            xhci_write_trb(&x, ring + 16 * i, data, 8,
+                           TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        }
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+        qtest_clock_step(x.qts, 16 * XHCI_MICROFRAME_NS);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+        if (in_halt) {
+            qtest_qmp_assert_success(x.qts, "{'execute': 'send-key', "
+                "'arguments': {'keys': [{'type': 'qcode', 'data': 'a'}]}}");
+            qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+        }
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+        if (!in_halt) {
+            qtest_qmp_assert_success(x.qts, "{'execute': 'send-key', "
+                "'arguments': {'keys': [{'type': 'qcode', 'data': 'a'}]}}");
+        }
+
+        /* the key goes down, and comes up 10 ms later */
+        qtest_clock_step(x.qts, 200 * XHCI_MICROFRAME_NS);
+        for (i = 0; i < 2; i++) {
+            g_assert_true(xhci_next_event(&x, &status, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+            g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        }
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        xhci_test_end(&x);
+    } while (in_halt);
 }
 
 /*
@@ -4419,6 +4535,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/isoch/event-ring-full",
                    test_xhci_isoch_event_ring_full);
     qtest_add_func("/xhci/pci/isoch/underrun", test_xhci_isoch_underrun);
+    qtest_add_func("/xhci/pci/isoch/halted", test_xhci_isoch_halted);
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
     qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);
@@ -4427,6 +4544,7 @@ int main(int argc, char **argv)
                    test_xhci_stopped_ep_wakeup);
     qtest_add_func("/xhci/pci/stopped-ep-doorbell",
                    test_xhci_stopped_ep_doorbell);
+    qtest_add_func("/xhci/pci/halted-keyboard", test_xhci_halted_keyboard);
     qtest_add_func("/xhci/pci/bei", test_xhci_bei);
     qtest_add_func("/xhci/pci/short-packet", test_xhci_short_packet);
     qtest_add_func("/xhci/pci/imod", test_xhci_imod);

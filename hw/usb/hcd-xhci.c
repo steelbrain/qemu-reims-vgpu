@@ -311,6 +311,8 @@ struct XHCIEPContext {
     unsigned int interval;
     int64_t mfindex_last;
     QEMUTimer *kick_timer;
+    /* what came for it while the controller was halted waits for the run */
+    bool kick_halted;
     /*
      * In the controller's schedule (4.10.3.1): from a doorbell on until the
      * ring was reported empty, which it is where it has no TD at the
@@ -1010,12 +1012,44 @@ static void xhci_er_reset(XHCIState *xhci, int v)
             v, intr->er_start, intr->er_size);
 }
 
+/*
+ * What came for the endpoints while the controller was halted, now that it
+ * runs again. Their schedules start over, as the count of microframes does: a
+ * transfer that waited for its interval is due, and the next ones follow it.
+ */
+static void xhci_kick_halted(XHCIState *xhci)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned int i, j;
+
+    for (i = 0; i < xhci->numslots; i++) {
+        for (j = 0; j < ARRAY_SIZE(xhci->slots[i].eps); j++) {
+            XHCIEPContext *epctx = xhci->slots[i].eps[j];
+
+            if (!epctx) {
+                continue;
+            }
+            epctx->mfindex_last = 0;
+            epctx->iso_unbroken = false;
+            if (epctx->retry && epctx->retry->timed_xfer) {
+                epctx->retry->mfindex_kick = 0;
+                epctx->kick_halted = true;
+            }
+            if (epctx->kick_halted) {
+                epctx->kick_halted = false;
+                timer_mod(epctx->kick_timer, now);
+            }
+        }
+    }
+}
+
 static void xhci_run(XHCIState *xhci)
 {
     trace_usb_xhci_run();
     xhci->usbsts &= ~USBSTS_HCH;
     qatomic_set(&xhci->mfindex_start,
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    xhci_kick_halted(xhci);
 }
 
 static void xhci_stop(XHCIState *xhci)
@@ -1350,6 +1384,13 @@ static void xhci_ep_kick_timer(void *opaque)
 {
     XHCIEPContext *epctx = opaque;
     MemReentrancyGuard *guard = &epctx->xhci->parent.mem_reentrancy_guard;
+    unsigned int i;
+
+    /* an owed doorbell stays owed until the controller runs again */
+    if (!xhci_running(epctx->xhci)) {
+        epctx->kick_halted = true;
+        return;
+    }
 
     /*
      * a timer armed before a Stop Endpoint restarts nothing (4.6.9), but a
@@ -1366,7 +1407,16 @@ static void xhci_ep_kick_timer(void *opaque)
     assert(!guard->engaged_in_io);
     guard->engaged_in_io = true;
 
-    xhci_kick_epctx(epctx, 0);
+    if (epctx->nr_pstreams) {
+        /* after a halt, those of the streams that the guest has used */
+        for (i = 1; i < epctx->nr_pstreams; i++) {
+            if (epctx->pstreams[i].sct != -1) {
+                xhci_kick_epctx(epctx, i);
+            }
+        }
+    } else {
+        xhci_kick_epctx(epctx, 0);
+    }
 
     guard->engaged_in_io = false;
 }
@@ -2355,6 +2405,16 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
 
     trace_usb_xhci_ep_kick(epctx->slotid, epctx->epid, streamid);
     assert(!epctx->kick_active);
+
+    /*
+     * A halted controller starts no transfer and reports no empty ring: the
+     * guest may have given the rings' memory to something else. A timer or a
+     * device's wakeup that comes then waits for the run (xhci_kick_halted()).
+     */
+    if (!xhci_running(xhci)) {
+        epctx->kick_halted = true;
+        return;
+    }
 
     /* If the device has been detached, but the guest has not noticed this
        yet the 2 above checks will succeed, but we must NOT continue */
