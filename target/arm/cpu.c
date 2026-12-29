@@ -23,6 +23,7 @@
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "exec/page-vary.h"
+#include "system/rootstock.h"
 #include "system/whpx.h"
 #include "target/arm/tcg/idau.h"
 #include "qemu/module.h"
@@ -1301,8 +1302,8 @@ static void arm_cpu_initfn(Object *obj)
     }
     cpu->kvm_target = QEMU_KVM_ARM_TARGET_NONE;
 
-    if (tcg_enabled() || hvf_enabled()) {
-        /* TCG and HVF implement PSCI 1.1 */
+    if (tcg_enabled() || hvf_enabled() || rootstock_enabled()) {
+        /* TCG, HVF and Rootstock implement PSCI 1.1 */
         cpu->psci_version = QEMU_PSCI_VERSION_1_1;
     } else if (whpx_enabled()) {
         cpu->psci_version = QEMU_PSCI_VERSION_1_3;

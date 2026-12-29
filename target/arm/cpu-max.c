@@ -10,6 +10,7 @@
 #include "qemu/units.h"
 #include "qemu/target-info.h"
 #include "system/hw_accel.h"
+#include "system/rootstock.h"
 #include "system/kvm.h"
 #include "system/qtest.h"
 #include "system/tcg.h"
@@ -115,9 +116,18 @@ static void cpu_max_initfn(Object *obj)
         return;
     }
 
-    /* Ultimate fallback: -cpu max as cortex-a57. */
-    assert(qtest_enabled());
+    /*
+     * Ultimate fallback: -cpu max as cortex-a57. A Rootstock guest sees none
+     * of it, as the ID registers are its monitor's.
+     */
+    assert(qtest_enabled() || rootstock_enabled());
     aarch64_aa32_a57_init(cpu, aarch64_enabled);
+    if (rootstock_enabled()) {
+        /* The monitor has no performance monitor, and machines ask here. */
+        unset_feature(&cpu->env, ARM_FEATURE_PMU);
+        /* For the debugger's way through the guest's page tables */
+        FIELD_DP64_IDREG(&cpu->isar, ID_AA64MMFR0, TGRAN16, 1);
+    }
 }
 
 static const ARMCPUInfo arm_max_cpu = {
