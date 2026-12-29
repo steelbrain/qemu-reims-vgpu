@@ -52,7 +52,7 @@ What differs: ``store=`` names the translation file, and without it there is
 none, so that each start translates anew. The file needs a disk with NTFS. That
 a CPU has passed its test stands in ``rootstock\cpus`` in the user's local
 application data. Windows counts what memory a program could use, and not what
-it does. So the monitor's is asked for as it is used, in pieces of 64 MiB, up to
+it does. So the monitor's is asked for as it is used, in pieces of 2 MiB, up to
 a quarter of what Windows has left at the start. Where there is none left later,
 the machine stands still until other programs give some back. It takes Windows
 10, version 20H2, by Microsoft's documentation. It doesn't run on AMD's CPUs

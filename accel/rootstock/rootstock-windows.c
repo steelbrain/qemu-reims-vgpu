@@ -65,8 +65,11 @@
 #define AT_HEAP         0x1000000ULL
 /* With less of it than this no machine starts. */
 #define LOW_LEAST       GiB
-/* Windows promises it in such pieces, each when the monitor first comes there. */
-#define LOW_PIECE       (64 * MiB)
+/*
+ * Windows promises it and brings it in in such pieces, each when the monitor
+ * first comes there. That vCPU waits for some 1 ms.
+ */
+#define LOW_PIECE       (2 * MiB)
 #define LOW_PIECES      DIV_ROUND_UP(LOW_SIZE, LOW_PIECE)
 /* How long a vCPU waits before it asks again for one that was refused. In ms */
 #define LOW_AGAIN       20
@@ -98,6 +101,7 @@ QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
     F(WHvSetPartitionProperty) \
     F(WHvMapGpaRange) \
     F(WHvUnmapGpaRange) \
+    F(WHvAdviseGpaRange) \
     F(WHvCreateVirtualProcessor) \
     F(WHvDeleteVirtualProcessor) \
     F(WHvGetVirtualProcessorCpuidOutput) \
@@ -374,6 +378,20 @@ static void map_piece(uint64_t at, uint64_t size, uint64_t from, void *opaque)
 }
 
 /*
+ * Has Windows bring in [@at, @at + @size) at once. A vCPU that touches it first
+ * waits 10 to 20 us for each 4 KiB, and here they take 1 to 2. Only a hint: what
+ * isn't brought in here comes by the touch.
+ */
+static void bring_in(uint64_t at, uint64_t size)
+{
+    WHV_MEMORY_RANGE_ENTRY range = { .GuestAddress = at, .SizeInBytes = size };
+    WHV_ADVISE_GPA_RANGE_POPULATE how = { .AccessType = WHvMemoryAccessWrite };
+
+    whp.WHvAdviseGpaRange(rs->partition, &range, 1,
+                          WHvAdviseGpaRangeCodePopulate, &how, sizeof(how));
+}
+
+/*
  * Has Windows promise the pieces of the monitor's memory that
  * [@at, @at + @size) lies in, and gives them to the machine. False: it has none
  * to promise now. A PC has so much for all programs, whether they use it or
@@ -403,6 +421,7 @@ static bool need_low(uint64_t at, uint64_t size)
                                 .host = rs->low + from }),
              "the monitor's memory");
         qatomic_store_release(&rs->low_made[n], true);
+        bring_in(from, len);
     }
     return true;
 }
