@@ -23,9 +23,10 @@ typedef enum Whole {
 Whole whole_check(bool *all_cores);
 
 /*
- * The same, and @passed is made where all is WHOLE and no core was left out.
- * Where it is there already, that is the answer.
+ * The same, and where all is WHOLE and no core was left out, a file is made for
+ * it: @cpu, a path, with the test's version behind it. Where that is there
+ * already, it is the answer.
  */
-Whole whole_check_once(const char *passed, bool *all_cores);
+Whole whole_check_once(const char *cpu, bool *all_cores);
 
 #endif

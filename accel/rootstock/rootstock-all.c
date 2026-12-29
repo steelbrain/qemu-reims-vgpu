@@ -4506,10 +4506,10 @@ static bool cpu_was_tried(unsigned int *family, unsigned int *model)
 }
 
 /*
- * The file that says that this very CPU, with the microcode that it has now,
- * has passed whole_check().
+ * For whole_check_once(): the file of this very CPU with the microcode that it
+ * has now, but for the test's version.
  */
-static char *passed_place(void)
+static char *cpu_place(void)
 {
     g_autofree char *dir = cache_directory(), *microcode = NULL, *name = NULL;
 
@@ -4551,9 +4551,9 @@ static G_NORETURN void tell_check(Error *err)
     }
     cpu_known = cpu_was_tried(&family, &model);
     if (!cpu_known) {
-        g_autofree char *passed = passed_place();
+        g_autofree char *place = cpu_place();
 
-        whole = whole_check_once(passed, &all_cores);
+        whole = whole_check_once(place, &all_cores);
     }
     if (whole == WHOLE_TORN) {
         printf("Rootstock can't run here: this PC's CPU (family %u, model %u) "

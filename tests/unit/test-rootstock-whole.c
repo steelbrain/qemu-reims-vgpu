@@ -13,6 +13,8 @@ static void store_here(const struct Kind *kind, uint8_t *to, int size,
 #define STORE store_here
 static const char *cpu_directory = "/sys/devices/system/cpu";
 #define CPU_DIRECTORY cpu_directory
+static int test_version = 1;
+#define TEST_VERSION test_version
 #include "../../accel/rootstock/whole.c"
 
 static uint32_t torn_design;
@@ -167,12 +169,13 @@ static void test_no_other_is_torn(void)
     g_assert_cmpint(whole_check(&all_cores), !=, WHOLE_TORN);
 }
 
-/* What has passed is not tested again, and nothing else is kept. */
+/* What has passed is tested again by a newer test alone. No other is kept. */
 static void test_a_cpu_is_tested_once(void)
 {
     g_autofree char *dir = g_dir_make_tmp("rootstock-whole-XXXXXX", NULL);
     g_autofree char *remove = g_strdup_printf("rm -r '%s'", dir);
-    g_autofree char *passed = g_build_filename(dir, "cpus", "this", NULL);
+    g_autofree char *cpu = g_build_filename(dir, "cpus", "this", NULL);
+    g_autofree char *passed = g_strconcat(cpu, "-test1", NULL);
     bool all_cores;
     uint64_t was;
     Whole whole;
@@ -181,16 +184,20 @@ static void test_a_cpu_is_tested_once(void)
         g_test_skip("this CPU has no AVX2");
         return;
     }
-    whole = whole_check_once(passed, &all_cores);
+    whole = whole_check_once(cpu, &all_cores);
     g_assert_cmpint(g_file_test(passed, G_FILE_TEST_EXISTS), ==,
                     whole == WHOLE && all_cores);
     was = stores;
     g_assert_cmpuint(was, >, 0);
     if (whole == WHOLE && all_cores) {
         all_cores = false;
-        g_assert_cmpint(whole_check_once(passed, &all_cores), ==, WHOLE);
+        g_assert_cmpint(whole_check_once(cpu, &all_cores), ==, WHOLE);
         g_assert_true(all_cores);
         g_assert_cmpuint(stores, ==, was);
+        test_version = 2;
+        g_assert_cmpint(whole_check_once(cpu, &all_cores), !=, WHOLE_TORN);
+        g_assert_cmpuint(stores, >, was);
+        test_version = 1;
     }
     g_assert_cmpint(system(remove), ==, 0);
 }

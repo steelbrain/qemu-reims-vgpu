@@ -23,6 +23,14 @@
 #include <sched.h>
 #include "whole.h"
 
+/*
+ * Goes up with every change by which whole_check() may find what it didn't
+ * before: a CPU that has passed an older one is tested again.
+ */
+#ifndef TEST_VERSION
+#define TEST_VERSION 1
+#endif
+
 #define PAGE 4096
 
 /* Cores of one design, and the CPUs that this process may use of them */
@@ -317,8 +325,9 @@ Whole whole_check(bool *all_cores)
     return whole;
 }
 
-Whole whole_check_once(const char *passed, bool *all_cores)
+Whole whole_check_once(const char *cpu, bool *all_cores)
 {
+    g_autofree char *passed = g_strdup_printf("%s-test%d", cpu, TEST_VERSION);
     g_autofree char *dir = g_path_get_dirname(passed);
     Whole whole;
 
