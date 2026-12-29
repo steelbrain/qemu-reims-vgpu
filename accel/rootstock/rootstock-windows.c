@@ -100,6 +100,7 @@ QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
     F(WHvUnmapGpaRange) \
     F(WHvCreateVirtualProcessor) \
     F(WHvDeleteVirtualProcessor) \
+    F(WHvGetVirtualProcessorCpuidOutput) \
     F(WHvRunVirtualProcessor) \
     F(WHvCancelRunVirtualProcessor) \
     F(WHvGetVirtualProcessorRegisters) \
@@ -1691,7 +1692,7 @@ static bool load_platform(Error **errp)
     }
     if (missing) {
         error_setg(errp, "this Windows is too old, as it has no %s: it takes "
-                   "Windows 10, version 1903, or later, and only Windows 11 "
+                   "Windows 10, version 20H2, or later, and only Windows 11 "
                    "has been tried", missing);
         return false;
     }
@@ -1781,7 +1782,7 @@ static bool open_platform(MachineState *ms, Error **errp)
     return true;
 }
 
-/* What the host's own CPUID says, and of the APIC the platform */
+/* What the host's own CPUID says */
 static Leaf leaf(uint32_t function)
 {
     Leaf l = { };
@@ -1790,10 +1791,55 @@ static Leaf leaf(uint32_t function)
         __cpuid_count(function, 0, l.eax, l.ebx, l.ecx, l.edx);
     }
     if (function == 1) {
-        /* The platform's own: open_platform() asks for it, or says why not. */
+        /* The APIC is the platform's: check_guest_cpu(). */
         l.ecx |= 1 << 21;
     }
     return l;
+}
+
+/* Why guest_leaf() got no answer */
+static HRESULT guest_said;
+
+/* What the monitor's CPUID says, once there is a vCPU 0 */
+static Leaf guest_leaf(uint32_t function)
+{
+    WHV_CPUID_OUTPUT l = { };
+    HRESULT hr = whp.WHvGetVirtualProcessorCpuidOutput(rs->partition, 0,
+                                                       function, 0, &l);
+
+    if (FAILED(hr)) {
+        guest_said = hr;
+        return (Leaf) { };
+    }
+    return (Leaf) { l.Eax, l.Ebx, l.Ecx, l.Edx };
+}
+
+/*
+ * The platform may give a virtual machine less than the CPU has. And KVM makes
+ * a TSC deadline timer for a CPU without one, as AMD's, and the platform not.
+ */
+static bool check_guest_cpu(Error **errp)
+{
+    const char *lacks;
+
+    /* Each reset makes a new one. */
+    MUST(WHvCreateVirtualProcessor, rs->partition, 0, 0);
+    lacks = cpu_lacks(guest_leaf);
+    if (!lacks && !(guest_leaf(1).ecx & 1 << 24)) {
+        lacks = "TSC deadline timer";
+    }
+    MUST(WHvDeleteVirtualProcessor, rs->partition, 0);
+    if (FAILED(guest_said)) {
+        error_setg(errp, "Windows doesn't say what CPU a virtual machine has: "
+                   "error 0x%08lx", (unsigned long)guest_said);
+        return false;
+    }
+    if (lacks) {
+        error_setg(errp, "Windows gives a virtual machine no %s on this PC%s",
+                   lacks, leaf(0).ebx != MAKER_AMD ? "" : ". Rootstock doesn't "
+                   "support Windows on AMD's CPUs yet");
+    }
+    return !lacks;
 }
 
 /*
@@ -1876,7 +1922,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
         tell_check(rs->check, leaf, NULL, err);
     }
     if (!load_monitor(&err) || !check_cpu(leaf, &err) ||
-        !open_platform(ms, &err)) {
+        !open_platform(ms, &err) || !check_guest_cpu(&err)) {
         if (rs->check) {
             tell_check(rs->check, leaf, NULL, err);
         }

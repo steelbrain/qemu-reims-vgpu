@@ -51,14 +51,16 @@ Windows that has to be on. QEMU is built in MSYS2, with the same option of
 What differs: ``store=`` names the translation file, and without it there is
 none, so that each start translates anew. The file needs a disk with NTFS. That
 a CPU has passed its test stands in ``rootstock\cpus`` in the user's local
-application data. Windows counts what memory a program could use, and not what it
-does. So the monitor's is asked for as it is used, in pieces of 64 MiB, up to a
-quarter of what Windows has left at the start. Where there is none left later,
+application data. Windows counts what memory a program could use, and not what
+it does. So the monitor's is asked for as it is used, in pieces of 64 MiB, up to
+a quarter of what Windows has left at the start. Where there is none left later,
 the machine stands still until other programs give some back. It takes Windows
-10, version 1903, by Microsoft's documentation. A machine can't be saved. While it
-is paused its clock stands if the guest sets its time of day itself as it goes
-on, as macOS does with ``reims-graphics-pci``, and otherwise it goes on. All this
-has run on one PC, with Windows 11 and an Intel Core of the 8th generation.
+10, version 20H2, by Microsoft's documentation. It doesn't run on AMD's CPUs
+yet: the platform gives a virtual machine there no TSC deadline timer. A machine
+can't be saved. While it is paused its clock stands if the guest sets its time
+of day itself as it goes on, as macOS does with ``reims-graphics-pci``, and
+otherwise it goes on. All this has run on one PC, with Windows 11 and an Intel
+Core of the 8th generation.
 
 A guest
 -------

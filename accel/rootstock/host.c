@@ -13,12 +13,14 @@
 #include "monitor_abi.h"
 #include "whole.h"
 
-bool check_cpu(LeafFn *leaf, Error **errp)
+/* A virtual machine may be without it on any CPU. */
+#define STEADY  "time-stamp counter of a constant rate"
+
+const char *cpu_lacks(LeafFn *leaf)
 {
     Leaf basic = leaf(1), more = leaf(7), extended = leaf(0x80000001);
     const struct { const char *name; uint32_t there; } needs[] = {
-        { "a time-stamp counter of a constant rate",
-          leaf(0x80000007).edx & 1 << 8 },
+        { STEADY, leaf(0x80000007).edx & 1 << 8 },
         { "x2APIC", basic.ecx & 1 << 21 },
         { "XSAVE", basic.ecx & 1 << 26 },
         { "CMPXCHG16B", basic.ecx & 1 << 13 },
@@ -42,14 +44,22 @@ bool check_cpu(LeafFn *leaf, Error **errp)
 
     for (unsigned int i = 0; i < ARRAY_SIZE(needs); i++) {
         if (!needs[i].there) {
-            /* A virtual machine may be without the first on any CPU. */
-            error_setg(errp, "this PC's CPU has no %s%s", needs[i].name,
-                       i == 0 ? "" : ": Rootstock needs an Intel Core of the "
-                       "5th generation or later, or an AMD Zen");
-            return false;
+            return needs[i].name;
         }
     }
-    return true;
+    return NULL;
+}
+
+bool check_cpu(LeafFn *leaf, Error **errp)
+{
+    const char *lacks = cpu_lacks(leaf);
+
+    if (lacks) {
+        error_setg(errp, "this PC's CPU has no %s%s", lacks,
+                   !strcmp(lacks, STEADY) ? "" : ": Rootstock needs an Intel "
+                   "Core of the 5th generation or later, or an AMD Zen");
+    }
+    return !lacks;
 }
 
 /*
@@ -66,7 +76,7 @@ static bool cpu_was_tried(LeafFn *leaf, unsigned int *family,
     if (*family == 0xf) {
         *family += basic.eax >> 20 & 0xff;
     }
-    if (maker.ebx == 0x68747541) {
+    if (maker.ebx == MAKER_AMD) {
         /* AMD's Zen 4: Zen 3 has the same family, and no AVX-512 */
         return *family == 0x19 && leaf(7).ebx & 1 << 16;
     }

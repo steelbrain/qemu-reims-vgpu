@@ -13,7 +13,17 @@ typedef struct Leaf {
 } Leaf;
 typedef Leaf LeafFn(uint32_t function);
 
-/* What the monitor asks for as it starts, and ends without */
+/* EBX of function 0 on AMD's CPUs */
+#define MAKER_AMD       0x68747541
+
+/*
+ * What the monitor asks for as it starts, and ends without: the first that
+ * @leaf doesn't have, or NULL. The same list is in crates/monitor/src/start.rs,
+ * with the TSC deadline timer, which KVM tells of by a call of its own.
+ */
+const char *cpu_lacks(LeafFn *leaf);
+
+/* The same, with a sentence on the PC's CPU */
 bool check_cpu(LeafFn *leaf, Error **errp);
 
 /*
