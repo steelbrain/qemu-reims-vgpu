@@ -319,6 +319,8 @@ qtests_aarch64 = \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
    ['vmapple-virtio-blk-test'] : []) + \
   (config_all_devices.has_key('CONFIG_VMAPPLE') ? ['vmapple-save-test'] : []) + \
+  (config_all_accel.has_key('CONFIG_TCG') and
+   config_all_devices.has_key('CONFIG_VMAPPLE') ? ['vmapple-cpus-test'] : []) + \
   (config_all_accel.has_key('CONFIG_TCG') and host_os == 'linux' and
    config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['sync-write-test'] : []) + \
   (config_all_accel.has_key('CONFIG_TCG') and

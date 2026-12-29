@@ -335,6 +335,7 @@ rm "$dir/store"
 # The monitor hears how the CPUs are numbered. That matters for more than 16, and
 # one that doesn't know it gets no machine that numbers them in a row.
 row=0
+[ "$machine" = virt ] || row=1
 for of in "16 1 in way 0" "17 1 in way $row" "16 0 in way 0" "17 0 "; do
     cpus=${of%% *} said=${of#* } knows=${said%% *} said=${said#* }
     build 1 1 "$knows"

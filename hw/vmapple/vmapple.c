@@ -547,6 +547,12 @@ static void mach_vmapple_init(MachineState *machine)
     if (kvm_enabled() && smp_cpus > 1) {
         kvm_arm_forward_psci_cpu_on(&error_fatal);
     }
+    /* KVM numbers the CPUs itself, by 16, so macOS could not start the 17th. */
+    if (kvm_enabled() && smp_cpus > GICV3_TARGETLIST_BITS) {
+        error_report("vmapple has no more than %d CPUs under KVM",
+                     GICV3_TARGETLIST_BITS);
+        exit(1);
+    }
 
     /*
      * macOS's pointer authentication calls, SMCCC 0xC1000000 to 0xC10000FF
@@ -703,8 +709,11 @@ static const CPUArchIdList *vmapple_possible_cpu_arch_ids(MachineState *ms)
     ms->possible_cpus->len = max_cpus;
     for (n = 0; n < ms->possible_cpus->len; n++) {
         ms->possible_cpus->cpus[n].type = ms->cpu_type;
-        ms->possible_cpus->cpus[n].arch_id =
-            arm_build_mp_affinity(n, GICV3_TARGETLIST_BITS);
+        /*
+         * In a row in affinity 0, with none above it: so macOS's device tree
+         * has them, and its kernel keeps no more of a CPU's number.
+         */
+        ms->possible_cpus->cpus[n].arch_id = n;
         ms->possible_cpus->cpus[n].props.has_thread_id = true;
         ms->possible_cpus->cpus[n].props.thread_id = n;
     }
