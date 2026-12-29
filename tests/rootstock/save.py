@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Saves a machine that runs the stand-in monitor, and goes on with it.
 
-  save.py FILE QEMU'S COMMAND, with an x-x0= that has no number yet
+  save.py FILE OLDER MARKS QEMU'S COMMAND, with an x-x0= that has no number yet
+
+OLDER is a monitor that can't look before it goes on, and MARKS is marks.c.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
 
+import hashlib
 import json
 import os
 import resource
@@ -23,13 +26,14 @@ REFUSE = 5
 
 
 class Machine:
-    def __init__(self, command, mode, *more):
+    def __init__(self, command, mode, *more, env=None):
         command = [a + str(mode) if a.endswith("x-x0=") else a
                    for a in command]
         self.qemu = subprocess.Popen(
             command + ["-monitor", "none", "-qmp", "stdio", *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True,
+            env=env and {**os.environ, **env},
             # A file at its limit is an error then, and no signal.
             restore_signals=False, preexec_fn=child.goes_with_us)
         self.said = []
@@ -122,7 +126,7 @@ def disks_of(command):
 
 
 def main():
-    path, command = sys.argv[1], sys.argv[2:]
+    path, older, marks, command = *sys.argv[1:4], sys.argv[4:]
 
     # An overlay that nothing uses is a disk all the same.
     over = path + "-over"
@@ -205,7 +209,7 @@ def main():
             except AssertionError as error:
                 assert "QEMU has ended: 1" in str(error), error
             went = machine.end(1)
-            assert "start 1" not in went, went
+            assert "rootstock: start " not in went, went
             print(f"cut at {end}{' with zeros' if zeros else ''}: "
                   f"{went.strip().splitlines()[-2:]}")
             for d, was in times_then.items():
@@ -213,24 +217,108 @@ def main():
     os.unlink(cut)
 
     as_then()
-    machine = Machine(command, SAVE, "-incoming", f"file:{path}")
+    store = path + "-store"
+    with open(store, "wb") as f:
+        f.write(b"code" * 1024)
+        f.truncate(1 << 20)
+    accel = next(i for i, a in enumerate(command) if a.startswith("rootstock,"))
+
+    def with_accel(*options, old=None):
+        """The command with these options of the accelerator, or OLDER."""
+        changed = list(command)
+        parts = changed[accel].split(",")
+        if old:
+            parts = [f"monitor={old}" if p.startswith("monitor=") else p
+                     for p in parts]
+        changed[accel] = ",".join([*parts[:-1], *options, parts[-1]])
+        return changed
+
+    def looks():
+        """All that belongs to the saved machine, byte for byte."""
+        now = {}
+        for name in path, store, *disks:
+            with open(name, "rb") as f:
+                now[name] = (hashlib.sha256(f.read()).digest(),
+                             name == store or os.stat(name).st_mtime_ns)
+        return now
+
+    def refused(words, command, saved=path, mode=SAVE):
+        """It says so while it is loaded, and has changed nothing."""
+        before = looks()
+        machine = Machine(command, mode, "-incoming", "defer")
+        machine.ask("qmp_capabilities")
+        machine.ask("migrate-incoming", uri=f"file:{saved}",
+                    **{"exit-on-error": False})
+        end = time.monotonic() + 30
+        while True:
+            now = machine.ask("query-migrate")
+            if now.get("status") == "failed":
+                break
+            assert now.get("status") != "completed", f"it fits: {words}"
+            assert time.monotonic() < end, now
+            time.sleep(0.02)
+        assert words in now["error-desc"], now
+        print("refused as it was loaded:", now["error-desc"])
+        # It is no other machine for that, and still waits for a saved one.
+        assert machine.ask("query-status")["status"] == "inmigrate"
+        machine.ask("quit")
+        went = machine.end(0)
+        assert "rootstock: start 2" not in went, went
+        assert looks() == before
+        return went
+
+    # Every reason comes while it is loaded. First what QEMU knows.
+    kept = with_accel(f"store={store},store-size=1M")
+    other = list(kept)
+    other[other.index("-smp") + 1] = "2"
+    refused("saved with 4 vCPUs", other)
+    more = path + "-more"
+    with open(more, "wb") as f:
+        f.truncate(1 << 20)
+    refused("disks in", kept + ["-drive", f"if=none,format=raw,file={more}"])
+    # Then what only the monitor does, in its own words.
+    refused("not this one", kept, mode=REFUSE)
+    with open(path, "rb") as f:
+        wrong = bytearray(f.read())
+    state = wrong.index(bytes(i * 7 & 255 for i in range(5000)))
+    wrong[state + 4000] ^= 1
+    with open(path + "-wrong", "wb") as f:
+        f.write(wrong)
+    went = refused("byte 4000 of the state", kept, path + "-wrong")
+    assert "the monitor has stopped" in went
+    os.unlink(path + "-wrong")
+
+    # One that can't look says it when it is to run, as ever.
+    old = with_accel(old=older)
+    went = Machine(old, REFUSE, "-incoming", f"file:{path}").go_on().end(1)
+    assert "cannot go on with this saved machine" in went
+    as_then()
+
+    # A disk that can't be marked ends it, and all have their times again.
+    before = looks()
+    marked = sum(not d.endswith("-base") for d in disks)
+    for fails in range(1, marked + 1):
+        machine = Machine(command, SAVE, "-incoming", f"file:{path}",
+                          env={"LD_PRELOAD": marks, "MARKS_FAIL": str(fails)})
+        try:
+            machine.go_on()
+        except AssertionError as error:
+            assert "QEMU has ended: 1" in str(error), error
+        went = machine.end(1)
+        assert "cannot be marked as changed" in went, went
+        assert "is lost" not in went and "rootstock: start " not in went, went
+        assert looks() == before
+
+    # So it still goes on, once.
+    machine = Machine(kept, SAVE, "-incoming", f"file:{path}")
     went = machine.go_on().end(0)
     assert "all tests passed" in went
-
-    # Used once
-    went = Machine(command, SAVE, "-incoming", f"file:{path}").end(1)
-    assert "has changed since the VM was saved" in went
+    assert "the monitor can go on with the saved VM" in went
+    refused("has changed since the VM was saved", kept)
 
     as_then()
-    machine = Machine(command, REFUSE, "-incoming", f"file:{path}")
-    went = machine.go_on().end(1)
-    assert "cannot go on with this saved machine" in went
-
-    as_then()
-    other = list(command)
-    other[other.index("-smp") + 1] = "2"
-    went = Machine(other, SAVE, "-incoming", f"file:{path}").end(1)
-    assert "saved with 4 vCPUs" in went
+    went = Machine(old, SAVE, "-incoming", f"file:{path}").go_on().end(0)
+    assert "all tests passed" in went
 
     # One that was saved under TCG is refused with a sentence.
     if "tcg" in subprocess.run([command[0], "-accel", "help"], text=True,

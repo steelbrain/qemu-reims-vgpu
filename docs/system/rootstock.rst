@@ -82,8 +82,10 @@ be deleted while the machine is off: it is made anew.
 
 A machine can be saved and loaded. A state goes on with the QEMU and the
 monitor's file that saved it, while the files of its disks are as they were. Of
-others it may be refused as it is loaded, before anything has changed. TCG cannot
-load a state of Rootstock's, nor Rootstock one of TCG's.
+others it may be refused as it is loaded, with the reason and before anything has
+changed. Once the machine goes on its disks are marked as changed, so a state is
+good for one time. TCG cannot load a state of Rootstock's, nor Rootstock one of
+TCG's.
 
 Versions
 --------

@@ -21,12 +21,14 @@
 #define MONITOR_STATE_LEN 0x40000
 /* In own_cpus of the image: KVM's leaves of CPUID may be at 0x40000100. */
 #define MONITOR_FINDS_KVM 0x100
+/* There as well: it knows looks_only of the boot's. */
+#define MONITOR_LOOKS 0x200
 
 typedef struct MonitorImageHeader {
     uint8_t jump[8];
     uint64_t magic;
     uint32_t version;
-    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM. */
+    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM and MONITOR_LOOKS. */
     uint32_t own_cpus;
     uint64_t memory;
 } MonitorImageHeader;
@@ -68,7 +70,9 @@ typedef struct MonitorBoot {
     uint64_t gicd;
     uint64_t gicr;
     uint64_t store_len;
-    uint64_t reserved;
+    /* Not 0: only look whether the machine can go on from `state`, and make the call "fits" or "no state". */
+    uint32_t looks_only;
+    uint32_t reserved;
     MonitorSpan firmware;
     MonitorEngine engine;
     MonitorSpan state;
@@ -160,6 +164,7 @@ enum MonitorCall {
     MONITOR_CALL_REFUSED = 9,
     /* place << 8 | count << 16 | this */
     MONITOR_CALL_READ = 10,
+    MONITOR_CALL_FITS = 11,
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
@@ -170,6 +175,7 @@ static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
 static_assert(offsetof(MonitorBoot, tsc_hz) == 128, "tsc_hz");
 static_assert(offsetof(MonitorBoot, gicr) == 152, "gicr");
 static_assert(offsetof(MonitorBoot, store_len) == 160, "store_len");
+static_assert(offsetof(MonitorBoot, looks_only) == 168, "looks_only");
 static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
 static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");

@@ -273,6 +273,9 @@ struct RootstockState {
     bool tied;                  /* a saved memory goes with the disks as is */
     bool saving;                /* a migration is under way */
     bool ran;                   /* and the machine has run in it */
+    bool looks;                 /* the monitor only looks at a saved machine */
+    bool looked;                /* atomic: it has, or can't */
+    bool fits;                  /* and the machine can go on from it */
     /* The guest's counter, while the machine does and the host sleeps */
     bool can_stand;             /* on Linux 5.16 or later */
     bool stands_anyway;         /* whether or not the guest sets its clock */
@@ -286,6 +289,7 @@ struct RootstockState {
     QemuMutex log_lock;         /* of the fields below */
     uint64_t log_seen;
     GString *log_line;          /* the line that has begun */
+    GString *log_last;          /* the one before it */
 };
 
 OBJECT_DECLARE_SIMPLE_TYPE(RootstockState, ROOTSTOCK_ACCEL)
@@ -2769,6 +2773,7 @@ static void print_log(void)
             continue;
         }
         log_later("rootstock: %s", rs->log_line->str);
+        g_string_assign(rs->log_last, rs->log_line->str);
         g_string_truncate(rs->log_line, 0);
     }
 }
@@ -2850,7 +2855,10 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         return EXCP_INTERRUPT;
     case MONITOR_CALL_LOG:
-        print_log();
+        /* All of a look comes at its end, if it is of interest. */
+        if (!rs->looks) {
+            print_log();
+        }
         return 0;
     case MONITOR_CALL_CRASH:
         qatomic_set(&rs->ended, true);
@@ -2869,7 +2877,19 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
     case MONITOR_CALL_SAVE:
         /* KVM takes this one where there is a file. */
         return 0;
+    case MONITOR_CALL_FITS:
+        if (!rs->looks) {
+            error_report("rootstock: the monitor looked where it was to run");
+            return -1;
+        }
+        rs->fits = true;
+        qatomic_store_release(&rs->looked, true);
+        return EXCP_INTERRUPT;
     case MONITOR_CALL_NO_STATE:
+        if (rs->looks) {
+            qatomic_store_release(&rs->looked, true);
+            return EXCP_INTERRUPT;
+        }
         qatomic_set(&rs->ended, true);
         finish_log();
         error_report("rootstock: the monitor cannot go on with this saved "
@@ -3442,7 +3462,9 @@ static int run_until(CPUState *cpu, const bool *leave)
     forget_late(cpu->accel, cpu->cpu_index);
     if (ret < 0) {
         print_vcpu(cpu->accel, cpu->cpu_index);
-        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        if (!rs->looks) {
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
+        }
     }
     return ret;
 }
@@ -3861,20 +3883,46 @@ static bool look_at_file(const char *name, SavedFile *file)
     return true;
 }
 
+/* A file that got another time, and the one it had */
+typedef struct Parted {
+    int fd;
+    struct timespec was;
+} Parted;
+
+/* False if one of them did not get its time back. Closes them. */
+static bool put_times_back(GArray *files)
+{
+    bool all = true;
+
+    for (unsigned int i = 0; i < files->len; i++) {
+        Parted *file = &g_array_index(files, Parted, i);
+        struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, file->was };
+
+        all &= futimens(file->fd, times) == 0 && fsync(file->fd) == 0;
+        close(file->fd);
+    }
+    g_array_set_size(files, 0);
+    return all;
+}
+
 /*
  * The machine is about to run, and its disks part from the memory that was
  * saved with them. That must be on the disk before anything of the guest's
  * is: a flush of the guest's keeps what it wrote but not the time, so after
  * a power cut the saved memory would seem to fit. The time is another than
- * before even where the clock was set back.
+ * before even where the clock was set back. Where one of them can't be marked
+ * none is, and the saved machine is as good as before.
  */
 static bool part_from_saved(Error **errp)
 {
+    g_autoptr(GArray) parted = g_array_new(false, false, sizeof(Parted));
     BlockDriverState *bs = NULL;
 
     while ((bs = bdrv_next_node(bs))) {
+        struct stat st;
+        Parted file;
         SavedFile was, is;
-        int fd, tries = 0;
+        int fd, tries = 0, why;
         bool done;
 
         if (!bs->drv || strcmp(bs->drv->format_name, "file") ||
@@ -3882,7 +3930,12 @@ static bool part_from_saved(Error **errp)
             continue;
         }
         fd = open(bs->filename, O_RDONLY | O_CLOEXEC);
-        done = fd >= 0 && look_at_file(bs->filename, &was);
+        done = fd >= 0 && look_at_file(bs->filename, &was) &&
+               fstat(fd, &st) == 0;
+        if (done) {
+            file = (Parted) { fd, st.st_mtim };
+            g_array_append_val(parted, file);
+        }
         do {
             /* Some file systems count in seconds */
             if (tries) {
@@ -3893,15 +3946,21 @@ static bool part_from_saved(Error **errp)
         } while (done && is.changed == was.changed && tries++ < 150);
         done = done && is.changed != was.changed && fsync(fd) == 0;
         if (!done) {
-            error_setg_errno(errp, errno, "'%s' cannot be marked as changed "
-                             "since the VM was saved", bs->filename);
-        }
-        if (fd >= 0) {
-            close(fd);
-        }
-        if (!done) {
+            why = errno;
+            if (put_times_back(parted)) {
+                error_setg_errno(errp, why, "'%s' cannot be marked as changed "
+                                 "since the VM was saved", bs->filename);
+            } else {
+                error_setg_errno(errp, why, "'%s' cannot be marked as changed "
+                                 "since the VM was saved, and others that were "
+                                 "still are: the saved VM is lost",
+                                 bs->filename);
+            }
             return false;
         }
+    }
+    for (unsigned int i = 0; i < parted->len; i++) {
+        close(g_array_index(parted, Parted, i).fd);
     }
     return true;
 }
@@ -4075,6 +4134,17 @@ static void rootstock_synchronize_post_reset(CPUState *cpu)
     cpu->accel->parked = false;
 }
 
+/* Where the monitor looks for the state that it is to go on from */
+static void show_state(const SavedState *saved)
+{
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+
+    memcpy(rs->low + AT_STATE, saved->state, saved->len);
+    boot->state = (MonitorSpan) {
+        AT_STATE, ROUND_UP(saved->len, 4 * KiB)
+    };
+}
+
 /*
  * After a machine's creation, which its reset has started, or behind a saved
  * one's memory and devices. Some of those set their lines while they are
@@ -4082,17 +4152,13 @@ static void rootstock_synchronize_post_reset(CPUState *cpu)
  */
 static void rootstock_synchronize_post_init(CPUState *cpu)
 {
-    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
     SavedState *saved = rs->saved;
 
     if (cpu != first_cpu || !rs->resumes) {
         return;
     }
     rs->resumes = false;
-    memcpy(rs->low + AT_STATE, saved->state, saved->len);
-    boot->state = (MonitorSpan) {
-        AT_STATE, ROUND_UP(saved->len, 4 * KiB)
-    };
+    show_state(saved);
     memcpy(shared()->level, saved->level, sizeof(saved->level));
     memcpy(shared()->raised, saved->raised, sizeof(saved->raised));
 }
@@ -4421,6 +4487,97 @@ static bool put_state(void *opaque, Error **errp)
     return look_at_files(saved, names, errp);
 }
 
+/* How long the monitor may take, in ms. It needs some tens on an idle host. */
+#define LOOK_TIME 60000
+
+/* On @cpu's thread, under the BQL. The first that is through ends it for all */
+static void look_one(CPUState *cpu, run_on_cpu_data data)
+{
+    CPUState *other;
+
+    start_vcpu(cpu->accel, cpu->cpu_index);
+    while (!qatomic_read(&rs->looked)) {
+        if (run_until(cpu, &rs->looked) < 0) {
+            break;
+        }
+    }
+    qatomic_store_release(&rs->looked, true);
+    CPU_FOREACH(other) {
+        qemu_cpu_kick(other);
+    }
+    rs->parking--;
+    qemu_cond_broadcast(&rs->park_cond);
+}
+
+/*
+ * What only the monitor can say of a saved machine: whether it knows the form,
+ * and whether this machine is what the guest was told. Its vCPUs run for that
+ * once, on nothing but their own memory. It has to be before the machine runs,
+ * as then the disks have parted from what was saved. Behind it the monitor is
+ * as after a reset.
+ */
+static bool monitor_looks(const SavedState *saved, Error **errp)
+{
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+    int64_t begin = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    int64_t end = begin + LOOK_TIME, left;
+    bool in_time = true;
+    CPUState *cpu;
+
+    if (!(image->own_cpus & MONITOR_LOOKS)) {
+        return true;            /* It can only say it when it is to run. */
+    }
+    show_state(saved);
+    boot->looks_only = true;
+    boot->store_len = 0;
+    boot->own_cpus = 0;
+    rs->looks = true;
+    rs->fits = false;
+    qatomic_set(&rs->looked, false);
+    CPU_FOREACH(cpu) {
+        rs->parking++;
+        async_run_on_cpu(cpu, look_one, RUN_ON_CPU_NULL);
+    }
+    while (rs->parking) {
+        left = end - qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        in_time = in_time && left > 0;
+        if (in_time && !qatomic_read(&rs->looked)) {
+            qemu_cond_timedwait_bql(&rs->park_cond, left);
+            continue;
+        }
+        qatomic_store_release(&rs->looked, true);
+        CPU_FOREACH(cpu) {
+            qemu_cpu_kick(cpu);
+        }
+        qemu_cond_timedwait_bql(&rs->park_cond, 10);
+    }
+    rs->looks = false;
+    if (rs->fits) {
+        info_report("rootstock: the monitor can go on with the saved VM, and "
+                    "took %" PRId64 " ms to say so",
+                    qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - begin);
+    } else {
+        const char *why;
+
+        finish_log();           /* its last line has the reason */
+        why = rs->log_last->str;
+        if (g_str_has_prefix(why, "monitor: ")) {
+            why += strlen("monitor: ");
+        }
+        if (in_time && *why) {
+            error_setg(errp, "%s", why);
+        } else {
+            error_setg(errp, "the monitor did not say whether it can go on "
+                       "with the saved VM");
+        }
+    }
+    CPU_FOREACH(cpu) {
+        rootstock_synchronize_post_reset(cpu);
+    }
+    return rs->fits;
+}
+
 static bool take_state(void *opaque, int version, Error **errp)
 {
     SavedState *saved = rs->saved;
@@ -4466,6 +4623,9 @@ static bool take_state(void *opaque, int version, Error **errp)
                        "fit its disk", names[i]);
             return false;
         }
+    }
+    if (!monitor_looks(saved, errp)) {
+        return false;
     }
     rs->resumes = true;
     rs->tied = true;
@@ -4616,6 +4776,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     qemu_mutex_init(&rs->own->lock);
     qemu_cond_init(&rs->own->cond);
     rs->log_line = g_string_new(NULL);
+    rs->log_last = g_string_new(NULL);
     qemu_mutex_init(&rs->slots_lock);
     rs->slots = g_array_new(false, true, sizeof(Slot));
     rs->add = g_array_new(false, true, sizeof(MemoryRegionSection));

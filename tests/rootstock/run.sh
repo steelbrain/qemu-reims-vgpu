@@ -11,7 +11,7 @@ dir=$(mktemp -d)
 trap 'rm -r "$dir"' EXIT
 # --emit-relocs shows an absolute address, which would be wrong where it runs.
 build() {
-${CC:-cc} -DFINDS_KVM=$1 -std=gnu11 -O2 -Wall -Wextra \
+${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -std=gnu11 -O2 -Wall -Wextra \
     -Wno-unused-parameter -ffreestanding \
     -fpie -fcf-protection=none -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-jump-tables -mno-red-zone \
@@ -173,8 +173,14 @@ wait $!
 grep -q "all tests passed" "$dir/log"
 grep -q "translation file .* could not be read" "$dir/log"
 
-# Saving, migrating and loading a VM
-python3 "$here/save.py" "$dir/saved" "$qemu" -M "$machine" \
+# Saving, migrating and loading a VM, also with a monitor that can't say
+# beforehand whether it would go on with one
+build 1 0
+mv "$dir/monitor.bin" "$dir/older.bin"
+build 1
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/marks.c" -o "$dir/marks.so" -ldl
+python3 "$here/save.py" "$dir/saved" "$dir/older.bin" "$dir/marks.so" \
+    "$qemu" -M "$machine" \
     -accel rootstock,monitor="$dir/monitor.bin",x-x0= \
     -m 1G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 

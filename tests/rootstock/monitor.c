@@ -16,7 +16,8 @@
  * machine that can be saved: alive.py.
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
- * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places.
+ * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places, and
+ * LOOKS where it tells before it runs whether it would go on.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1328,10 +1329,10 @@ static void to_be_saved(void)
     }
 }
 
-static void was_saved(void)
+static void look_at_state(void)
 {
     const uint8_t *bytes = (uint8_t *)boot->state.at;
-    u64 *ram = (u64 *)map_ram(boot->ram.at + RAM_LOOK, 2 << 20), i;
+    u64 i;
 
     if (boot->state.len != 8192 || boot->state.at % 4096) {
         crash("a state of % bytes at #", boot->state.len, boot->state.at, 0);
@@ -1341,6 +1342,12 @@ static void was_saved(void)
             crash("byte % of the state is #", i, bytes[i], 0);
         }
     }
+}
+
+static void was_saved(void)
+{
+    u64 *ram = (u64 *)map_ram(boot->ram.at + RAM_LOOK, 2 << 20), i;
+
     for (i = 0; i < 512; i++) {
         if (ram[i * 512] != MARK + i) {
             crash("# at page % of the RAM", ram[i * 512], i, 0);
@@ -1497,6 +1504,14 @@ void start(MonitorBoot *b, u64 cpu)
         if (boot->arm_x0 == REFUSE) {
             say("not this one", 0, 0, 0);
             leave(MONITOR_CALL_NO_STATE);
+        }
+        look_at_state();
+        if (boot->looks_only) {
+            if (boot->store_len || boot->own_cpus) {
+                crash("a file of %, % vCPUs", boot->store_len, boot->own_cpus,
+                      0);
+            }
+            leave(MONITOR_CALL_FITS);
         }
         was_saved();
         say("all tests passed, off", 0, 0, 0);
