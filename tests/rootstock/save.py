@@ -182,7 +182,7 @@ def main():
     machine.ask("qmp_capabilities")
     now = machine.save(path + "-none")
     assert now["status"] == "failed", now
-    assert "come to a stop" in now["error-desc"], now
+    assert "only just been started" in now["error-desc"], now
     machine.ask("quit")
     machine.end(0)
 

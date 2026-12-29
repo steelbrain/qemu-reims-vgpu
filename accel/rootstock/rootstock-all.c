@@ -4232,6 +4232,11 @@ static bool put_state(void *opaque, Error **errp)
         return false;
     }
     CPU_FOREACH(cpu) {
+        if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
+            error_setg(errp, "the VM has only just been started, and can't be "
+                       "saved yet");
+            return false;
+        }
         if (!is_parked(cpu->accel, cpu->cpu_index)) {
             error_setg(errp, "vCPU %d has not come to a stop between two "
                        "instructions", cpu->cpu_index);
