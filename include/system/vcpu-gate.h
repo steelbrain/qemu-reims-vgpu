@@ -29,6 +29,8 @@ typedef struct VcpuGateSlot {
     void *opaque;
     /* Whether the thread is in the hypervisor's run call, or about to call */
     bool in_guest;
+    /* When it began to wait at the gate, or 0. Changed with the gate's lock */
+    int64_t waits_since;
     QLIST_ENTRY(VcpuGateSlot) next;
 } VcpuGateSlot;
 
@@ -64,8 +66,8 @@ bool vcpu_gate_can_hold(void);
  * overlap, from any threads. On any thread, a vCPU's own among them outside
  * its run call, with the BQL or without it. The guest's clocks go on. False,
  * with nothing held, where the accelerator has no gate, a vCPU does not leave
- * the guest within 100 ms, or the guest goes on beside a hold that lasts too
- * long.
+ * the guest within 100 ms, a vCPU has waited for half of the limit already by
+ * other holds, or the guest goes on beside a hold that lasts too long.
  */
 bool G_GNUC_WARN_UNUSED_RESULT vcpu_gate_hold(void);
 

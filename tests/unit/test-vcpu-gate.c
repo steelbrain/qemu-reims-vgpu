@@ -344,6 +344,101 @@ static void test_asked_while_held(void)
     finish();
 }
 
+/* What the holders of the tests below saw */
+typedef struct Holder {
+    QemuThread thread;
+    bool holds;                 /* the first hold has begun */
+    bool ran;                   /* a vCPU ran while it was held */
+    bool ran_out;               /* a release said so */
+    unsigned int held;
+} Holder;
+
+/* Holds the guest once, for @us, unless the gate says no. */
+static void hold_and_look(Holder *holder, int us)
+{
+    uint64_t before[VCPUS], after[VCPUS];
+
+    if (!vcpu_gate_hold()) {
+        g_usleep(100);
+        return;
+    }
+    holder->held++;
+    read_stores(before);
+    g_usleep(us);
+    read_stores(after);
+    holder->ran |= memcmp(before, after, sizeof(before)) != 0;
+    holder->ran_out |= !vcpu_gate_release();
+}
+
+static void *holds_in_a_row(void *opaque)
+{
+    int i;
+
+    for (i = 0; i < 400; i++) {
+        hold_and_look(opaque, 2000);
+    }
+    return NULL;
+}
+
+/*
+ * Short holds of two threads, which overlap and leave the vCPUs no moment, do
+ * not add up to one that runs out: the gate says no in time.
+ */
+static void test_short_holds_in_a_row(void)
+{
+    Holder holders[2] = { };
+    int i;
+
+    start();
+    for (i = 0; i < 2; i++) {
+        qemu_thread_create(&holders[i].thread, "holder", holds_in_a_row,
+                           &holders[i], QEMU_THREAD_JOINABLE);
+    }
+    for (i = 0; i < 2; i++) {
+        qemu_thread_join(&holders[i].thread);
+        g_assert_false(holders[i].ran);
+        g_assert_false(holders[i].ran_out);
+        g_assert_cmpuint(holders[i].held, >, 0);
+    }
+    all_go_on(-1);
+    finish();
+}
+
+static void *hold_too_long(void *opaque)
+{
+    Holder *holder = opaque;
+
+    hold();
+    qatomic_set(&holder->holds, true);
+    g_usleep(VCPU_GATE_WAIT_MAX_MS * 2 * 1000);
+    qatomic_set(&holder->ran_out, !vcpu_gate_release());
+    return NULL;
+}
+
+/* One that is asked for just as the guest goes on beside another says no. */
+static void test_a_hold_as_one_runs_out(void)
+{
+    Holder longer, other = { };
+    int round;
+
+    for (round = 0; round < 8; round++) {
+        longer = (Holder) { };
+        start();
+        qemu_thread_create(&longer.thread, "holder", hold_too_long, &longer,
+                           QEMU_THREAD_JOINABLE);
+        while (!qatomic_read(&longer.holds)) {
+            g_usleep(100);
+        }
+        while (!qatomic_read(&longer.ran_out)) {
+            hold_and_look(&other, 200);
+        }
+        qemu_thread_join(&longer.thread);
+        finish();
+        g_assert_false(other.ran);
+        g_assert_false(other.ran_out);
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -358,5 +453,9 @@ int main(int argc, char **argv)
     g_test_add_func("/vcpu-gate/a-vcpu-that-stays", test_a_vcpu_that_stays);
     g_test_add_func("/vcpu-gate/a-hold-that-lasts", test_a_hold_that_lasts);
     g_test_add_func("/vcpu-gate/asked-while-held", test_asked_while_held);
+    g_test_add_func("/vcpu-gate/short-holds-in-a-row",
+                    test_short_holds_in_a_row);
+    g_test_add_func("/vcpu-gate/a-hold-as-one-runs-out",
+                    test_a_hold_as_one_runs_out);
     return g_test_run();
 }

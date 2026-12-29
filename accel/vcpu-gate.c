@@ -13,6 +13,13 @@
 /* The longest a hold waits for the vCPUs to leave the guest, in ms */
 #define LEAVE_MAX_MS 100
 
+/*
+ * Where a vCPU has waited for so long, by holds that overlap or follow each
+ * other before it gets in, no further hold begins. So each has at least the
+ * rest of VCPU_GATE_WAIT_MAX_MS for itself.
+ */
+#define BEGIN_MAX_MS (VCPU_GATE_WAIT_MAX_MS / 2)
+
 static struct {
     /* Whether vcpu_gate_init ran: the fields below are made */
     bool made;
@@ -45,6 +52,7 @@ void vcpu_gate_add(VcpuGateSlot *slot, void *opaque)
 {
     slot->opaque = opaque;
     slot->in_guest = false;
+    slot->waits_since = 0;
     qemu_mutex_lock(&gate.lock);
     QLIST_INSERT_HEAD(&gate.slots, slot, next);
     qemu_mutex_unlock(&gate.lock);
@@ -64,11 +72,15 @@ void vcpu_gate_remove(VcpuGateSlot *slot)
  */
 static bool vcpu_gate_wait(VcpuGateSlot *slot)
 {
-    int64_t end = get_clock() + VCPU_GATE_WAIT_MAX_MS * SCALE_MS;
     int64_t left;
+    int64_t end;
     bool goes;
 
     qemu_mutex_lock(&gate.lock);
+    if (!slot->waits_since) {
+        slot->waits_since = get_clock();
+    }
+    end = slot->waits_since + VCPU_GATE_WAIT_MAX_MS * SCALE_MS;
     while (gate.holds && !gate.overrun) {
         left = end - get_clock();
         if (left <= 0) {
@@ -101,10 +113,16 @@ void vcpu_gate_enter(VcpuGateSlot *slot)
          */
         smp_mb();
         if (likely(!qatomic_read(&gate.holds))) {
-            return;
+            break;
         }
         vcpu_gate_leave(slot);
     } while (!vcpu_gate_wait(slot));
+
+    if (unlikely(slot->waits_since)) {
+        qemu_mutex_lock(&gate.lock);
+        slot->waits_since = 0;
+        qemu_mutex_unlock(&gate.lock);
+    }
 }
 
 void vcpu_gate_leave(VcpuGateSlot *slot)
@@ -139,13 +157,19 @@ bool vcpu_gate_hold(void)
 {
     int64_t end = get_clock() + LEAVE_MAX_MS * SCALE_MS;
     VcpuGateSlot *slot;
+    int64_t late = get_clock() - BEGIN_MAX_MS * SCALE_MS;
     bool inside;
+    bool no;
 
     if (!vcpu_gate_can_hold()) {
         return false;
     }
     qemu_mutex_lock(&gate.lock);
-    if (gate.overrun) {
+    no = gate.overrun;
+    QLIST_FOREACH(slot, &gate.slots, next) {
+        no = no || (slot->waits_since && slot->waits_since < late);
+    }
+    if (no) {
         qemu_mutex_unlock(&gate.lock);
         return false;
     }
@@ -165,11 +189,13 @@ bool vcpu_gate_hold(void)
         }
         qemu_cond_timedwait(&gate.out, &gate.lock, 1);
     }
-    if (inside) {
+    /* The vCPUs may go on beside another hold that ran out meanwhile. */
+    no = inside || gate.overrun;
+    if (no) {
         vcpu_gate_end_hold();
     }
     qemu_mutex_unlock(&gate.lock);
-    return !inside;
+    return !no;
 }
 
 bool vcpu_gate_release(void)
