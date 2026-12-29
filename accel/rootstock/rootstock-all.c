@@ -4439,7 +4439,10 @@ static bool check_cpu(Error **errp)
 
     for (unsigned int i = 0; i < ARRAY_SIZE(needs); i++) {
         if (!needs[i].there) {
-            error_setg(errp, "this PC's CPU has no %s", needs[i].name);
+            /* A virtual machine may be without the first on any CPU. */
+            error_setg(errp, "this PC's CPU has no %s%s", needs[i].name,
+                       i == 0 ? "" : ": Rootstock needs an Intel Core of the "
+                       "5th generation or later, or an AMD Zen");
             return false;
         }
     }
