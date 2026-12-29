@@ -60,6 +60,7 @@ size_t virtio_get_config_size(const VirtIOConfigSizeParams *params,
                               uint64_t host_features);
 
 typedef struct VirtQueue VirtQueue;
+typedef struct VirtQueueSPI VirtQueueSPI;
 
 #define VIRTQUEUE_MAX_SIZE 1024
 
@@ -172,6 +173,7 @@ struct VirtIODevice
     uint32_t generation;
     int nvectors;
     VirtQueue *vq;
+    VirtQueueSPI *spis;     /* one for each queue under Rootstock, or NULL */
     MemoryListener listener;
     uint16_t device_id;
     /* @vm_running: current VM running state via virtio_vmstate_change() */
@@ -556,6 +558,11 @@ void virtio_queue_update_used_idx(VirtIODevice *vdev, int n);
 VirtQueue *virtio_get_queue(VirtIODevice *vdev, int n);
 uint16_t virtio_get_queue_index(VirtQueue *vq);
 EventNotifier *virtio_queue_get_guest_notifier(VirtQueue *vq);
+/*
+ * Under Rootstock: the SPI that an IOThread may raise by itself for the queue's
+ * interrupt, or -1 for none. From the main loop; the old one is out of use then
+ */
+void virtio_queue_set_spi(VirtQueue *vq, uint32_t intid);
 int virtio_device_start_ioeventfd(VirtIODevice *vdev);
 int virtio_device_grab_ioeventfd(VirtIODevice *vdev);
 void virtio_device_release_ioeventfd(VirtIODevice *vdev);

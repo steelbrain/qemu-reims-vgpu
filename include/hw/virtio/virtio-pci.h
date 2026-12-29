@@ -146,6 +146,7 @@ struct VirtIOPCIProxy {
 
     VirtIOIRQFD *vector_irqfd;
     int nvqs_with_notifiers;
+    bool with_spis;             /* the queues' SPIs are told: Rootstock */
     VirtioBusState bus;
 };
 

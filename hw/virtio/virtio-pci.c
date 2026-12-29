@@ -35,7 +35,9 @@
 #include "hw/pci/msix.h"
 #include "hw/core/loader.h"
 #include "system/accel-irq.h"
+#include "system/address-spaces.h"
 #include "system/kvm.h"
+#include "system/rootstock.h"
 #include "hw/virtio/virtio-pci.h"
 #include "qemu/range.h"
 #include "hw/virtio/virtio-bus.h"
@@ -1205,6 +1207,41 @@ static void virtio_pci_vector_poll(PCIDevice *dev,
     }
 }
 
+/*
+ * Under Rootstock an IOThread raises the interrupt of a queue by itself, where
+ * its vector is unmasked and its message is an SPI's. The main loop does it for
+ * all others: their guest notifiers stay as they are.
+ */
+static void virtio_pci_set_spis(VirtIOPCIProxy *proxy, unsigned vector,
+                                uint32_t intid)
+{
+    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
+    VirtQueue *vq = virtio_vector_first_queue(vdev, vector);
+
+    for (; vq; vq = virtio_vector_next_queue(vq)) {
+        virtio_queue_set_spi(vq, intid);
+    }
+}
+
+static int virtio_pci_spi_unmask(PCIDevice *dev, unsigned vector,
+                                 MSIMessage msg)
+{
+    VirtIOPCIProxy *proxy = container_of(dev, VirtIOPCIProxy, pci_dev);
+    uint32_t intid = 0;
+
+    /* Behind an IOMMU the message's address is not the machine's. */
+    if (pci_device_iommu_address_space(dev) == &address_space_memory) {
+        intid = rootstock_msi_spi(msg.address, msg.data);
+    }
+    virtio_pci_set_spis(proxy, vector, intid);
+    return 0;
+}
+
+static void virtio_pci_spi_mask(PCIDevice *dev, unsigned vector)
+{
+    virtio_pci_set_spis(container_of(dev, VirtIOPCIProxy, pci_dev), vector, 0);
+}
+
 static int virtio_pci_set_guest_notifier(DeviceState *d, int n, bool assign,
                                          bool with_irqfd)
 {
@@ -1246,6 +1283,8 @@ static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
     int r, n;
     bool with_irqfd = msix_enabled(&proxy->pci_dev) &&
         accel_msi_via_irqfd_enabled() ;
+    bool with_spis = !with_irqfd && rootstock_enabled() &&
+        msix_enabled(&proxy->pci_dev) && !k->guest_notifier_mask;
 
     nvqs = MIN(nvqs, VIRTIO_QUEUE_MAX);
 
@@ -1260,6 +1299,14 @@ static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
     assert(assign || nvqs == proxy->nvqs_with_notifiers);
 
     proxy->nvqs_with_notifiers = nvqs;
+
+    if (proxy->with_spis && !assign) {
+        msix_unset_vector_notifiers(&proxy->pci_dev);
+        for (n = 0; n < nvqs; n++) {
+            virtio_queue_set_spi(virtio_get_queue(vdev, n), 0);
+        }
+        proxy->with_spis = false;
+    }
 
     /* Must unset vector notifier while guest notifier is still assigned */
     if ((proxy->vector_irqfd ||
@@ -1313,6 +1360,13 @@ static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
         if (r < 0) {
             goto notifiers_error;
         }
+    } else if (with_spis && assign) {
+        r = msix_set_vector_notifiers(&proxy->pci_dev, virtio_pci_spi_unmask,
+                                      virtio_pci_spi_mask, NULL);
+        if (r < 0) {
+            goto notifiers_error;
+        }
+        proxy->with_spis = true;
     }
 
     return 0;

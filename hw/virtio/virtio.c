@@ -33,6 +33,7 @@
 #include "system/dma.h"
 #include "system/iothread.h"
 #include "system/memory.h"
+#include "system/rootstock.h"
 #include "system/runstate.h"
 #include "virtio-qmp.h"
 
@@ -119,6 +120,16 @@ typedef struct VRingPackedDescEvent {
     uint16_t off_wrap;
     uint16_t flags;
 } VRingPackedDescEvent ;
+
+/*
+ * The SPI that a queue's interrupt pulses under Rootstock, or 0 where only the
+ * main loop can tell. Changed and used with the lock held, so nobody raises the
+ * old one any more once it has changed.
+ */
+struct VirtQueueSPI {
+    uint32_t intid;
+    QemuMutex lock;
+};
 
 struct VirtQueue
 {
@@ -2558,6 +2569,9 @@ void virtio_queue_set_vector(VirtIODevice *vdev, int n, uint16_t vector)
     VirtQueue *vq = &vdev->vq[n];
 
     if (n < VIRTIO_QUEUE_MAX) {
+        if (rootstock_enabled()) {
+            virtio_queue_set_spi(vq, 0);
+        }
         if (vdev->vector_queues &&
             vdev->vq[n].vector != VIRTIO_NO_VECTOR) {
             QLIST_REMOVE(vq, node);
@@ -2711,6 +2725,33 @@ static bool virtio_should_notify(VirtIODevice *vdev, VirtQueue *vq)
     }
 }
 
+void virtio_queue_set_spi(VirtQueue *vq, uint32_t intid)
+{
+    VirtQueueSPI *to = &vq->vdev->spis[vq->queue_index];
+
+    QEMU_LOCK_GUARD(&to->lock);
+    qatomic_set(&to->intid, intid);
+}
+
+/*
+ * Rootstock takes an interrupt from any thread, so the queue's needn't wait
+ * for the main loop. False: it is masked, or no SPI's.
+ */
+static bool virtio_queue_raise_spi(VirtQueue *vq)
+{
+    VirtQueueSPI *to = &vq->vdev->spis[vq->queue_index];
+
+    if (!qatomic_read(&to->intid)) {
+        return false;
+    }
+    QEMU_LOCK_GUARD(&to->lock);
+    if (!to->intid) {
+        return false;
+    }
+    rootstock_pulse_spi(to->intid);
+    return true;
+}
+
 /* Batch irqs while inside a defer_call_begin()/defer_call_end() section */
 static void virtio_notify_irqfd_deferred_fn(void *opaque)
 {
@@ -2719,6 +2760,17 @@ static void virtio_notify_irqfd_deferred_fn(void *opaque)
 
     trace_virtio_notify_irqfd_deferred_fn(vq->vdev, vq);
     event_notifier_set(notifier);
+}
+
+/* The same under Rootstock */
+static void virtio_notify_spi_deferred_fn(void *opaque)
+{
+    VirtQueue *vq = opaque;
+
+    trace_virtio_notify_irqfd_deferred_fn(vq->vdev, vq);
+    if (!virtio_queue_raise_spi(vq)) {
+        event_notifier_set(&vq->guest_notifier);
+    }
 }
 
 static void virtio_irq(VirtQueue *vq)
@@ -2747,7 +2799,11 @@ static void virtio_irq(VirtQueue *vq)
      * function.
      */
     if (qemu_in_iothread()) {
-        defer_call(virtio_notify_irqfd_deferred_fn, &vq->guest_notifier);
+        if (rootstock_enabled()) {
+            defer_call(virtio_notify_spi_deferred_fn, vq);
+        } else {
+            defer_call(virtio_notify_irqfd_deferred_fn, &vq->guest_notifier);
+        }
     } else {
         virtio_notify_vector(vq->vdev, vq->vector);
     }
@@ -3801,6 +3857,12 @@ void virtio_init(VirtIODevice *vdev, uint16_t device_id, size_t config_size)
         vdev->vq[i].queue_index = i;
         vdev->vq[i].host_notifier_enabled = false;
     }
+    if (rootstock_enabled()) {
+        vdev->spis = g_new0(VirtQueueSPI, VIRTIO_QUEUE_MAX);
+        for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
+            qemu_mutex_init(&vdev->spis[i].lock);
+        }
+    }
 
     vdev->name = virtio_id_to_name(device_id);
     vdev->config_len = config_size;
@@ -4318,6 +4380,12 @@ static void virtio_device_free_virtqueues(VirtIODevice *vdev)
             break;
         }
         virtio_virtqueue_reset_region_cache(&vdev->vq[i]);
+    }
+    if (vdev->spis) {
+        for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
+            qemu_mutex_destroy(&vdev->spis[i].lock);
+        }
+        g_free(vdev->spis);
     }
     g_free(vdev->vq);
 }
