@@ -58,7 +58,8 @@
  *    (KVM's in-kernel irqchip) and MSI-X is enabled; by a request to the
  *    hypervisor's APIC or GIC on the raising thread, where the accelerator
  *    has no irqfds but its interrupt controller is the hypervisor's (WHPX's
- *    and HVF's kernel-irqchip) and the enabled vector is unmasked; and by a
+ *    and HVF's kernel-irqchip) or Rootstock's, and the enabled vector is
+ *    unmasked; and by a
  *    BH otherwise. Neither the irqfd's write nor the request waits for the
  *    BQL or the main loop, and the lock the request takes is held for nothing
  *    that waits. The BH runs in the main loop, so a long turn of the main
@@ -153,6 +154,7 @@
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
+#include "system/rootstock.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "system/system.h"
@@ -363,16 +365,17 @@ struct ReimsGraphicsPCIState {
     bool vm_failed;
     /*
      * Where the accelerator has no irqfds and its APIC or GIC is the
-     * hypervisor's (WHPX, HVF), the vector's message while MSI-X is enabled,
-     * which a raise delivers on its own thread (whpx_send_msi_direct,
-     * hvf_pulse_spi).
+     * hypervisor's (WHPX, HVF) or the monitor's (Rootstock), the vector's
+     * message while MSI-X is enabled, which a raise delivers on its own
+     * thread (whpx_send_msi_direct, hvf_pulse_spi, rootstock_pulse_spi).
      */
     bool msi_direct_made;   /* set at realize, msi_lock initialised */
     QemuMutex msi_lock;     /* held for no call of the library's */
     bool msi_direct_on;     /* BQL protected: the vector notifiers are ours */
     bool msi_unmasked;      /* msi_lock protected: the message is current */
     MSIMessage msi_message; /* msi_lock protected */
-    uint32_t msi_spi;       /* msi_lock protected: the message's SPI on HVF */
+    /* msi_lock protected: the message's SPI on HVF and Rootstock */
+    uint32_t msi_spi;
 
     /*
      * The guest's Shared pool: the range reserved for it at realize, and the
@@ -436,9 +439,14 @@ static void reims_graphics_pci_raise_interrupt_cb(void *ctx, uint32_t vector)
         smp_mb();
         qemu_mutex_lock(&s->msi_lock);
         if (s->msi_unmasked) {
-            sent = s->msi_spi ? hvf_pulse_spi(s->msi_spi) :
-                   whpx_send_msi_direct(s->msi_message.address,
-                                        s->msi_message.data);
+            if (rootstock_enabled()) {
+                rootstock_pulse_spi(s->msi_spi);
+                sent = true;
+            } else {
+                sent = s->msi_spi ? hvf_pulse_spi(s->msi_spi) :
+                       whpx_send_msi_direct(s->msi_message.address,
+                                            s->msi_message.data);
+            }
         }
         qemu_mutex_unlock(&s->msi_lock);
         if (sent) {
@@ -572,11 +580,19 @@ static int reims_graphics_pci_direct_unmask(PCIDevice *dev, unsigned vector,
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
     uint32_t spi = hvf_msi_spi(msg.address, msg.data);
+    bool direct = true;
 
+    if (rootstock_enabled()) {
+        /* Behind an IOMMU the message's address is not the machine's. */
+        if (pci_device_iommu_address_space(dev) == &address_space_memory) {
+            spi = rootstock_msi_spi(msg.address, msg.data);
+        }
+        direct = spi != 0;
+    }
     WITH_QEMU_LOCK_GUARD(&s->msi_lock) {
         s->msi_message = msg;
         s->msi_spi = spi;
-        s->msi_unmasked = true;
+        s->msi_unmasked = direct;
     }
     return 0;
 }
@@ -1551,7 +1567,8 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  * and carried out on the main loop, under the BQL, in order. The hypervisor's
  * part runs on the asking thread first, outside the BQL: an add's map
  * (whpx_map_ahead, or KVM's slot, kvm_map_ahead) and a removal's unmap
- * (whpx_unmap_before_del, kvm_unmap_before_del). The order is
+ * (whpx_unmap_before_del, kvm_unmap_before_del), or Rootstock's calls of the
+ * same names. The order is
  * reims-pool-asks.h's.
  *
  * A piece leaves the guest's address space at its removal, under the BQL, but
@@ -1663,6 +1680,8 @@ static void reims_graphics_pool_undo_map(void *opaque, const ReimsPoolAsk *ask)
         whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
     } else if (kvm_enabled()) {
         kvm_unmap_ahead(ask->gpa, ask->size);
+    } else if (rootstock_enabled()) {
+        rootstock_unmap_ahead(ask->gpa, ask->size);
     }
 }
 
@@ -1750,6 +1769,9 @@ static bool reims_graphics_pool_map_ahead(void *opaque,
     if (whpx_enabled()) {
         return whpx_map_ahead(ask->host, ask->gpa, ask->size);
     }
+    if (rootstock_enabled()) {
+        return rootstock_map_ahead(ask->host, ask->gpa, ask->size);
+    }
     return kvm_enabled() && kvm_map_ahead(ask->host, ask->gpa, ask->size);
 }
 
@@ -1763,6 +1785,9 @@ static bool reims_graphics_pool_unmap_ahead(void *opaque,
 {
     if (whpx_enabled()) {
         return whpx_unmap_before_del(ask->gpa, ask->size);
+    }
+    if (rootstock_enabled()) {
+        return rootstock_unmap_before_del(ask->gpa, ask->size);
     }
     return kvm_enabled() && kvm_unmap_before_del(ask->gpa, ask->size);
 }
@@ -3679,7 +3704,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      * The guest's architecture is this QEMU's target: the device answers an
      * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
      * kinds of Mac differ (isFramebufferReadSupported). A guest whose CPU is
-     * emulated takes a fast mouse's motion in fewer, longer moves.
+     * emulated takes a fast mouse's motion in fewer, longer moves. Rootstock's
+     * guests keep up without that, so to the library theirs is none.
      */
     RvgGraphicsDeviceConfig config = {
         .struct_size = sizeof(config),
@@ -3874,7 +3900,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         }
         s->irqfd_made = true;
     } else if ((whpx_enabled() && whpx_irqchip_in_kernel()) ||
-               (hvf_enabled() && hvf_irqchip_in_kernel())) {
+               (hvf_enabled() && hvf_irqchip_in_kernel()) ||
+               rootstock_enabled()) {
         qemu_mutex_init(&s->msi_lock);
         s->msi_direct_made = true;
     }
