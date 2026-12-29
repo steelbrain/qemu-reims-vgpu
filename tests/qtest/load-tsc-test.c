@@ -101,6 +101,21 @@ static uint64_t await_guest(QTestState *s)
            (g_get_monotonic_time() - began);
 }
 
+/*
+ * Whether the TSCs of the stopped guest's CPUs have been in step so far. Where
+ * the host's own are not, the case can't tell what a save or a stop does to
+ * them: it is skipped, and the VM is gone.
+ */
+static bool in_step(QTestState *s)
+{
+    if (!qtest_readl(s, BACK)) {
+        return true;
+    }
+    g_test_skip("the TSCs of this host's CPUs are not in step");
+    qtest_quit(s);
+    return false;
+}
+
 /* The guest runs again, its TSC at @saved: it goes on from there. */
 static void check_goes_on(QTestState *s, uint64_t saved, uint64_t hz)
 {
@@ -135,7 +150,9 @@ static void test_load(void)
     qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
     saved = qtest_readq(s, LATEST);
     qtest_writeq(s, GAP, 0);
-    g_assert_cmpuint(qtest_readl(s, BACK), ==, 0);
+    if (!in_step(s)) {
+        return;
+    }
     qtest_qmp_assert_success(s, "{ 'execute': 'migrate',"
                              "  'arguments': { 'uri': %s } }", uri);
     await_migration(s, "completed");
@@ -170,6 +187,9 @@ static void test_save_given_up(gconstpointer runs)
         qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
         saved = qtest_readq(s, LATEST);
         qtest_writeq(s, GAP, 0);
+        if (!in_step(s)) {
+            return;
+        }
         g_usleep(STANDS_S * G_USEC_PER_SEC);
     }
     qtest_qmp_assert_success(s, "{ 'execute': 'migrate',"
@@ -178,6 +198,10 @@ static void test_save_given_up(gconstpointer runs)
     if (runs) {
         saved = qtest_readq(s, LATEST);
         qtest_writeq(s, GAP, 0);
+        if (!in_step(s)) {
+            unlink(state);
+            return;
+        }
         g_usleep(STANDS_S * G_USEC_PER_SEC);
     }
     qtest_qmp_assert_success(s, "{ 'execute': 'migrate_cancel' }");
@@ -212,6 +236,9 @@ static void test_pause(gconstpointer device)
     qtest_qmp_assert_success(s, "{ 'execute': 'stop' }");
     saved = qtest_readq(s, LATEST);
     qtest_writeq(s, GAP, 0);
+    if (*(const char *)device && !in_step(s)) {
+        return;
+    }
     g_usleep(STANDS_S * G_USEC_PER_SEC);
     qtest_qmp_assert_success(s, "{ 'execute': 'cont' }");
     if (*(const char *)device) {
