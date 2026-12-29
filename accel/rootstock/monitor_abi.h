@@ -23,6 +23,11 @@
 #define MONITOR_FINDS_KVM 0x100
 /* There as well: it knows looks_only of the boot's. */
 #define MONITOR_LOOKS 0x200
+/* And there: it knows cpu_numbers of the boot's. */
+#define MONITOR_NUMBERS_CPUS 0x400
+/* In cpu_numbers of the boot: CPU n is n % 16 in affinity 0 and n / 16 in affinity 1, or n in affinity 0. */
+#define MONITOR_CPUS_BY_16 0
+#define MONITOR_CPUS_IN_A_ROW 1
 
 typedef struct MonitorImageHeader {
     uint8_t jump[8];
@@ -72,7 +77,7 @@ typedef struct MonitorBoot {
     uint64_t store_len;
     /* Not 0: only look whether the machine can go on from `state`, and make the call "fits" or "no state". */
     uint32_t looks_only;
-    uint32_t reserved;
+    uint32_t cpu_numbers;
     MonitorSpan firmware;
     MonitorEngine engine;
     MonitorSpan state;

@@ -11,7 +11,8 @@ dir=$(mktemp -d)
 trap 'rm -r "$dir"' EXIT
 # --emit-relocs shows an absolute address, which would be wrong where it runs.
 build() {
-${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -std=gnu11 -O2 -Wall -Wextra \
+${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -DNUMBERS=${3:-1} \
+    -std=gnu11 -O2 -Wall -Wextra \
     -Wno-unused-parameter -ffreestanding \
     -fpie -fcf-protection=none -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-jump-tables -mno-red-zone \
@@ -330,6 +331,25 @@ grep "this kernel wants what there is not" "$dir/log"
 tail -n 1 "$dir/log" | grep "rootstock: this machine can't run that system"
 limit=
 rm "$dir/store"
+
+# The monitor hears how the CPUs are numbered. That matters for more than 16, and
+# one that doesn't know it gets no machine that numbers them in a row.
+row=0
+for of in "16 1 in way 0" "17 1 in way $row" "16 0 in way 0" "17 0 "; do
+    cpus=${of%% *} said=${of#* } knows=${said%% *} said=${said#* }
+    build 1 1 "$knows"
+    if [ -z "$said" ]; then
+        said="in way 0"
+        [ "$row" = 0 ] || said="too old for more than 16 vCPUs"
+    fi
+    if timeout 60 "$qemu" -M "$machine" -m 4G -smp "$cpus" -display none \
+        -accel rootstock,monitor="$dir/monitor.bin",x-x0=8 -monitor none \
+        -serial none -bios "$dir/firmware.bin" "$@" > "$dir/log" 2>&1; then
+        exit 1
+    fi
+    grep "$said" "$dir/log"
+done
+build 1
 
 # A host that has given up the CPU's counter is refused, by its name for time.
 # Not everyone may stand in for that file.

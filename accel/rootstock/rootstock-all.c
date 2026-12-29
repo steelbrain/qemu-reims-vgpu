@@ -53,6 +53,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/intc/arm_gic_common.h"
 #include "hw/intc/arm_gicv2m.h"
+#include "hw/intc/arm_gicv3_common.h"
 #include "block/block_int.h"
 #include "migration/misc.h"
 #include "migration/vmstate.h"
@@ -2299,6 +2300,39 @@ static uint64_t monitor_heap_end(uint64_t size)
     "when it does: the lines with `tsc` in `sudo dmesg` say why, and an " \
     "update of the PC's BIOS may cure it"
 
+/*
+ * How the board numbers its CPUs in MPIDR_EL1, by which the guest starts them
+ * and sends them interrupts. Up to 16 CPUs are the same in both ways.
+ */
+static uint32_t cpu_numbers(const MonitorImageHeader *image)
+{
+    bool by_16 = true, in_a_row = true;
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        uint64_t number = arm_cpu_mp_affinity(ARM_CPU(cpu));
+
+        by_16 &= number == arm_build_mp_affinity(cpu->cpu_index,
+                                                 GICV3_TARGETLIST_BITS);
+        in_a_row &= number == cpu->cpu_index;
+    }
+    if (by_16) {
+        return MONITOR_CPUS_BY_16;
+    }
+    if (!in_a_row) {
+        error_report("rootstock: the monitor can't number the CPUs as this "
+                     "machine does");
+        exit(1);
+    }
+    if (!(image->own_cpus & MONITOR_NUMBERS_CPUS)) {
+        error_report("rootstock: the monitor '%s' is too old for more than 16 "
+                     "vCPUs on this machine: take a newer one, or fewer vCPUs",
+                     rs->monitor ?: "rootstock.bin");
+        exit(1);
+    }
+    return MONITOR_CPUS_IN_A_ROW;
+}
+
 static void write_boot(void)
 {
     MachineState *ms = current_machine;
@@ -2363,6 +2397,7 @@ static void write_boot(void)
         .firmware = firmware_span(ram.mr, env->pc),
         .engine = rs->engine,
         .store_len = rs->store_fd < 0 ? 0 : rs->store_size,
+        .cpu_numbers = cpu_numbers(image),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
     };

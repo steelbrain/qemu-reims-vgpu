@@ -17,7 +17,8 @@
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
  * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places, and
- * LOOKS where it tells before it runs whether it would go on.
+ * LOOKS where it tells before it runs whether it would go on, and NUMBERS where
+ * it is to hear how the CPUs are numbered.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1497,6 +1498,7 @@ void start(MonitorBoot *b, u64 cpu)
     call(MONITOR_CALL_READY);
     say("start %, % vCPUs of the monitor's own", ++*starts, b->own_cpus, 0);
     say("mwait leaves the machine: %", b->mwait_leaves, 0, 0);
+    say("the CPUs are numbered in way %", b->cpu_numbers, 0, 0);
     if (boot->arm_x0 == LOOK) {
         wait_for_debugger();
     }
