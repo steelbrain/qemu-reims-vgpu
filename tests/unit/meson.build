@@ -106,6 +106,12 @@ if host_os == 'linux' and cpu == 'x86_64'
   tests += {'test-rootstock-whole': []}
 endif
 
+# all code tested by test-rootstock-store-windows is inside
+# accel/rootstock/store-windows.c
+if host_os == 'windows' and cpu == 'x86_64'
+  tests += {'test-rootstock-store-windows': []}
+endif
+
 # util/qemu-thread-posix.c asks for a stack size on macOS alone
 if host_os == 'darwin'
   tests += {'test-thread-stack': []}

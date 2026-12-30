@@ -15,6 +15,7 @@
 /* Windows has it as an empty word, and the monitor as a register. */
 #undef far
 
+#include "qemu/bitmap.h"
 #include "qemu/error-report.h"
 #include "qemu/lockable.h"
 #include "qemu/thread.h"
@@ -26,6 +27,8 @@
 #include "ahead-room.h"
 #include "store-windows.h"
 
+/* Of the file so much is looked at for `seen`. */
+#define SEEN TiB
 /* Reads that are under way or that the monitor has not taken yet */
 #define FETCHES 128
 /* So long what was read is kept for the monitor's next call. In ms */
@@ -33,10 +36,23 @@
 #define AHEADS (64 * KiB)       /* asks to read ahead that can wait */
 /* One read ahead. A slow disk takes as long for a small one. */
 #define AHEAD_PIECE MiB
+/* Threads that ask Windows for what a vCPU might have to wait for */
+#define FETCHERS 8
+/*
+ * In us. If a vCPU waits so long for Windows to begin a read it is the disk, or
+ * another program had its CPU. That is over with the next read, and a slow disk
+ * is not: so it takes two of them, less than ASKS_NEAR apart, or a long one.
+ */
+#define ASK_SLOW 2000
+#define ASK_LONG 50000
+#define ASKS_NEAR 16
+/* So many quick ones in a row, and the vCPUs ask by themselves again */
+#define ASKS_QUICK 32
 
 typedef enum FetchState {
     FETCH_NONE,
-    FETCH_BEGUN,                /* a vCPU is about to ask Windows for it */
+    FETCH_WANTED,               /* a thread is to ask Windows for it */
+    FETCH_BEGUN,                /* somebody is about to */
     FETCH_ASKED,                /* `io` says whether it is over */
 } FetchState;
 
@@ -47,6 +63,7 @@ typedef struct Fetch {
     bool stale;                 /* the file has changed there since */
     uint64_t at, len;
     int64_t when;
+    DWORD err;                  /* Windows did not begin it */
     uint8_t *buffer;
 } Fetch;
 
@@ -61,6 +78,11 @@ static struct {
     uint64_t size;
     bool full;                  /* a write failed, and the user was told */
     bool unread;                /* and so did a read */
+    /*
+     * The pages of 4 KiB that Windows' cache has had, and may have still. Bits
+     * are set one by one, without a lock: it is only a guess. Of the first TiB.
+     */
+    unsigned long *seen;
 
     HANDLE call;                /* an event: there may be a list */
     QemuMutex lock;             /* of the fields below */
@@ -71,6 +93,13 @@ static struct {
 
     QemuMutex fetch_lock;       /* not held during a read */
     Fetch fetches[FETCHES];
+    QemuCond fetch_cond;        /* there is one that is FETCH_WANTED */
+    bool slow;                  /* threads ask, and no vCPU */
+    unsigned int quick;         /* asks in a row meanwhile */
+    unsigned int last_slow;     /* what `asks` was then, by a vCPU */
+    unsigned int spells;        /* so often `slow` */
+    unsigned int asks, handed;  /* reads that vCPUs asked for, and threads */
+    int64_t longest;            /* that a vCPU waited, in us */
 
     QemuMutex ahead_lock;       /* of the fields below */
     QemuCond ahead_cond;
@@ -163,6 +192,26 @@ static bool monitors_words(const MonitorItem *item)
     return monitors_own(item) && store.memory.need(item->at, item->len);
 }
 
+/* The pages that the range touches are in Windows' cache now. */
+static void mark(uint64_t at, uint64_t len)
+{
+    uint64_t from = at / 4096, n = DIV_ROUND_UP(at + len, 4096) - from;
+
+    if (at + len > SEEN) {
+        return;
+    }
+    bitmap_set_atomic(store.seen, from, n);
+}
+
+/* All of them have been there, as far as this side has seen. */
+static bool were_there(uint64_t at, uint64_t len)
+{
+    uint64_t end = DIV_ROUND_UP(at + len, 4096);
+
+    return at + len <= SEEN &&
+           find_next_zero_bit(store.seen, end, at / 4096) >= end;
+}
+
 /* ----------------------------------------------------- reading ahead --- */
 
 /*
@@ -204,6 +253,7 @@ static void read_ahead(Span ask, unsigned int start, uint8_t *buffer,
         if (await(ReadFile(store.file, buffer, len, NULL, &io), &io, &n)) {
             return;
         }
+        mark(ask.at, len);
         ask.at += len;
     }
 }
@@ -274,15 +324,22 @@ static void tell_ahead(void)
 /* ------------------------------------------------------------- reading --- */
 
 /*
- * No vCPU waits for the disk. A read is begun on the vCPU's own thread, into a
- * buffer of this side. Windows ends it at once if its cache has the bytes. If
- * not, the vCPU goes on, asks again later, and takes them then. So nobody but a
- * vCPU in its call ever writes to the monitor's memory.
+ * No vCPU is to wait for the disk. A read goes into a buffer of this side. The
+ * vCPU goes on meanwhile, asks again later, and takes the bytes then. So nobody
+ * but a vCPU in its call ever writes to the monitor's memory.
+ *
+ * What Windows has in its cache a vCPU asks for on its own thread, and has it
+ * at once. But of all else Windows may bring in some before it says that a read
+ * has begun, asynchronous or not: a vCPU stood still for a second that way, and
+ * the others for it. Nothing tells beforehand what is in the cache. So a vCPU
+ * asks by itself only for what this side has seen there. The rest threads ask
+ * for, and everything for a while once that guess was wrong.
  */
 
 static bool fetch_is_over(const Fetch *f)
 {
-    return f->state == FETCH_ASKED && HasOverlappedIoCompleted(&f->io);
+    return f->state == FETCH_ASKED &&
+           (f->err || HasOverlappedIoCompleted(&f->io));
 }
 
 /* Under fetch_lock. Windows writes no more to the buffer of @f. */
@@ -354,7 +411,9 @@ static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
     if (!fetch_is_over(f)) {
         return 3;
     }
-    if (!GetOverlappedResult(store.file, &f->io, &n, FALSE)) {
+    if (f->err) {
+        err = f->err;
+    } else if (!GetOverlappedResult(store.file, &f->io, &n, FALSE)) {
         err = GetLastError();
     }
     if (f->stale) {
@@ -373,16 +432,82 @@ static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
         }
         return 2;
     }
+    mark(item->to, item->len);
     memcpy(store.memory.low + item->at, buffer, item->len);
     return 1;
+}
+
+/*
+ * Asks Windows for @f, which is FETCH_BEGUN: nobody else touches it then, but
+ * for `stale`. Returns with fetch_lock, and how long it took, in us.
+ */
+static int64_t ask_for(Fetch *f)
+{
+    int64_t took = -g_get_monotonic_time();
+    BOOL ok = ReadFile(store.file, f->buffer, f->len, NULL, &f->io);
+    DWORD err = ok ? 0 : GetLastError();
+
+    took += g_get_monotonic_time();
+    qemu_mutex_lock(&store.fetch_lock);
+    f->err = err == ERROR_IO_PENDING ? 0 : err;
+    f->state = FETCH_ASKED;
+    return took;
+}
+
+/* Under fetch_lock: the one that waits longest for a thread, or NULL */
+static Fetch *next_fetch(void)
+{
+    Fetch *next = NULL;
+
+    for (unsigned int i = 0; i < FETCHES; i++) {
+        Fetch *f = &store.fetches[i];
+
+        if (f->state == FETCH_WANTED && (!next || f->when < next->when)) {
+            next = f;
+        }
+    }
+    return next;
+}
+
+static void *fetch_thread(void *arg)
+{
+    qemu_mutex_lock(&store.fetch_lock);
+    for (;;) {
+        Fetch *f = next_fetch();
+
+        if (!f) {
+            qemu_cond_wait(&store.fetch_cond, &store.fetch_lock);
+            continue;
+        }
+        f->state = FETCH_BEGUN;
+        qemu_mutex_unlock(&store.fetch_lock);
+        store.quick = ask_for(f) < ASK_SLOW ? store.quick + 1 : 0;
+        if (store.quick >= ASKS_QUICK) {
+            store.slow = false;
+        }
+    }
+    return NULL;
+}
+
+/* For the end of the log */
+static void tell_fetches(void)
+{
+    QEMU_LOCK_GUARD(&store.fetch_lock);
+    if (store.asks || store.handed) {
+        info_report("rootstock: vCPUs began %u reads of the translation file "
+                    "by themselves, %.1f ms at the longest, and threads %u. "
+                    "%u times a vCPU's took too long", store.asks,
+                    store.longest / 1000.0, store.handed, store.spells);
+    }
 }
 
 /* 1: it is there. 2: it never will be. 3: the monitor may ask again. */
 static uint32_t read_one(const MonitorItem *item)
 {
     Fetch *f;
-    BOOL ok;
-    DWORD err;
+    int64_t took;
+    uint32_t is;
+    bool now = were_there(item->to, item->len);
 
     if (!item->len || item->len > MiB || item->to > store.size ||
         item->len > store.size - item->to || !monitors_own(item)) {
@@ -403,25 +528,36 @@ static uint32_t read_one(const MonitorItem *item)
         if (!f) {
             return 3;
         }
+        now = now && !store.slow;
         *f = (Fetch) {
             .io = at_offset(item->to, NULL),
-            .state = FETCH_BEGUN,
+            .state = now ? FETCH_BEGUN : FETCH_WANTED,
             .at = item->to,
             .len = item->len,
             .when = g_get_monotonic_time() / 1000,
             .buffer = g_malloc(item->len),
         };
+        if (!now) {
+            store.handed++;
+            qemu_cond_signal(&store.fetch_cond);
+            return 3;
+        }
     }
-    /* Nobody else touches it before it is FETCH_ASKED, but for `stale`. */
-    ok = ReadFile(store.file, f->buffer, f->len, NULL, &f->io);
-    err = ok ? 0 : GetLastError();
-    QEMU_LOCK_GUARD(&store.fetch_lock);
-    if (err && err != ERROR_IO_PENDING) {
-        drop_fetch(f);
-        return 2;
+    took = ask_for(f);
+    store.asks++;
+    store.longest = MAX(store.longest, took);
+    if (took >= ASK_SLOW) {
+        if (took >= ASK_LONG || (store.last_slow &&
+                                 store.asks - store.last_slow < ASKS_NEAR)) {
+            store.spells += !store.slow;
+            store.slow = true;
+            store.quick = 0;
+        }
+        store.last_slow = store.asks;
     }
-    f->state = FETCH_ASKED;
-    return take_fetch(f, item);
+    is = take_fetch(f, item);
+    qemu_mutex_unlock(&store.fetch_lock);
+    return is;
 }
 
 void store_reads(uint32_t place, uint32_t count)
@@ -485,6 +621,9 @@ static bool item_do(const MonitorItem *item, HANDLE event)
     case MONITOR_DO_WRITE:
         err = write_all(store.memory.low + item->at, item->len, item->to,
                         event);
+        if (!err) {
+            mark(item->to, item->len);
+        }
         break;
     case MONITOR_DO_GIVE_BACK:
         err = give_back(item->to, item->len, event);
@@ -603,6 +742,7 @@ static void store_exit(Notifier *n, void *data)
         warn_report("rootstock: the disk of '%s' is too slow to wait for. "
                     "What was translated last is translated again", store.path);
     }
+    tell_fetches();
 }
 
 /* ------------------------------------------------------------- opening --- */
@@ -652,6 +792,7 @@ static bool set_length(uint64_t limit, Error **errp)
         return false;
     }
     store.size = to.QuadPart;
+    store.seen = bitmap_new(DIV_ROUND_UP(MIN(store.size, SEEN), 4096));
     return true;
 }
 
@@ -701,12 +842,17 @@ uint64_t store_open(const char *path, uint64_t limit, const StoreMemory *memory,
     qemu_mutex_init(&store.lock);
     qemu_cond_init(&store.cond);
     qemu_mutex_init(&store.fetch_lock);
+    qemu_cond_init(&store.fetch_cond);
     qemu_mutex_init(&store.ahead_lock);
     qemu_cond_init(&store.ahead_cond);
     qemu_thread_create(&thread, "rootstock-store", list_thread, NULL,
                        QEMU_THREAD_DETACHED);
     qemu_thread_create(&thread, "rootstock-ahead", ahead_thread, NULL,
                        QEMU_THREAD_DETACHED);
+    for (int i = 0; i < FETCHERS; i++) {
+        qemu_thread_create(&thread, "rootstock-read", fetch_thread, NULL,
+                           QEMU_THREAD_DETACHED);
+    }
     qemu_add_exit_notifier(&notifier);
     return store.size;
 }
