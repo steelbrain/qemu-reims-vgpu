@@ -617,6 +617,17 @@ static void mach_vmapple_init(MachineState *machine)
         }
 
         /*
+         * This macOS runs on Apple's CPUs alone, and programs in it may look
+         * which one they are on. Under Rootstock it reads what it does in a
+         * virtual machine on a Mac: Apple's CPU, part 0. The user may give
+         * another number.
+         */
+        if (rootstock_enabled() &&
+            !object_property_get_uint(cpu, "midr", &error_abort)) {
+            object_property_set_uint(cpu, "midr", 0x610f0000, &error_fatal);
+        }
+
+        /*
          * macOS asks the hypervisor to program its pointer authentication
          * keys, through the paravirtualized calls SMCCC 0xC1000000 to
          * 0xC1000006. Hypervisor.framework answers them itself, without an

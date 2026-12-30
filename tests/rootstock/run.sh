@@ -370,7 +370,9 @@ done
 
 # And it hears what MIDR_EL1 is to read: 0 where nobody has said it, for its own.
 # One that doesn't know it runs all the same.
-for of in "1 0x0 max" "1 0x410fd490 max,midr=0x410fd490" "0 0x41 max,midr=65"
+name=0x0
+[ "$machine" = virt ] || name=0x610f0000
+for of in "1 $name max" "1 0x410fd490 max,midr=0x410fd490" "0 0x41 max,midr=65"
 do
     knows=${of%% *} cpu=${of##* } said=${of#* }
     build 1 1 1 "$knows"
