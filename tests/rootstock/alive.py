@@ -56,13 +56,15 @@ class Machine:
 
     def do(self, command, **arguments):
         """Its answer, and how long that took"""
+        # A saved machine goes on once the disk has it, which may be busy.
+        limit = 180 if command == "cont" else 20
         begin = time.monotonic()
         self.qemu.stdin.write(json.dumps(
             {"execute": command, "arguments": arguments}) + "\n")
         self.qemu.stdin.flush()
         while True:
             try:
-                answer = json.loads(self.answers.get(timeout=20))
+                answer = json.loads(self.answers.get(timeout=limit))
             except queue.Empty:
                 self.until("all that it said", 0.1)
                 sys.exit(f"QEMU does not answer to {command}:\n"

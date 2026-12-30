@@ -41,7 +41,8 @@ class Machine:
         self.more = threading.Condition()
         self.reader = threading.Thread(target=self.log, daemon=True)
         self.reader.start()
-        end = threading.Timer(60, self.qemu.kill)
+        # A saved machine goes on once the disk has it, which may be busy.
+        end = threading.Timer(180, self.qemu.kill)
         end.daemon = True
         end.start()
 

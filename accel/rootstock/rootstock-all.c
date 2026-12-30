@@ -4015,6 +4015,7 @@ static bool put_times_back(GArray *files)
 static bool part_from_saved(Error **errp)
 {
     g_autoptr(GArray) parted = g_array_new(false, false, sizeof(Parted));
+    int64_t began = g_get_monotonic_time(), took;
     BlockDriverState *bs = NULL;
 
     while ((bs = bdrv_next_node(bs))) {
@@ -4060,6 +4061,12 @@ static bool part_from_saved(Error **errp)
     }
     for (unsigned int i = 0; i < parted->len; i++) {
         close(g_array_index(parted, Parted, i).fd);
+    }
+    /* Nothing answers in the meantime. The disk may be another's just then. */
+    took = g_get_monotonic_time() - began;
+    if (took > G_USEC_PER_SEC) {
+        info_report("rootstock: the saved VM waited %" PRId64 " ms for the disk "
+                    "before it could go on", took / 1000);
     }
     return true;
 }
