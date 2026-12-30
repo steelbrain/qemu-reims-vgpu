@@ -2887,6 +2887,7 @@ typedef struct NvmeDSMAIOCB {
     uint32_t into;      /* the blocks of the range at idx that are done */
     uint64_t slba;      /* the piece that is under way */
     uint32_t nlb;
+    BlockAcctCookie acct;
     int64_t start_ns;
 } NvmeDSMAIOCB;
 
@@ -2922,8 +2923,15 @@ static void nvme_dsm_md_cb(void *opaque, int ret)
     NvmeDSMAIOCB *iocb = opaque;
     NvmeRequest *req = iocb->req;
     NvmeNamespace *ns = req->ns;
+    BlockAcctStats *stats = blk_get_stats(ns->blkconf.blk);
     uint64_t slba = iocb->slba;
     uint32_t nlb = iocb->nlb;
+
+    if (ret < 0) {
+        block_acct_failed(stats, &iocb->acct);
+    } else {
+        block_acct_done(stats, &iocb->acct);
+    }
 
     if (ret < 0 || iocb->ret < 0 || !ns->lbaf.ms) {
         goto done;
@@ -3014,6 +3022,8 @@ next:
         iocb->idx++;
     }
 
+    block_acct_start(blk_get_stats(ns->blkconf.blk), &iocb->acct,
+                     nvme_l2b(ns, iocb->nlb), BLOCK_ACCT_UNMAP);
     iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, offset,
                                    nvme_l2b(ns, iocb->nlb),
                                    nvme_dsm_md_cb, iocb);

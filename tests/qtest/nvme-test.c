@@ -938,8 +938,8 @@ static void io_none_done(FlushTest *t)
     }
 }
 
-/* The flushes that the namespaces' disks have done, by QEMU's count */
-static int64_t flushes_counted(FlushTest *t)
+/* What query-blockstats counts of it, on all the drives */
+static int64_t drives_counted(FlushTest *t, const char *stat)
 {
     QDict *reply = qtest_qmp(t->qts, "{'execute': 'query-blockstats'}");
     QListEntry *e;
@@ -948,8 +948,7 @@ static int64_t flushes_counted(FlushTest *t)
     QLIST_FOREACH_ENTRY(qdict_get_qlist(reply, "return"), e) {
         QDict *drive = qobject_to(QDict, qlist_entry_obj(e));
 
-        n += qdict_get_int(qdict_get_qdict(drive, "stats"),
-                           "flush_operations");
+        n += qdict_get_int(qdict_get_qdict(drive, "stats"), stat);
     }
     qobject_unref(reply);
     return n;
@@ -994,7 +993,7 @@ static void nvmetest_flush_order(void *obj, void *data, QGuestAllocator *alloc)
     io_done(&t.sq[1], 9, NVME_SUCCESS);
 
     /* Five commands, of which the broadcast is one flush a namespace */
-    g_assert_cmpint(flushes_counted(&t), ==, 6);
+    g_assert_cmpint(drives_counted(&t, "flush_operations"), ==, 6);
     flush_test_end(&t);
 }
 
@@ -1713,6 +1712,7 @@ static void nvmetest_largest_command(void *obj, void *data,
 static void nvmetest_trim_slow(void *obj, void *data, QGuestAllocator *alloc)
 {
     FlushTest t = {};
+    int64_t unmaps;
     int seconds = 0;
 
     flush_test_start(&t, obj, alloc);
@@ -1732,6 +1732,11 @@ static void nvmetest_trim_slow(void *obj, void *data, QGuestAllocator *alloc)
     }
     g_assert_cmpint(seconds, >=, 10);
     io_done(&t.sq[0], 1, NVME_SUCCESS);
+    /* Each piece counts once the drive has freed it. */
+    unmaps = drives_counted(&t, "unmap_operations");
+    g_assert_cmpint(unmaps, >, 0);
+    g_assert_cmpint(drives_counted(&t, "unmap_bytes"), ==,
+                    unmaps * 256 * MiB);
 
     io_send(&t, &t.sq[0], NVME_CMD_READ, TRIM_NSID, 2);
     io_done(&t.sq[0], 2, NVME_SUCCESS);
