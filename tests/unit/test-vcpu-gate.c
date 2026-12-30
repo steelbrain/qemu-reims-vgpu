@@ -36,8 +36,9 @@ typedef struct Vcpu {
     /* How long one exit of the vCPU's takes from now, in ms, once */
     int long_exit_ms;
     bool in_long_exit;
-    /* Whether it stays in its run call, whatever kicks it */
+    /* Whether it stays in its run call, whatever kicks it, and does now */
     bool stuck;
+    bool stays;
     /* Whether it is asked something, as by run_on_cpu(). By big_lock */
     bool asked;
     /* What its clock showed last */
@@ -53,8 +54,9 @@ static QemuCond answered;
 static int64_t left_out;
 static unsigned int left_out_times;
 static int64_t left_out_last;
-/* How often they were told to stand */
+/* How often they were told to stand, and when last */
 static unsigned int stops;
+static int64_t stopped_at;
 /* Whether the guest sets its time of day itself */
 static bool sets_clock = true;
 
@@ -98,8 +100,10 @@ static void run(Vcpu *vcpu, int exit_after)
     }
     read_clock(vcpu);
     while (qatomic_read(&vcpu->stuck)) {
+        qatomic_set(&vcpu->stays, true);
         g_usleep(100);
     }
+    qatomic_set(&vcpu->stays, false);
 }
 
 static void *vcpu_thread(void *opaque)
@@ -619,6 +623,7 @@ static void test_priorities_are_put_back(void)
 static bool clocks_stop(void)
 {
     stops++;
+    qatomic_set(&stopped_at, get_clock());
     return true;
 }
 
@@ -813,6 +818,75 @@ static void test_a_guest_that_does_not_set_its_clock(void)
     qatomic_set(&sets_clock, true);
 }
 
+static void *lets_go(void *opaque)
+{
+    g_usleep(30000);
+    qatomic_set(&vcpus[5].stuck, false);
+    return NULL;
+}
+
+/*
+ * Holds the guest, which a vCPU leaves 30 ms later than the others, or later
+ * still: those wait meanwhile. Returns when the hold was asked for.
+ */
+static int64_t hold_that_one_leaves_late(void)
+{
+    QemuThread thread;
+    int64_t since;
+
+    for (;;) {
+        qatomic_set(&vcpus[5].stuck, true);
+        while (!qatomic_read(&vcpus[5].stays)) {
+            kick(&vcpus[5]);
+            g_usleep(100);
+        }
+        qemu_thread_create(&thread, "lets-go", lets_go, NULL,
+                           QEMU_THREAD_JOINABLE);
+        since = hold();
+        qemu_thread_join(&thread);
+        if (get_clock() - since >= 30 * SCALE_MS) {
+            return since;
+        }
+        /* The first was refused, and another began later. */
+        release(since);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The guest's kernel sees its CPUs wait for 50 ms and no more: what they waited
+ * for before the last of them left the guest counts. So the clocks stand sooner
+ * than 50 ms after that.
+ */
+static void test_clocks_stand_in_time(void)
+{
+    int64_t held, since, stood, least = INT64_MAX;
+    unsigned int stopped;
+    int i;
+
+    qatomic_set(&sets_clock, false);
+    vcpu_gate_set_clock(10, clocks_stop, clocks_leave_out);
+    start();
+    for (i = 0; i < 20; i++) {
+        since = hold_that_one_leaves_late();
+        held = get_clock();
+        stopped = qatomic_read(&stops);
+        g_usleep(100000);
+        /* On a busy host they may have been told before this looked. */
+        stood = qatomic_read(&stopped_at);
+        if (release(since) && qatomic_read(&stops) == stopped + 1) {
+            least = MIN(least, stood - held);
+        }
+        g_usleep(5000);
+    }
+    /* 20 ms, and what the host takes to have a thread run */
+    g_assert_cmpint(least, <, 40 * SCALE_MS);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
+    qatomic_set(&sets_clock, true);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -850,5 +924,7 @@ int main(int argc, char **argv)
                     test_clocks_that_stand_late);
     g_test_add_func("/vcpu-gate/a-guest-that-does-not-set-its-clock",
                     test_a_guest_that_does_not_set_its_clock);
+    g_test_add_func("/vcpu-gate/clocks-stand-in-time",
+                    test_clocks_stand_in_time);
     return g_test_run();
 }

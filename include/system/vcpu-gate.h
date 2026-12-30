@@ -74,8 +74,9 @@ void vcpu_gate_set_limit(int ms);
  * The guest's time of day is then late by what was left out. A guest that says
  * that it sets its own (qemu_guest_sets_clock()) is told to by its device, by
  * vcpu_gate_left_out(). For one that has not said so, as macOS early in its
- * start, only a hold of VCPU_GATE_SEEN_MS and more is left out: there are few,
- * and a time of day that is late by them does less harm than a lost write.
+ * start, a hold is left out only once it, or a vCPU's wait that it is part of,
+ * comes to VCPU_GATE_SEEN_MS: there are few, and a time of day that is late by
+ * them does less harm than a lost write.
  *
  * @leave_out is called as a hold ends, or runs out, before any vCPU goes on:
  * every clock the guest reads or is woken by, on each vCPU, is to go on as if
@@ -88,8 +89,10 @@ void vcpu_gate_set_limit(int ms);
  * between which it did not get in.
  *
  * @stop is for a hypervisor that has to be told while its clocks are to stand.
- * It is called once the guest has stood still for @stop_after_ms, on the thread
- * of a vCPU that waits, with none in the guest. True where the clocks stand:
+ * It is called once the guest has stood still for @stop_after_ms, or as soon as
+ * a vCPU has waited for VCPU_GATE_SEEN_MS, by holds before and for the others
+ * to leave the guest too. That is on the thread of a vCPU that waits, with none
+ * in the guest. True where the clocks stand:
  * @leave_out then has them go on, with the time since. False where they do not:
  * it is called again a millisecond later, and until it says yes the hold is
  * limited as if there were no such clock, and no @leave_out follows. The guest

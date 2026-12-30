@@ -191,6 +191,25 @@ static int64_t vcpu_gate_stop_after(void)
         MAX(gate.stop_after, VCPU_GATE_SEEN_MS * SCALE_MS);
 }
 
+/*
+ * When the clocks of the guest, which stands still, are to stand. A vCPU has
+ * waited already: by holds before, and for the last one to leave the guest. So
+ * the one that has seen the most counts, and not this hold alone.
+ */
+static int64_t vcpu_gate_stop_at(void)
+{
+    int64_t at = gate.still_since + vcpu_gate_stop_after();
+    VcpuGateSlot *slot;
+
+    QLIST_FOREACH(slot, &gate.slots, next) {
+        if (slot->waits_since) {
+            at = MIN(at, slot->waits_since + slot->left_out +
+                     VCPU_GATE_SEEN_MS * SCALE_MS);
+        }
+    }
+    return MAX(at, gate.stop_again);
+}
+
 /* Since when a hold has the guest's clocks stand, or @now where none does */
 static int64_t vcpu_gate_clocks_stand(int64_t now)
 {
@@ -277,9 +296,7 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
         }
         if (gate.stop && !gate.stopped_since) {
             /* Where a vCPU is still in the guest: look again soon. */
-            stop_in = gate.still_since ?
-                MAX(gate.still_since + vcpu_gate_stop_after(),
-                    gate.stop_again) - now : SCALE_MS;
+            stop_in = gate.still_since ? vcpu_gate_stop_at() - now : SCALE_MS;
             if (stop_in <= 0) {
                 gate.stop_failed = !gate.stop();
                 if (gate.stop_failed) {
