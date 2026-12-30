@@ -938,6 +938,23 @@ static void io_none_done(FlushTest *t)
     }
 }
 
+/* The flushes that the namespaces' disks have done, by QEMU's count */
+static int64_t flushes_counted(FlushTest *t)
+{
+    QDict *reply = qtest_qmp(t->qts, "{'execute': 'query-blockstats'}");
+    QListEntry *e;
+    int64_t n = 0;
+
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(reply, "return"), e) {
+        QDict *drive = qobject_to(QDict, qlist_entry_obj(e));
+
+        n += qdict_get_int(qdict_get_qdict(drive, "stats"),
+                           "flush_operations");
+    }
+    qobject_unref(reply);
+    return n;
+}
+
 /*
  * The flushes on both queues wait for the write before them, and neither for
  * the write after them, nor does that write wait for them.
@@ -975,6 +992,9 @@ static void nvmetest_flush_order(void *obj, void *data, QGuestAllocator *alloc)
     let_go(&t, "later");
     io_done(&t.sq[0], 5, NVME_SUCCESS);
     io_done(&t.sq[1], 9, NVME_SUCCESS);
+
+    /* Five commands, of which the broadcast is one flush a namespace */
+    g_assert_cmpint(flushes_counted(&t), ==, 6);
     flush_test_end(&t);
 }
 

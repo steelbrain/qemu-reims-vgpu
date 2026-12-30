@@ -3933,6 +3933,10 @@ typedef struct NvmeFlushAIOCB {
     uint32_t nsid;
     bool broadcast;
 
+    /* The namespace's part of it, from its wait for the writes on */
+    BlockAcctCookie acct;
+    BlockAcctStats *stats;
+
     /* The subsystem's writes that came before it (nvme_order_write()) */
     uint64_t order;
     /* On its namespace's waiting_flushes */
@@ -4101,6 +4105,15 @@ static void nvme_do_flush(NvmeFlushAIOCB *iocb)
     NvmeCtrl *n = nvme_ctrl(req);
     int i;
 
+    if (iocb->stats) {
+        if (iocb->ret < 0) {
+            block_acct_failed(iocb->stats, &iocb->acct);
+        } else {
+            block_acct_done(iocb->stats, &iocb->acct);
+        }
+        iocb->stats = NULL;
+    }
+
     if (iocb->ret < 0) {
         goto done;
     }
@@ -4119,6 +4132,8 @@ static void nvme_do_flush(NvmeFlushAIOCB *iocb)
         goto done;
     }
 
+    iocb->stats = blk_get_stats(iocb->ns->blkconf.blk);
+    block_acct_start(iocb->stats, &iocb->acct, 0, BLOCK_ACCT_FLUSH);
     nvme_flush_ns_cb(iocb, 0);
     return;
 
@@ -4142,6 +4157,7 @@ static uint16_t nvme_flush(NvmeCtrl *n, NvmeRequest *req)
     iocb->broadcast = (nsid == NVME_NSID_BROADCAST);
     iocb->order = n->subsys->nr_writes;
     iocb->waiting = false;
+    iocb->stats = NULL;
 
     if (!iocb->broadcast) {
         if (!nvme_nsid_valid(n, nsid)) {
