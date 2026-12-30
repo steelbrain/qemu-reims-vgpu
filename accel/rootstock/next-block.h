@@ -28,8 +28,8 @@ static inline int next_block(const uint8_t *state, int n, int ahead)
             continue;
         }
         for (int way = -1; way <= 1; way += 2) {
-            for (int far = 1; far <= ahead; far++) {
-                int at = i + way * far;
+            for (int step = 1; step <= ahead; step++) {
+                int at = i + way * step;
 
                 if (at < 0 || at >= n || (state[at] != BLOCK_EMPTY &&
                                           state[at] != BLOCK_TAKEN)) {
