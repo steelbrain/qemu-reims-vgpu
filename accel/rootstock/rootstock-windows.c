@@ -54,6 +54,7 @@
 #include "log-later.h"
 #include "monitor_abi.h"
 #include "store-windows.h"
+#include "which-timer.h"
 #include "whole.h"
 
 /* The monitor's own memory, from guest-physical 0 on: at most this much */
@@ -2050,18 +2051,12 @@ static bool check_guest_cpu(Error **errp)
                    lacks);
         return false;
     }
-    if (!has_deadline && !rs->apic_hz) {
+    lacks = timer_lacks(has_deadline, rs->apic_hz, image->own_cpus);
+    if (lacks) {
         error_setg(errp, "Windows gives a virtual machine no TSC deadline "
-                   "timer on this PC, and no rate of its other timer");
-        return false;
+                   "timer on this PC, and %s", lacks);
     }
-    if (!has_deadline && !(image->own_cpus & MONITOR_COUNTS)) {
-        error_setg(errp, "Windows gives a virtual machine no TSC deadline "
-                   "timer on this PC, and this monitor can't do without: take "
-                   "Rootstock 0.1.0-beta.6 or later");
-        return false;
-    }
-    return true;
+    return !lacks;
 }
 
 /*

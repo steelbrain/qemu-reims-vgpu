@@ -45,6 +45,8 @@ tests = {
   'test-rootstock-pages': [],
   # and by test-rootstock-lines inside accel/rootstock/lines.h
   'test-rootstock-lines': [],
+  # and by test-rootstock-timer inside accel/rootstock/which-timer.h
+  'test-rootstock-timer': [],
   # all code tested by test-audio-trim is inside audio/trim.h and
   # audio/start-reserve.h
   'test-audio-trim': [],
