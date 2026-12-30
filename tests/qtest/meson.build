@@ -97,6 +97,8 @@ qtests_i386 = \
   (host_os == 'linux' and config_all_devices.has_key('CONFIG_REIMS_GRAPHICS_PCI') ?         \
    ['reims-graphics-load-test'] : []) +                                                     \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
+  (host_os != 'windows' and config_all_devices.has_key('CONFIG_APPLESMC') ?                 \
+   ['applesmc-test'] : []) +                                                                \
   (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
   (host_os == 'linux' ? ['load-tsc-test'] : []) +                                           \
   (host_os == 'linux' ? ['ram-settle-test'] : []) +                                         \

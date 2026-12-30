@@ -33,6 +33,7 @@
 #include "qemu/osdep.h"
 #include "hw/isa/isa.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "ui/console.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
@@ -108,7 +109,7 @@ struct AppleSMCState {
     uint8_t status;
     uint8_t status_1e;
     uint8_t last_ret;
-    char key[4];
+    uint8_t key[4];
     uint8_t read_pos;
     uint8_t data_len;
     uint8_t data_pos;
@@ -382,6 +383,25 @@ static void applesmc_unrealize(DeviceState *dev)
     }
 }
 
+/* A command under way: macOS asks for a key byte by byte, and may be stopped */
+static const VMStateDescription vmstate_applesmc = {
+    .name = TYPE_APPLE_SMC,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(cmd, AppleSMCState),
+        VMSTATE_UINT8(status, AppleSMCState),
+        VMSTATE_UINT8(status_1e, AppleSMCState),
+        VMSTATE_UINT8(last_ret, AppleSMCState),
+        VMSTATE_UINT8_ARRAY(key, AppleSMCState, 4),
+        VMSTATE_UINT8(read_pos, AppleSMCState),
+        VMSTATE_UINT8(data_len, AppleSMCState),
+        VMSTATE_UINT8(data_pos, AppleSMCState),
+        VMSTATE_UINT8_ARRAY(data, AppleSMCState, 255),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const Property applesmc_isa_properties[] = {
     DEFINE_PROP_UINT32(APPLESMC_PROP_IO_BASE, AppleSMCState, iobase,
                        APPLESMC_DEFAULT_IOBASE),
@@ -416,6 +436,7 @@ static void qdev_applesmc_class_init(ObjectClass *klass, const void *data)
     dc->unrealize = applesmc_unrealize;
     device_class_set_legacy_reset(dc, qdev_applesmc_isa_reset);
     device_class_set_props(dc, applesmc_isa_properties);
+    dc->vmsd = &vmstate_applesmc;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     adevc->build_dev_aml = build_applesmc_aml;
 }
