@@ -1534,9 +1534,6 @@ static void reims_graphics_guest_sets_clock_cb(void *ctx, bool sets)
     qemu_set_guest_sets_clock(sets);
 }
 
-/* So late the guest's time of day may be by what its clocks left out. In ns */
-#define CLOCK_LATE_MAX (NANOSECONDS_PER_SECOND / 2)
-
 /*
  * The library's guest_hold, on a thread of its own that may hold its locks: by
  * the gate alone, never the BQL (system/vcpu-gate.h). The accelerator can have
@@ -1553,8 +1550,7 @@ static bool reims_graphics_guest_hold_cb(void *ctx, bool hold)
         return vcpu_gate_hold();
     }
     lasted = vcpu_gate_release();
-    if (vcpu_gate_left_out() - qatomic_read(&s->left_out_told) >=
-        CLOCK_LATE_MAX) {
+    if (vcpu_gate_clock_is_late(&s->left_out_told)) {
         qemu_bh_schedule(s->clock_late_bh);
     }
     return lasted;
@@ -3056,8 +3052,8 @@ static void reims_graphics_pci_clock_late_bh(void *opaque)
 {
     ReimsGraphicsPCIState *s = opaque;
 
-    qatomic_set(&s->left_out_told, vcpu_gate_left_out());
-    if (s->vm_state && runstate_is_running()) {
+    if (vcpu_gate_note_told(&s->left_out_told) && s->vm_state &&
+        runstate_is_running()) {
         rvg_graphics_device_resumed(s->device);
         reims_graphics_pci_await_second(s);
     }

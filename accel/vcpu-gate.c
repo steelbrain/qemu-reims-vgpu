@@ -23,6 +23,9 @@
  */
 #define WAIT_LONG_NS (VCPU_GATE_WAIT_LONG_MS * (int64_t)SCALE_MS)
 
+/* So late the guest's time of day may be by what its clocks left out. In ns */
+#define CLOCK_LATE_MAX (NANOSECONDS_PER_SECOND / 2)
+
 /* So many holds that ran out are said, each */
 #define RAN_OUT_SAID_MAX 16
 
@@ -480,4 +483,19 @@ int64_t vcpu_gate_left_out(void)
     ns = gate.left_out;
     qemu_mutex_unlock(&gate.lock);
     return ns;
+}
+
+bool vcpu_gate_clock_is_late(const int64_t *told)
+{
+    return qemu_guest_sets_clock() &&
+        vcpu_gate_left_out() - qatomic_read(told) >= CLOCK_LATE_MAX;
+}
+
+bool vcpu_gate_note_told(int64_t *told)
+{
+    if (!qemu_guest_sets_clock()) {
+        return false;
+    }
+    qatomic_set(told, vcpu_gate_left_out());
+    return true;
 }

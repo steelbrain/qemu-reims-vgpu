@@ -154,4 +154,18 @@ bool G_GNUC_WARN_UNUSED_RESULT vcpu_gate_release(void);
  */
 int64_t vcpu_gate_left_out(void);
 
+/*
+ * Whether the guest's time of day has come to be half a second late since
+ * @told, what vcpu_gate_left_out() was as the guest was last told to set it.
+ * Never while it does not listen, as a macOS whose driver has not started: once
+ * it does, all that was left out until then counts. On any thread.
+ */
+bool vcpu_gate_clock_is_late(const int64_t *told);
+
+/*
+ * Notes in @told that the guest is told now. False, with nothing noted, where
+ * it does not listen. @told is one thread's to change, and any may read it.
+ */
+bool vcpu_gate_note_told(int64_t *told);
+
 #endif /* SYSTEM_VCPU_GATE_H */

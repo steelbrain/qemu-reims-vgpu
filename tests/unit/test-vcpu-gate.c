@@ -924,6 +924,34 @@ static void test_a_hold_joins_one_that_is_left_out(void)
     vcpu_gate_set_clock(0, NULL, NULL);
 }
 
+/*
+ * A guest that does not set its time of day yet is not told to, and not noted
+ * as told: the first hold after it does tells it of all that was left out.
+ */
+static void test_a_late_clock_is_told_to_who_listens(void)
+{
+    int64_t told = vcpu_gate_left_out(), before = told;
+
+    qatomic_set(&sets_clock, false);
+    vcpu_gate_set_clock(10, NULL, clocks_leave_out);
+    start();
+    while (vcpu_gate_left_out() - before < NANOSECONDS_PER_SECOND / 2) {
+        release_after(hold(), 200000);
+        g_assert_false(vcpu_gate_clock_is_late(&told));
+        g_assert_false(vcpu_gate_note_told(&told));
+        g_assert_cmpint(told, ==, before);
+        g_usleep(5000);
+    }
+    qatomic_set(&sets_clock, true);
+    g_assert_true(vcpu_gate_clock_is_late(&told));
+    g_assert_true(vcpu_gate_note_told(&told));
+    g_assert_cmpint(told, ==, vcpu_gate_left_out());
+    g_assert_false(vcpu_gate_clock_is_late(&told));
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -965,5 +993,7 @@ int main(int argc, char **argv)
                     test_clocks_stand_in_time);
     g_test_add_func("/vcpu-gate/a-hold-joins-one-that-is-left-out",
                     test_a_hold_joins_one_that_is_left_out);
+    g_test_add_func("/vcpu-gate/a-late-clock-is-told-to-who-listens",
+                    test_a_late_clock_is_told_to_who_listens);
     return g_test_run();
 }
