@@ -205,19 +205,26 @@ static bool hid_tablet_event_joins(const HIDState *hs,
            (!prev->buttons_state && !prev->dz);
 }
 
-static void hid_pointer_sync(DeviceState *dev)
+/*
+ * Queue the event after the queue's last, or join it to that one, and say
+ * whether the guest has one more to read.
+ */
+static bool hid_pointer_queue(HIDState *hs)
 {
-    HIDState *hs = (HIDState *)dev;
     HIDPointerEvent *prev, *curr, *next;
     bool event_compression = false;
 
     if (hs->n == QUEUE_LENGTH-1) {
         /*
-         * Queue full.  We are losing information, but we at least
-         * keep track of most recent button state.
+         * Queue full.  Clicks are lost, but the event keeps the newest place
+         * and buttons and the wheel's steps, and goes in as the guest reads:
+         * a button let go meanwhile would otherwise stay down in the guest
+         * until the pointer moved.
          */
-        return;
+        hs->ptr.lost = true;
+        return false;
     }
+    hs->ptr.lost = false;
 
     prev = &hs->ptr.queue[(hs->head + hs->n - 1) & QUEUE_MASK];
     curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
@@ -262,13 +269,26 @@ static void hid_pointer_sync(DeviceState *dev)
         }
         next->dz = 0;
         next->buttons_state = curr->buttons_state;
-        /* make current guest visible, notify guest */
+        /* make current guest visible */
         hs->n++;
+    }
+    return !event_compression;
+}
+
+static void hid_pointer_sync(DeviceState *dev)
+{
+    HIDState *hs = (HIDState *)dev;
+
+    if (hid_pointer_queue(hs)) {
         hs->event(hs);
     }
 }
 
 /*
+ * What is typed while the guest reads nothing waits in the queue, and the
+ * guest reads all of it, in order, at the rate at which it polls: a scan code
+ * a read.
+ *
  * A full queue drops a key, and every key after it until the guest has read
  * the queue empty, which then gets the keys as they are, from
  * hid_keyboard_catch_up(): a key let go while the guest reads nothing would
@@ -415,7 +435,7 @@ void hid_pointer_activate(HIDState *hs)
 int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 {
     int dx, dy, dz, l;
-    int index;
+    int index, buttons;
     HIDPointerEvent *e;
 
     hs->idle_pending = false;
@@ -438,6 +458,7 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     }
     dz = int_clamp(e->dz, -127, 127);
     e->dz -= dz;
+    buttons = e->buttons_state;
 
     if (hs->n &&
         !e->dz &&
@@ -445,6 +466,9 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
         /* that deals with this event */
         QUEUE_INCR(hs->head);
         hs->n--;
+        if (hs->ptr.lost) {
+            hid_pointer_queue(hs);
+        }
     }
 
     /* Appears we have to invert the wheel direction */
@@ -453,7 +477,7 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     switch (hs->kind) {
     case HID_MOUSE:
         if (len > l) {
-            buf[l++] = e->buttons_state;
+            buf[l++] = buttons;
         }
         if (len > l) {
             buf[l++] = dx;
@@ -468,7 +492,7 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 
     case HID_TABLET:
         if (len > l) {
-            buf[l++] = e->buttons_state;
+            buf[l++] = buttons;
         }
         if (len > l) {
             buf[l++] = dx & 0xff;
@@ -592,6 +616,7 @@ void hid_reset(HIDState *hs)
     case HID_MOUSE:
     case HID_TABLET:
         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
+        hs->ptr.lost = false;
         break;
     }
     hs->head = 0;
@@ -646,23 +671,89 @@ void hid_init(HIDState *hs, int kind, HIDEventFunc event)
     }
 }
 
+/*
+ * A saved machine has a queue of QUEUE_SAVED, as before the queue was longer,
+ * and what does not fit is not saved.  The queue itself stays as it is: the
+ * machine may run on.
+ *
+ * Of a longer queue a keyboard saves its beginning.  hid_post_load() has the
+ * guest told that no key is down once it has read that, so none of those
+ * whose release was behind it stays down.  A pointer saves its beginning and,
+ * behind it, the newest place and buttons, so that no button stays down
+ * either.
+ */
+static int hid_pre_save(void *opaque)
+{
+    HIDState *s = opaque;
+    uint32_t i;
+
+    s->saved_head = 0;
+    if (s->kind == HID_KEYBOARD) {
+        s->saved_n = MIN(s->n, QUEUE_SAVED);
+        for (i = 0; i < QUEUE_SAVED; i++) {
+            s->kbd.saved[i] = i < s->saved_n ?
+                s->kbd.keycodes[(s->head + i) & QUEUE_MASK] : 0;
+        }
+        return 0;
+    }
+    /*
+     * The events to read, the one after them, which is being made, and the
+     * last one read, in front of the first.
+     */
+    memset(s->ptr.saved, 0, sizeof(s->ptr.saved));
+    s->saved_n = MIN(s->n, QUEUE_SAVED - 2);
+    for (i = 0; i <= s->saved_n; i++) {
+        s->ptr.saved[i] = s->ptr.queue[(s->head + i) & QUEUE_MASK];
+    }
+    s->ptr.saved[QUEUE_SAVED - 1] = s->ptr.queue[(s->head - 1) & QUEUE_MASK];
+    if (s->saved_n < s->n) {
+        HIDPointerEvent *made = &s->ptr.saved[s->saved_n];
+
+        *made = s->ptr.queue[(s->head + s->n) & QUEUE_MASK];
+        made->dz = 0;
+        if (s->kind == HID_MOUSE) {
+            made->xdx = 0;
+            made->ydy = 0;
+        }
+        s->ptr.saved[s->saved_n - 1] = *made;
+    }
+    return 0;
+}
+
 static int hid_post_load(void *opaque, int version_id)
 {
     HIDState *s = opaque;
+    uint32_t i;
 
+    if (s->saved_head >= QUEUE_SAVED || s->saved_n > QUEUE_SAVED) {
+        return -EINVAL;
+    }
+    s->head = 0;
+    s->n = s->saved_n;
     hid_set_next_idle(s);
 
     if (s->kind == HID_KEYBOARD) {
+        for (i = 0; i < s->n; i++) {
+            s->kbd.keycodes[i] =
+                s->kbd.saved[(s->saved_head + i) & QUEUE_SAVED_MASK];
+        }
         /*
          * The keys down as the VM was saved were let go where it ran: no key
          * went down on this host yet.
          */
         bitmap_zero(s->kbd.down, 256);
         s->kbd.lost = true;
+        return 0;
     }
 
-    if (s->n == QUEUE_LENGTH && (s->kind == HID_TABLET ||
-                                 s->kind == HID_MOUSE)) {
+    s->ptr.lost = false;
+    for (i = 0; i <= s->n; i++) {
+        s->ptr.queue[i] =
+            s->ptr.saved[(s->saved_head + i) & QUEUE_SAVED_MASK];
+    }
+    s->ptr.queue[QUEUE_LENGTH - 1] =
+        s->ptr.saved[(s->saved_head - 1) & QUEUE_SAVED_MASK];
+    if (s->n == QUEUE_SAVED) {
         /*
          * Handle ptr device migration from old qemu with full queue.
          *
@@ -672,13 +763,12 @@ static int hid_post_load(void *opaque, int version_id)
          * mouse.
          */
         HIDPointerEvent evt;
-        evt = s->ptr.queue[(s->head+s->n) & QUEUE_MASK];
+        evt = s->ptr.queue[s->n];
         if (s->kind == HID_MOUSE) {
             evt.xdx = 0;
             evt.ydy = 0;
         }
         s->ptr.queue[0] = evt;
-        s->head = 0;
         s->n = 1;
     }
     return 0;
@@ -701,12 +791,13 @@ const VMStateDescription vmstate_hid_ptr_device = {
     .name = "HIDPointerDevice",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = hid_pre_save,
     .post_load = hid_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT_ARRAY(ptr.queue, HIDState, QUEUE_LENGTH, 0,
+        VMSTATE_STRUCT_ARRAY(ptr.saved, HIDState, QUEUE_SAVED, 0,
                              vmstate_hid_ptr_queue, HIDPointerEvent),
-        VMSTATE_UINT32(head, HIDState),
-        VMSTATE_UINT32(n, HIDState),
+        VMSTATE_UINT32(saved_head, HIDState),
+        VMSTATE_UINT32(saved_n, HIDState),
         VMSTATE_INT32(protocol, HIDState),
         VMSTATE_UINT8(idle, HIDState),
         VMSTATE_END_OF_LIST(),
@@ -717,11 +808,12 @@ const VMStateDescription vmstate_hid_keyboard_device = {
     .name = "HIDKeyboardDevice",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = hid_pre_save,
     .post_load = hid_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_ARRAY(kbd.keycodes, HIDState, QUEUE_LENGTH),
-        VMSTATE_UINT32(head, HIDState),
-        VMSTATE_UINT32(n, HIDState),
+        VMSTATE_UINT32_ARRAY(kbd.saved, HIDState, QUEUE_SAVED),
+        VMSTATE_UINT32(saved_head, HIDState),
+        VMSTATE_UINT32(saved_n, HIDState),
         VMSTATE_UINT16(kbd.modifiers, HIDState),
         VMSTATE_UINT8(kbd.leds, HIDState),
         VMSTATE_UINT8_ARRAY(kbd.key, HIDState, 16),

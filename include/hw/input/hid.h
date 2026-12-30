@@ -13,20 +13,34 @@ typedef struct HIDPointerEvent {
     int32_t dz, buttons_state;
 } HIDPointerEvent;
 
-#define QUEUE_LENGTH    16 /* should be enough for a triple-click */
+/*
+ * What a guest that reads nothing for some seconds has to read then: the scan
+ * codes of some 250 letters, one a read, or 250 clicks.  A key that takes two
+ * scan codes, as an arrow does, takes four places.
+ */
+#define QUEUE_LENGTH    512
 #define QUEUE_MASK      (QUEUE_LENGTH-1u)
 #define QUEUE_INCR(v)   ((v)++, (v) &= QUEUE_MASK)
+/* The queue's length before, which is what a saved machine has. */
+#define QUEUE_SAVED     16
+#define QUEUE_SAVED_MASK (QUEUE_SAVED - 1u)
 
 typedef struct HIDState HIDState;
 typedef void (*HIDEventFunc)(HIDState *s);
 
 typedef struct HIDMouseState {
     HIDPointerEvent queue[QUEUE_LENGTH];
+    /* The queue as it is saved; see hid_pre_save(). */
+    HIDPointerEvent saved[QUEUE_SAVED];
     int mouse_grabbed;
+    /* The event after the queue's last says something the full queue lost */
+    bool lost;
 } HIDMouseState;
 
 typedef struct HIDKeyboardState {
-    uint32_t keycodes[QUEUE_LENGTH];
+    uint8_t keycodes[QUEUE_LENGTH];
+    /* The queue as it is saved; see hid_pre_save(). */
+    uint32_t saved[QUEUE_SAVED];
     uint16_t modifiers;
     uint8_t leds;
     uint8_t key[16];
@@ -49,6 +63,8 @@ struct HIDState {
     };
     uint32_t head; /* index into circular queue */
     uint32_t n;
+    uint32_t saved_head;
+    uint32_t saved_n;
     int kind;
     int32_t protocol;
     uint8_t idle;
