@@ -657,6 +657,88 @@ static void check_empty(u64 at, u64 size)
 
 #define FAR (FILE_LEN - BATCH2)
 
+/* As from other vCPUs: @n pieces that nobody comes back for, 1024 in all */
+static void others(u64 first, u64 n)
+{
+    static u64 next;
+    u64 i;
+
+    for (i = first; i < first + n; i++, next++) {
+        READS[i] = (MonitorItem) { MONITOR_DO_READ, 0, READ_TO + (i << 12),
+                                    FAR + 32768 + next % 1024 * 512, 512 };
+    }
+}
+
+static void call_for_others(u64 n)
+{
+    others(2, n);
+    call_for(2, n);
+}
+
+static void wait_ms(u64 ms)
+{
+    u64 end = now() + boot->tsc_hz / 1000 * ms;
+
+    while (now() < end) {
+        asm volatile("pause");
+    }
+}
+
+static MonitorItem part_of_pair(u64 pair, u64 part)
+{
+    return (MonitorItem) { MONITOR_DO_READ, 0, READ_TO + part * 4096,
+                           FAR + pair * 8192 + part * 4096, 4096 };
+}
+
+/*
+ * What the monitor wants can lie in two parts of the file, and it uses neither
+ * without the other: it calls for both until one call brings both. Here the
+ * first is there before the second is asked for. From then on it has to come by
+ * each call, though others ask for new pieces in between while all places are
+ * taken. Were it gone it would be read again for the next call, and that has
+ * the other one, and so on.
+ *
+ * A call that finds the lock held says of a piece that is there that it isn't.
+ * So it is tried with four pairs, and one that comes is enough.
+ */
+static void two_parts(void)
+{
+    u64 end = now() + boot->tsc_hz * 20, pair, i;
+
+    /*
+     * All 128 places. One by one, as a call that finds the lock held asks for
+     * nothing more, and the threads hold it right after each ask.
+     */
+    for (i = 0; i < 300; i++) {
+        call_for_others(1);
+        wait_ms(1);
+    }
+    for (pair = 0; pair < 4; pair++) {
+        READS[0] = part_of_pair(pair, 0);
+        do {
+            if (now() > end) {
+                crash("no two parts of the file in 20 s", 0, 0, 0);
+            }
+            wait_ms(10);
+            /* With something new, as a call that brings all uses it up */
+            others(1, 1);
+            call_for(0, 2);
+        } while (READS[0].done != 1);
+        READS[1] = part_of_pair(pair, 1);
+        call_for(0, 2);
+        while (READS[0].done == 1 && READS[1].done != 1 && now() < end) {
+            call_for_others(16);
+            wait_ms(10);
+            call_for(0, 2);
+        }
+        if (READS[0].done == 1 && READS[1].done == 1) {
+            say("two parts of the file came by one call, pair %", pair, 0, 0);
+            return;
+        }
+    }
+    crash("what one call had taken was gone for the next, % times", pair, 0, 0);
+}
+
 /* The file has batch 1 at FAR, and the rest is as it is. */
 static void reads(void)
 {
@@ -678,6 +760,7 @@ static void reads(void)
             crash("a read that cannot be, %, has the result %", i, k, 0);
         }
     }
+    two_parts();
     /* Any place and length, and not a byte beside them */
     for (i = 0; i < 5000; i++) {
         u64 at = i * 1237 % (BATCH2 - 8192), n = i * 7 % 64;

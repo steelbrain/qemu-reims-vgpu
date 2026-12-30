@@ -168,6 +168,7 @@ typedef struct SavedState {
 /* What a thread has read, until a thread frees it: spend() */
 typedef struct FetchBuffer {
     QSLIST_ENTRY(FetchBuffer) next;
+    uint32_t users;             /* its Fetch, and each vCPU that copies it */
     uint8_t bytes[];
 } FetchBuffer;
 
@@ -177,7 +178,7 @@ typedef struct Fetch {
     enum { FETCH_NONE, FETCH_WAITS, FETCH_BEGUN, FETCH_DONE, FETCH_FAILED }
         state;
     bool stale;                 /* the file was written there meanwhile */
-    int64_t when;               /* it was asked for or done; microseconds */
+    int64_t when;               /* it was asked for, done, or taken last; us */
     FetchBuffer *buffer;        /* what it has read, if FETCH_DONE */
 } Fetch;
 
@@ -1208,6 +1209,8 @@ typedef struct ReadSteps {
     int64_t at;                         /* the last look at the clock */
     int64_t ask, copy, search, take;
     bool held;                          /* fetch_lock was, by another thread */
+    DECLARE_BITMAP(taken, FETCHES);     /* of these it has what they had read */
+    int64_t last_taken;
 } ReadSteps;
 
 static void step_done(ReadSteps *s, int64_t *step)
@@ -1220,8 +1223,11 @@ static void step_done(ReadSteps *s, int64_t *step)
 
 /* As many as a disk serves at once with a gain; most of the time all sleep. */
 #define FETCHERS 8
-/* So long what they have read is kept for the monitor's next call. In us */
-#define FETCH_KEEPS 1000000
+/*
+ * So long what they have read is kept for the monitor, if nothing else needs the
+ * place. In us. A machine at rest may take a second and more to call for it.
+ */
+#define FETCH_KEEPS (60 * G_USEC_PER_SEC)
 
 /* The state of what the two sides share cannot be told any more. */
 static void store_broken(const char *what, uint64_t is)
@@ -1257,10 +1263,10 @@ static bool list_waits(void)
            qatomic_load_acquire(&shared()->given) != shared()->saved;
 }
 
-/* Leaves @buffer, or NULL, to a thread that may wait: free_spent() */
+/* The last user leaves @buffer to a thread that may wait: free_spent() */
 static void spend(FetchBuffer *buffer)
 {
-    if (buffer) {
+    if (buffer && qatomic_fetch_dec(&buffer->users) == 1) {
         QSLIST_INSERT_HEAD_ATOMIC(&rs->spent, buffer, next);
     }
 }
@@ -1288,7 +1294,7 @@ static bool fetch_is_over(const Fetch *f)
     return f->state == FETCH_DONE || f->state == FETCH_FAILED;
 }
 
-/* Under fetch_lock. True: there are some that were not taken yet. */
+/* Under fetch_lock. True: there are some that are kept. */
 static bool drop_old_fetches(void)
 {
     int64_t now = g_get_monotonic_time();
@@ -1480,8 +1486,8 @@ static void try_reads(void)
 }
 
 /*
- * A read of what is not in memory. 1: a thread has read it since the last call,
- * and here it is. 2: that has failed. 3: a thread is still to read it, or there
+ * A read of what is not in memory. 1: a thread has read it a moment ago, and
+ * here it is. 2: that has failed. 3: a thread is still to read it, or there
  * is no place for that now, or the lock is held, and then @steps says so.
  */
 static uint32_t fetch(const MonitorItem *item, ReadSteps *steps)
@@ -1503,9 +1509,16 @@ static uint32_t fetch(const MonitorItem *item, ReadSteps *steps)
             }
         } else if (f->at == item->to && f->len == item->len) {
             if (fetch_is_over(f)) {
-                buffer = g_steal_pointer(&f->buffer);
-                f->state = FETCH_NONE;
-                answer = buffer ? 1 : 2;
+                buffer = f->buffer;
+                if (buffer) {
+                    qatomic_inc(&buffer->users);
+                    f->when = steps->last_taken = g_get_monotonic_time();
+                    set_bit(i, steps->taken);
+                    answer = 1;
+                } else {
+                    drop_fetch(f);
+                    answer = 2;
+                }
             } else {
                 answer = 3;
             }
@@ -1536,6 +1549,29 @@ static uint32_t fetch(const MonitorItem *item, ReadSteps *steps)
         step_done(steps, &steps->take);
     }
     return answer;
+}
+
+/*
+ * Behind a call that brought all it was for: the monitor calls for all that
+ * belongs together at once, and uses none of it before one call has brought all.
+ * So what this one took is used up now, and had to be kept until now. If the
+ * lock is held, it grows old by itself.
+ */
+static void drop_taken(const ReadSteps *steps)
+{
+    if (!steps->last_taken || qemu_mutex_trylock(&rs->fetch_lock)) {
+        return;
+    }
+    for (unsigned int i = 0; i < FETCHES; i++) {
+        Fetch *f = &rs->fetches[i];
+
+        /* Not what was read there since */
+        if (test_bit(i, steps->taken) && fetch_is_over(f) &&
+            f->when <= steps->last_taken) {
+            drop_fetch(f);
+        }
+    }
+    qemu_mutex_unlock(&rs->fetch_lock);
 }
 
 /* Under fetch_lock: what was asked for first, or NULL */
@@ -1621,6 +1657,7 @@ static void *fetch_thread(void *arg)
         free_spent();
         read_around(f->at, f->len);
         buffer = g_malloc(sizeof(*buffer) + f->len);
+        buffer->users = 1;
         if (!store_read(buffer->bytes, f->at, f->len)) {
             g_free(g_steal_pointer(&buffer));
         }
@@ -1717,6 +1754,9 @@ static void reads_now(unsigned int index, uint32_t place, uint32_t count)
         qatomic_store_release(&items[i].done, done);
         said[done]++;
         bytes += item.len;
+    }
+    if (!said[3]) {
+        drop_taken(&steps);
     }
     if (tell_slow(&slow, steps.at - begin, steps.at, &more)) {
         log_later("rootstock: translation file: vCPU %u's call for %u reads of "

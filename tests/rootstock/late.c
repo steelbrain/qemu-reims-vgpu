@@ -6,6 +6,9 @@
  *
  * With LATE=there it can't say it either, but the host keeps all of the file.
  *
+ * With LATE=blind it never says that a page is there: all reads go through a
+ * thread, as with a file of which the host stores the time of access.
+ *
  * With LATE=ahead the file system can say it, but where a page is not there it
  * waits as long before it does, as one that begins to read ahead while memory is
  * short.
@@ -24,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -65,6 +69,21 @@ static bool is_there(int fd, uint64_t at, uint64_t len)
     uint64_t range[2] = { from, pages * page }, is[5];
 
     return syscall(451 /* cachestat */, fd, range, is, 0) || is[0] >= pages;
+}
+
+int mincore(void *at, size_t len, unsigned char *is)
+{
+    static __typeof__(mincore) *real;
+    const size_t page = sysconf(_SC_PAGESIZE);
+
+    if (late_is("blind")) {
+        memset(is, 0, (len + page - 1) / page);
+        return 0;
+    }
+    if (!real) {
+        real = (__typeof__(real))dlsym(RTLD_NEXT, "mincore");
+    }
+    return real(at, len, is);
 }
 
 static ssize_t late_read(int fd, void *to, size_t len, off64_t at)
@@ -112,7 +131,8 @@ static ssize_t vector_read(int fd, const struct iovec *to, int n, off64_t at,
         nanosleep(&half_a_second, NULL);
     }
     got = real(fd, to, n, at, flags);
-    if (on_vcpu() && !late_is("there") && ++reads % 200 == 0) {
+    if (on_vcpu() && !late_is("there") && !late_is("blind") &&
+        ++reads % 200 == 0) {
         int was = errno;
 
         posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);

@@ -281,7 +281,7 @@ fi
 # waiting does wait where a page isn't there. What was written can only be lost
 # once the disk has it.
 ${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/late.c" -o "$dir/late.so" -ldl
-for LATE in there any ahead; do
+for LATE in there blind any ahead; do
     export LATE
     rm -f "$dir/store"
     python3 - "$dir/store" <<'EOF' &
