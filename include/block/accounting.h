@@ -79,6 +79,22 @@ typedef struct BlockLatencyHistogram {
     uint64_t *bins;
 } BlockLatencyHistogram;
 
+/*
+ * A guest's reads, writes and flushes that took BLOCK_ACCT_SLOW_NS or longer
+ * are told in QEMU's log, a disk's in one line, the next no sooner than
+ * BLOCK_ACCT_TELL_NS after it: how many there were since the last line, and
+ * the longest of each kind.  A disk without any costs a comparison a request.
+ */
+#define BLOCK_ACCT_SLOW_NS (100 * SCALE_MS)
+#define BLOCK_ACCT_TELL_NS (20 * NANOSECONDS_PER_SECOND)
+
+typedef struct BlockAcctSlow {
+    uint64_t nr;
+    /* The longest, and its bytes */
+    int64_t longest_ns;
+    int64_t bytes;
+} BlockAcctSlow;
+
 struct BlockAcctStats {
     QemuMutex lock;
     uint64_t nr_bytes[BLOCK_MAX_IOTYPE];
@@ -92,6 +108,14 @@ struct BlockAcctStats {
     bool account_invalid;
     bool account_failed;
     BlockLatencyHistogram latency_histogram[BLOCK_MAX_IOTYPE];
+
+    /* The slow requests that no line has told yet */
+    BlockAcctSlow slow[BLOCK_MAX_IOTYPE];
+    /* Tells them; armed from the first until a period has none */
+    QEMUTimer slow_timer;
+    bool slow_timer_armed;
+    /* Whose requests they are, for the line */
+    BlockBackend *blk;
 };
 
 typedef struct BlockAcctCookie {
@@ -100,7 +124,7 @@ typedef struct BlockAcctCookie {
     enum BlockAcctType type;
 } BlockAcctCookie;
 
-void block_acct_init(BlockAcctStats *stats);
+void block_acct_init(BlockAcctStats *stats, BlockBackend *blk);
 bool block_acct_setup(BlockAcctStats *stats, enum OnOffAuto account_invalid,
                       enum OnOffAuto account_failed, uint32_t *stats_intervals,
                       uint32_t num_stats_intervals, Error **errp);
@@ -115,6 +139,11 @@ void block_acct_failed(BlockAcctStats *stats, BlockAcctCookie *cookie);
 void block_acct_invalid(BlockAcctStats *stats, enum BlockAcctType type);
 void block_acct_merge_done(BlockAcctStats *stats, enum BlockAcctType type,
                            int num_requests);
+/*
+ * What the next line says of the slow requests since the last, which it
+ * forgets, or NULL where there were none.  The caller frees it.
+ */
+char *block_acct_take_slow(BlockAcctStats *stats);
 int64_t block_acct_idle_time_ns(BlockAcctStats *stats);
 /* Caller must hold stats->stats->lock. */
 double block_acct_queue_depth(BlockAcctTimedStats *stats,

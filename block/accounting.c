@@ -26,16 +26,128 @@
 #include "qemu/osdep.h"
 #include "block/accounting.h"
 #include "block/block_int.h"
+#include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
+#include "system/block-backend.h"
 #include "system/qtest.h"
 #include "qapi/error.h"
 
 static QEMUClockType clock_type = QEMU_CLOCK_REALTIME;
 static const int qtest_latency_ns = NANOSECONDS_PER_SECOND / 1000;
 
-void block_acct_init(BlockAcctStats *stats)
+char *block_acct_take_slow(BlockAcctStats *stats)
+{
+    static const struct {
+        enum BlockAcctType type;
+        const char *one;
+        const char *many;
+    } kinds[] = {
+        { BLOCK_ACCT_FLUSH, "flush", "flushes" },
+        { BLOCK_ACCT_WRITE, "write", "writes" },
+        { BLOCK_ACCT_READ, "read", "reads" },
+    };
+    BlockAcctSlow slow[BLOCK_MAX_IOTYPE];
+    g_autofree char *id = NULL;
+    const char *name = blk_name(stats->blk);
+    GString *line = NULL;
+
+    GLOBAL_STATE_CODE();
+
+    WITH_QEMU_LOCK_GUARD(&stats->lock) {
+        memcpy(slow, stats->slow, sizeof(slow));
+        memset(stats->slow, 0, sizeof(stats->slow));
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(kinds); i++) {
+        const BlockAcctSlow *s = &slow[kinds[i].type];
+
+        if (!s->nr) {
+            continue;
+        }
+        if (!line) {
+            if (!*name) {
+                name = id = blk_get_attached_dev_id(stats->blk);
+            }
+            line = g_string_new(NULL);
+            g_string_printf(line, "disk '%s' was slow: ", name);
+        } else {
+            g_string_append(line, "; ");
+        }
+        if (s->nr == 1) {
+            g_string_append_printf(line, "a %s took %" PRId64 " ms",
+                                   kinds[i].one, s->longest_ns / SCALE_MS);
+        } else {
+            g_string_append_printf(line, "%" PRIu64 " %s took %d ms or more, "
+                                   "the longest %" PRId64 " ms",
+                                   s->nr, kinds[i].many,
+                                   (int)(BLOCK_ACCT_SLOW_NS / SCALE_MS),
+                                   s->longest_ns / SCALE_MS);
+        }
+        if (s->bytes) {
+            g_string_append_printf(line, " (%" PRId64 " KiB)",
+                                   DIV_ROUND_UP(s->bytes, KiB));
+        }
+    }
+
+    return line ? g_string_free(line, false) : NULL;
+}
+
+/* In the main loop, whichever thread a slow request ended in. */
+static void block_acct_tell_slow(void *opaque)
+{
+    BlockAcctStats *stats = opaque;
+    g_autofree char *line = block_acct_take_slow(stats);
+
+    if (line) {
+        info_report("%s", line);
+        timer_mod(&stats->slow_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + BLOCK_ACCT_TELL_NS);
+        return;
+    }
+
+    /* A request that ended since then finds the timer armed. */
+    WITH_QEMU_LOCK_GUARD(&stats->lock) {
+        for (int i = 0; i < BLOCK_MAX_IOTYPE; i++) {
+            if (stats->slow[i].nr) {
+                timer_mod(&stats->slow_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+                return;
+            }
+        }
+        stats->slow_timer_armed = false;
+    }
+}
+
+static void block_acct_note_slow(BlockAcctStats *stats,
+                                 const BlockAcctCookie *cookie,
+                                 int64_t latency_ns)
+{
+    BlockAcctSlow *s = &stats->slow[cookie->type];
+
+    if (cookie->type != BLOCK_ACCT_READ && cookie->type != BLOCK_ACCT_WRITE &&
+        cookie->type != BLOCK_ACCT_FLUSH) {
+        return;
+    }
+
+    s->nr++;
+    if (latency_ns > s->longest_ns) {
+        s->longest_ns = latency_ns;
+        s->bytes = cookie->bytes;
+    }
+
+    if (!stats->slow_timer_armed) {
+        stats->slow_timer_armed = true;
+        timer_mod(&stats->slow_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    }
+}
+
+void block_acct_init(BlockAcctStats *stats, BlockBackend *blk)
 {
     qemu_mutex_init(&stats->lock);
+    stats->blk = blk;
+    timer_init_ns(&stats->slow_timer, QEMU_CLOCK_REALTIME,
+                  block_acct_tell_slow, stats);
     if (qtest_enabled()) {
         clock_type = QEMU_CLOCK_VIRTUAL;
     }
@@ -80,6 +192,7 @@ bool block_acct_setup(BlockAcctStats *stats, enum OnOffAuto account_invalid,
 void block_acct_cleanup(BlockAcctStats *stats)
 {
     BlockAcctTimedStats *s, *next;
+    timer_del(&stats->slow_timer);
     block_latency_histograms_clear(stats);
 
     QSLIST_FOREACH_SAFE(s, &stats->intervals, entries, next) {
@@ -258,6 +371,10 @@ static void block_account_one_io(BlockAcctStats *stats, BlockAcctCookie *cookie,
 
         block_latency_histogram_account(&stats->latency_histogram[cookie->type],
                                         latency_ns);
+
+        if (unlikely(latency_ns >= BLOCK_ACCT_SLOW_NS)) {
+            block_acct_note_slow(stats, cookie, latency_ns);
+        }
 
         if (!failed || stats->account_failed) {
             stats->total_time_ns[cookie->type] += latency_ns;
