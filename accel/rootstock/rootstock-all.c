@@ -2223,8 +2223,9 @@ static void take_kernels_code(void)
     uint64_t code = rs->low_used - monitor_heap_end(rs->low_used);
     int64_t begin = g_get_monotonic_time();
 
-    if (!from_end || code < 8 * from_end ||
-        free_blocks() < KERNEL_FIRST + BLOCKS_LEFT) {
+    /* Anybody can write a monitor's file: they stay within its memory. */
+    if (from_end < KERNEL_FIRST * 2 * MiB || from_end % (2 * MiB) ||
+        code < 8 * from_end || free_blocks() < KERNEL_FIRST + BLOCKS_LEFT) {
         return;
     }
     rs->kernels_from = (rs->low_used - from_end) / (2 * MiB);
