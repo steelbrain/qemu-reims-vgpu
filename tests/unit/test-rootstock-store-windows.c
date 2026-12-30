@@ -270,21 +270,49 @@ static void test_one_waits_when_the_cache_has_gone(void)
     g_assert_cmpuint(waited, <=, 1);
 }
 
-/* Another program has a vCPU's CPU now and then, and the disk isn't slow. */
-static void test_a_busy_host_is_no_slow_disk(void)
+/*
+ * Another program has a vCPU's CPU now and then, and the disk isn't slow. True:
+ * so it was. False: this host was busy by itself, and that can be too often.
+ */
+static bool try_a_busy_host(void)
 {
+    bool held;
+
     set_disk(0, 1000);
     fetch_some(40);
+    /* It can have been so by now. */
+    held = store.slow;
     for (unsigned int i = 0; i < 200; i++) {
-        if (i % 40 == 39) {
+        const bool ours = i % 40 == 39;
+        int64_t took = -g_get_monotonic_time();
+        bool there;
+
+        if (ours) {
             /* This one takes 5 ms. */
             disk.seek = 5000;
             disk.cached[(i % 20 * 37 % 200 * MiB + 128 * KiB) / (64 * KiB)] =
                 false;
         }
-        g_assert_true(is_there(i % 20));
+        there = is_there(i % 20);
         disk.seek = 0;
+        took += g_get_monotonic_time();
+        held |= took >= (ours ? ASK_LONG : ASK_SLOW);
+        if (!there) {
+            g_assert_true(held);
+            return false;
+        }
     }
+    return true;
+}
+
+static void test_a_busy_host_is_no_slow_disk(void)
+{
+    for (unsigned int i = 0; i < 20; i++) {
+        if (try_a_busy_host()) {
+            return;
+        }
+    }
+    g_test_skip("this host is too busy for it");
 }
 
 static void *read_as_the_guest(void *opaque)
