@@ -12,7 +12,8 @@ a vCPU's. On a host set to look for one at any write, large pages are
 forbidden for what isn't taken yet.
 
 What is taken at the start is to be the end of the monitor's heap, also where
-QEMU gets a limit on its memory only then.
+QEMU gets a limit on its memory only then, and before that the kernel's code, 96
+MiB before the end of the monitor's memory as start.S says.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
@@ -29,15 +30,18 @@ MINCORE = 0                     # as a line of pages.c: 1 if all is there
 DONTFORK, HUGEPAGE, NOHUGEPAGE, POPULATE_WRITE, COLLAPSE = 10, 14, 15, 23, 25
 BLOCK = 2 << 20
 LOW = 0xfe000000                # all of the monitor's memory
+KERNELS = 24                    # blocks for the kernel's code
+LEFT = 64                       # and as many have to be free beside them
 
 
-def asked(preload, command, taken=None, defrag=None, limit=None):
+def asked(preload, command, taken=None, defrag=None, limit=None, pieces=None):
     """What QEMU asked for the monitor's memory until all tests had passed:
     (advice, from, size, answer). From: of that memory. And all that it said"""
     env = {**os.environ, "LD_PRELOAD": preload}
     env.update({"TAKEN": str(taken)} if taken is not None else {})
     env.update({"DEFRAG": defrag} if defrag else {})
     env.update({"LIMIT": limit} if limit else {})
+    env.update({"BUDDYINFO_FIRST": pieces} if pieces else {})
     qemu = subprocess.Popen(
         command + ["-monitor", "none"], env=env, stdin=subprocess.DEVNULL,
         stderr=subprocess.PIPE, text=True, preexec_fn=child.goes_with_us)
@@ -96,16 +100,35 @@ def main():
     assert any(a[::2] == (NOHUGEPAGE, LOW) for a in asks), asks
     print("large pages: forbidden for the rest where any write looks for one")
 
-    for limit in "max", 5 << 30:
+    enough = KERNELS + LEFT
+    for limit, pieces in ("max", None), (5 << 30, None), ("max", enough), \
+                         ("max", enough - 1):
         with open(f"{folder}/limit", "w") as f:
             f.write(f"{limit}\n")
-        asks, said = asked(preload, command, 3, limit=f"{folder}/limit")
+        with open(f"{folder}/pieces", "w") as f:
+            f.write(f"Node 0, zone   Normal{'   9' * 9}   {pieces}   0\n")
+        before = free_blocks()
+        asks, said = asked(preload, command, KERNELS + 3,
+                           limit=f"{folder}/limit",
+                           pieces=f"{folder}/pieces" if pieces else None)
         size = int(re.search(r"the monitor may use (\d+) MiB", said)[1])
         end = -(-((size // 2 + 16) << 20) // BLOCK) * BLOCK
-        taken = [a[1] for a in asks if a[::2] == (HUGEPAGE, BLOCK)][:3]
+        taken = [a[1] for a in asks if a[::2] == (HUGEPAGE, BLOCK)]
+        code = [(size - 96 << 20) + BLOCK * i for i in range(KERNELS)]
+        kernels = [at for at in taken if at in code]
+        # Only out of what is free, and where the code has eight times 96 MiB.
+        assert kernels == taken[:len(kernels)] == code[:len(kernels)], taken
+        fits = ((size << 20) - end >= 8 * 96 << 20 and
+                (pieces or enough) >= enough)
+        if not fits or min(before, free_blocks()) >= 1024:
+            assert len(kernels) == (KERNELS if fits else 0), (size, taken)
+        taken = taken[len(kernels):][:3]
         # A host that has none is asked for one, and for no more.
         ends = [end - BLOCK * i for i in (1, 2, 3)]
         assert taken and taken == ends[:len(taken)], (size, taken)
+        print(f"large pages: {len(kernels)} blocks for the kernel's code, of a "
+              f"monitor with {size} MiB, where the host has "
+              f"{pieces or 'its own'} free")
     print("large pages: at the end of the monitor's heap whatever the limit is "
           "later")
 

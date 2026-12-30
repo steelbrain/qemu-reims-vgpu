@@ -223,7 +223,8 @@ struct RootstockState {
     unsigned int held, held_told;
     int64_t held_sum, held_longest;     /* nanoseconds */
     unsigned int taken_from, taken; /* blocks of `low`: take_heap() */
-    int64_t took_heap;          /* microseconds */
+    unsigned int kernels_from, kernels; /* and take_kernels_code() */
+    int64_t took_first;         /* microseconds, for both */
     unsigned int ahead_blocks;  /* and those of large_pages() */
     bool told_small;
 
@@ -2188,16 +2189,13 @@ static bool take_block(unsigned int i)
  */
 #define HEAP_FIRST (512 * MiB)
 
-static void take_heap(uint64_t guest)
+static void take_heap(void)
 {
     enum { PATIENCE = 300000 };                         /* microseconds */
     unsigned int end = monitor_heap_end(rs->low_used) / (2 * MiB);
     unsigned int n = MIN(end - AT_HEAP / (2 * MiB), HEAP_FIRST / (2 * MiB));
     int64_t begin = g_get_monotonic_time();
 
-    if (!guest) {
-        return;                 /* nor is there a machine */
-    }
     while (rs->taken < n && g_get_monotonic_time() - begin < PATIENCE) {
         if (!take_block(end - rs->taken - 1)) {
             break;
@@ -2205,7 +2203,36 @@ static void take_heap(uint64_t guest)
         rs->taken++;
         rs->taken_from = end - rs->taken;
     }
-    rs->took_heap = g_get_monotonic_time() - begin;
+}
+
+/*
+ * And where the monitor will have the translated code of the guest's kernel, as
+ * its image says. No other code runs as much. In turns within one start of
+ * macOS this code took 9 % fewer cycles in large pages than in small ones, 2 %
+ * of the cycles of all translated code.
+ *
+ * It is to cost a start nothing: only out of what is free in such pieces.
+ */
+#define KERNEL_FIRST 24                                 /* blocks */
+
+static void take_kernels_code(void)
+{
+    enum { PATIENCE = 50000 };                          /* microseconds */
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    uint64_t from_end = (image->own_cpus >> MONITOR_KERNELS_CODE) * MiB;
+    uint64_t code = rs->low_used - monitor_heap_end(rs->low_used);
+    int64_t begin = g_get_monotonic_time();
+
+    if (!from_end || code < 8 * from_end ||
+        free_blocks() < KERNEL_FIRST + BLOCKS_LEFT) {
+        return;
+    }
+    rs->kernels_from = (rs->low_used - from_end) / (2 * MiB);
+    while (rs->kernels < KERNEL_FIRST &&
+           g_get_monotonic_time() - begin < PATIENCE &&
+           take_block(rs->kernels_from + rs->kernels)) {
+        rs->kernels++;
+    }
 }
 
 /* What the monitor has done with the block @i since it was in @state */
@@ -2265,6 +2292,7 @@ static void *large_pages(void *opaque)
     int64_t none = 0;
 
     memset(state + rs->taken_from, BLOCK_TAKEN, rs->taken);
+    memset(state + rs->kernels_from, BLOCK_TAKEN, rs->kernels);
     for (;;) {
         bool few = free_blocks() < BLOCKS_LEFT;
         int64_t now = g_get_monotonic_time() / 1000;
@@ -2330,7 +2358,8 @@ static void tell_large_pages(void)
 {
     info_report("rootstock: large pages: %u blocks of 2 MiB taken at the start"
                 " and %u ahead of the monitor, and the host had too few %u"
-                " times", rs->taken, qatomic_read(&rs->ahead_blocks),
+                " times", rs->taken + rs->kernels,
+                qatomic_read(&rs->ahead_blocks),
                 qatomic_read(&rs->no_large_page));
 }
 
@@ -5094,13 +5123,18 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
      * limit on our memory may be another by the time that the machine starts.
      */
     rs->low_used = monitor_memory(ms->ram_size);
-    take_heap(ms->ram_size);
-    if (ms->ram_size) {
+    if (ms->ram_size) {         /* else there is no machine */
+        int64_t begin = g_get_monotonic_time();
+
+        take_kernels_code();
+        take_heap();
+        rs->took_first = g_get_monotonic_time() - begin;
         info_report("rootstock: the monitor may use %" PRIu64 " MiB: the host"
                     " has %" PRIu64 " MiB, the guest %" PRIu64 " MiB of them."
                     " It has %u MiB from the start, after %" PRId64 " ms",
                     rs->low_used / MiB, host_memory() / MiB,
-                    ms->ram_size / MiB, rs->taken * 2, rs->took_heap / 1000);
+                    ms->ram_size / MiB, (rs->taken + rs->kernels) * 2,
+                    rs->took_first / 1000);
     }
     qemu_thread_create(&thread, "rootstock-pages", large_pages, NULL,
                        QEMU_THREAD_DETACHED);

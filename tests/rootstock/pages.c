@@ -4,6 +4,8 @@
  * TAKEN: how many large pages the host finds before it has none left. Whoever
  * advises 2 MiB to be in one and asks mincore() then sees one small page there.
  * DEFRAG: what /sys/kernel/mm/transparent_hugepage/defrag says.
+ * BUDDYINFO_FIRST: what /proc/buddyinfo says to the first thread, which begins
+ * before the guest has its memory.
  * LIMIT: what each memory.max says once the first large page was asked for, as
  * where somebody sets a limit for a program that runs already.
  *
@@ -91,9 +93,13 @@ static int opened(const char *name, const char *path, int flags, mode_t mode)
 {
     int (*real)(const char *, int, ...) = next(name);
     const char *defrag = getenv("DEFRAG"), *limit = getenv("LIMIT");
+    const char *buddy = getenv("BUDDYINFO_FIRST");
 
     if (defrag && strstr(path, "transparent_hugepage/defrag")) {
         path = defrag;
+    } else if (buddy && gettid() == getpid() &&
+               !strcmp(path, "/proc/buddyinfo")) {
+        path = buddy;
     } else if (limit && asked && strstr(path, "/memory.max")) {
         path = limit;
     }

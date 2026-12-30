@@ -6,8 +6,9 @@ _start: jmp     1f
         .org    8
         .quad   0x00726f74696e6f6d
         .long   8
-        /* It has a use for a vCPU of its own. */
-        .long   1 + 0x100 * FINDS_KVM + 0x200 * LOOKS + 0x400 * NUMBERS + 0x1000 * NAMES
+        /* It has a use for a vCPU of its own, and the kernel's code 96 MiB
+           before the end of its memory. */
+        .long   1 + 0x100 * FINDS_KVM + 0x200 * LOOKS + 0x400 * NUMBERS + 0x1000 * NAMES + 96 * 0x10000
         .quad   image_memory
 1:      cli
         lea     stacks(%rip), %rax

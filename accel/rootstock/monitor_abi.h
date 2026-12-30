@@ -30,6 +30,11 @@
 /* In cpu_numbers of the boot: CPU n is n % 16 in affinity 0 and n / 16 in affinity 1, or n in affinity 0. */
 #define MONITOR_CPUS_BY_16 0
 #define MONITOR_CPUS_IN_A_ROW 1
+/*
+ * There as well, from this bit on: how many MiB before the end of the boot's cache the kernel's translated code begins, rounded down to
+ * 2 MiB, if the cache is eight times as long. 0 in a monitor from before that.
+ */
+#define MONITOR_KERNELS_CODE 16
 
 typedef struct MonitorImageHeader {
     uint8_t jump[8];
