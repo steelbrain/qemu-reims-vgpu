@@ -32,8 +32,11 @@
 #define SEEN TiB
 /* Reads that are under way or that the monitor has not taken yet */
 #define FETCHES 128
-/* So long what was read is kept for the monitor's next call. In ms */
-#define FETCH_KEEPS 1000
+/*
+ * So long what was read is kept for the monitor, if nothing else needs the
+ * place. In ms. A machine at rest may take a second and more to call for it.
+ */
+#define FETCH_KEEPS 60000
 #define AHEADS (64 * KiB)       /* asks to read ahead that can wait */
 /* One read ahead. A slow disk takes as long for a small one. */
 #define AHEAD_PIECE MiB
@@ -65,7 +68,7 @@ typedef struct Fetch {
     FetchState state;
     bool stale;                 /* the file has changed there since */
     uint64_t at, len;
-    int64_t when;
+    int64_t when;               /* it was asked for, or taken last; ms */
     DWORD err;                  /* Windows did not begin it */
     uint8_t *buffer;
 } Fetch;
@@ -403,11 +406,20 @@ static Fetch *find_fetch(uint64_t at, uint64_t len)
     return NULL;
 }
 
-/* Under fetch_lock: a free place, or NULL. Nobody comes for what is old. */
+/* What one call of the monitor's has taken of the fetches, by their numbers */
+typedef struct Taken {
+    DECLARE_BITMAP(of, FETCHES);
+    int64_t last;               /* when; 0: none */
+} Taken;
+
+/*
+ * Under fetch_lock: a free place, or NULL. Nobody comes for what is old, and
+ * what was used longest ago gives its place to another.
+ */
 static Fetch *free_fetch(void)
 {
     int64_t now = g_get_monotonic_time() / 1000;
-    Fetch *place = NULL;
+    Fetch *place = NULL, *oldest = NULL;
 
     for (unsigned int i = 0; i < FETCHES; i++) {
         Fetch *f = &store.fetches[i];
@@ -417,15 +429,20 @@ static Fetch *free_fetch(void)
         }
         if (f->state == FETCH_NONE) {
             place = f;
+        } else if (fetch_is_over(f) && (!oldest || f->when < oldest->when)) {
+            oldest = f;
         }
+    }
+    if (!place && oldest) {
+        drop_fetch(oldest);
+        place = oldest;
     }
     return place;
 }
 
-/* Under fetch_lock: takes what @f has read. As read_one() */
-static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
+/* Under fetch_lock: copies what @f has read. As read_one() */
+static uint32_t take_fetch(Fetch *f, const MonitorItem *item, Taken *taken)
 {
-    g_autofree uint8_t *buffer = NULL;
     DWORD n = 0, err = 0;
 
     if (!fetch_is_over(f)) {
@@ -440,11 +457,8 @@ static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
         drop_fetch(f);
         return 3;
     }
-    if (!err && n == f->len) {
-        buffer = g_steal_pointer(&f->buffer);
-    }
-    drop_fetch(f);
-    if (!buffer) {
+    if (err || n != f->len) {
+        drop_fetch(f);
         if (!qatomic_xchg(&store.unread, true)) {
             warn_report("rootstock: the translation file '%s' could not be "
                         "read: error %lu. What is missing is translated again",
@@ -453,8 +467,32 @@ static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
         return 2;
     }
     mark(item->to, item->len);
-    memcpy(store.memory.low + item->at, buffer, item->len);
+    memcpy(store.memory.low + item->at, f->buffer, item->len);
+    f->when = taken->last = g_get_monotonic_time() / 1000;
+    set_bit(f - store.fetches, taken->of);
     return 1;
+}
+
+/*
+ * Behind a call that brought all it was for: the monitor calls for all that
+ * belongs together at once, and uses none of it before one call has brought all.
+ * So what this one took is used up now, and had to be kept until now.
+ */
+static void drop_taken(const Taken *taken)
+{
+    if (!taken->last) {
+        return;
+    }
+    QEMU_LOCK_GUARD(&store.fetch_lock);
+    for (unsigned long i = find_first_bit(taken->of, FETCHES); i < FETCHES;
+         i = find_next_bit(taken->of, FETCHES, i + 1)) {
+        Fetch *f = &store.fetches[i];
+
+        /* Not what was read there since */
+        if (fetch_is_over(f) && f->when <= taken->last) {
+            drop_fetch(f);
+        }
+    }
 }
 
 /*
@@ -522,7 +560,7 @@ static void tell_fetches(void)
 }
 
 /* 1: it is there. 2: it never will be. 3: the monitor may ask again. */
-static uint32_t read_one(const MonitorItem *item)
+static uint32_t read_one(const MonitorItem *item, Taken *taken)
 {
     Fetch *f;
     int64_t took;
@@ -542,7 +580,7 @@ static uint32_t read_one(const MonitorItem *item)
     WITH_QEMU_LOCK_GUARD(&store.fetch_lock) {
         f = find_fetch(item->to, item->len);
         if (f) {
-            return take_fetch(f, item);
+            return take_fetch(f, item, taken);
         }
         f = free_fetch();
         if (!f) {
@@ -575,7 +613,7 @@ static uint32_t read_one(const MonitorItem *item)
         }
         store.last_slow = store.asks;
     }
-    is = take_fetch(f, item);
+    is = take_fetch(f, item, taken);
     qemu_mutex_unlock(&store.fetch_lock);
     return is;
 }
@@ -585,6 +623,8 @@ void store_reads(uint32_t place, uint32_t count)
     uint64_t at = qatomic_load_acquire(&store.memory.shared->reads_at);
     const MonitorItem all = { .at = at, .len = MONITOR_ITEMS * sizeof(all) };
     MonitorItem *items, used;
+    Taken taken = { };
+    bool late = false;
 
     if (!store.size || at % 8 || !monitors_own(&all)) {
         store_broken("place of reads", at);
@@ -607,13 +647,19 @@ void store_reads(uint32_t place, uint32_t count)
     items = (MonitorItem *)(store.memory.low + at) + place;
     for (uint32_t i = 0; i < count; i++) {
         const MonitorItem item = items[i];
+        uint32_t is;
 
         if (item.what != MONITOR_DO_READ) {
             store_broken("read that it calls for", item.what);
             return;
         }
+        is = read_one(&item, &taken);
+        late |= is == 3;
         /* The place is the monitor's again as soon as `done` says so. */
-        qatomic_store_release(&items[i].done, read_one(&item));
+        qatomic_store_release(&items[i].done, is);
+    }
+    if (!late) {
+        drop_taken(&taken);
     }
 }
 

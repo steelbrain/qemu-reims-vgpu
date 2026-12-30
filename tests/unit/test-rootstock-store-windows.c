@@ -163,15 +163,19 @@ static int64_t fetch_some(unsigned int n)
 }
 
 /* Asks once: whether it was there at once */
-static bool is_there(unsigned int i)
+static bool is_at_once(uint64_t at)
 {
     MonitorItem *item = (MonitorItem *)(memory + READS_AT);
 
-    *item = (MonitorItem) { .what = MONITOR_DO_READ, .at = TO,
-                            .to = i * 37 % 200 * MiB + 128 * KiB,
+    *item = (MonitorItem) { .what = MONITOR_DO_READ, .at = TO, .to = at,
                             .len = PIECE };
     store_reads(0, 1);
     return item->done == 1;
+}
+
+static bool is_there(unsigned int i)
+{
+    return is_at_once(i * 37 % 200 * MiB + 128 * KiB);
 }
 
 static void test_no_vcpu_waits_for_a_slow_disk(void)
@@ -188,6 +192,67 @@ static void test_no_vcpu_waits_for_a_slow_disk(void)
     for (unsigned int i = 0; i < 20; i++) {
         g_assert_true(is_there(i));
     }
+}
+
+/* Asks once for two pieces: bit 0 and 1 say which was there at once. */
+static unsigned int are_there(uint64_t a, uint64_t b)
+{
+    MonitorItem *items = (MonitorItem *)(memory + READS_AT);
+
+    items[0] = (MonitorItem) { .what = MONITOR_DO_READ, .at = TO, .to = a,
+                               .len = PIECE };
+    items[1] = (MonitorItem) { .what = MONITOR_DO_READ, .at = TO + PIECE,
+                               .to = b, .len = PIECE };
+    store_reads(0, 2);
+    return (items[0].done == 1) | (items[1].done == 1) << 1;
+}
+
+/* While the disk is slow, threads read all. */
+static void stay_slow(void)
+{
+    QEMU_LOCK_GUARD(&store.fetch_lock);
+    store.slow = true;
+    store.quick = 0;
+}
+
+/*
+ * What the monitor wants can lie in two parts, and it uses neither without the
+ * other. If each were gone once it was taken, a call would have the one and
+ * the next the other, for ever.
+ */
+static void test_two_parts_come_by_one_call(void)
+{
+    const uint64_t a = 210 * MiB, b = 211 * MiB;
+    unsigned int calls = 1;
+
+    set_disk(0, 1000);
+    stay_slow();
+    g_assert_false(is_at_once(a));
+    g_usleep(100000);
+    while (are_there(a, b) != 3) {
+        g_assert_cmpuint(calls++, <, 20);
+        g_usleep(50000);
+        stay_slow();
+    }
+    g_test_message("both came by call %u", calls);
+}
+
+/* It takes longer than a second, and others are wanted meanwhile. */
+static void test_a_slow_read_is_not_lost(void)
+{
+    const uint64_t a = 220 * MiB;
+    unsigned int handed;
+
+    set_disk(1500000, 1000);
+    stay_slow();
+    g_assert_false(is_at_once(a));
+    g_usleep(2500000);
+    set_disk(0, 1000);
+    stay_slow();
+    is_at_once(a + MiB);
+    handed = store.handed;
+    g_assert_true(is_at_once(a));
+    g_assert_cmpuint(store.handed, ==, handed);
 }
 
 /* Windows has given the memory to something else: nobody can know. */
@@ -266,6 +331,8 @@ int main(int argc, char **argv)
     g_test_add_func("/rootstock-store/busy", test_a_busy_host_is_no_slow_disk);
     g_test_add_func("/rootstock-store/gone",
                     test_one_waits_when_the_cache_has_gone);
+    g_test_add_func("/rootstock-store/parts", test_two_parts_come_by_one_call);
+    g_test_add_func("/rootstock-store/late", test_a_slow_read_is_not_lost);
     g_test_add_func("/rootstock-store/ahead", test_a_slow_disk_is_the_guests);
     return g_test_run();
 }
