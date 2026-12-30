@@ -173,7 +173,7 @@ struct USBHostDevice {
 
     /*
      * Its transfers, of every kind, that usb_host_submit took and whose
-     * callback has not run: 0 while it is closed
+     * callback has not run: 0 while it is closed (USBHostLeftover)
      */
     unsigned int                     inflight;
 
@@ -292,6 +292,22 @@ struct USBHostIsoRing {
 
 static QTAILQ_HEAD(, USBHostDevice) hostdevs =
     QTAILQ_HEAD_INITIALIZER(hostdevs);
+
+/*
+ * The handle of a device that QEMU has let go of while libusb still had
+ * transfers of it: it is closed once the last of them has completed.
+ */
+typedef struct USBHostLeftover USBHostLeftover;
+struct USBHostLeftover {
+    libusb_device_handle             *dh;
+    libusb_device                    *dev;
+    int                              hostfd;
+    unsigned int                     inflight;
+    QTAILQ_ENTRY(USBHostLeftover)    next;
+};
+
+static QTAILQ_HEAD(, USBHostLeftover) leftovers =
+    QTAILQ_HEAD_INITIALIZER(leftovers);
 
 static void usb_host_auto_check(void *unused);
 static void usb_host_release_interfaces(USBHostDevice *s);
@@ -689,20 +705,99 @@ static void usb_host_req_complete_ctrl(struct libusb_transfer *xfer);
 static void usb_host_req_complete_data(struct libusb_transfer *xfer);
 static void usb_host_req_complete_iso(struct libusb_transfer *xfer);
 
+static void usb_host_leftover_close(void *opaque)
+{
+    USBHostLeftover *l = opaque;
+
+    QTAILQ_REMOVE(&leftovers, l, next);
+    libusb_close(l->dh);
+    if (l->hostfd != -1) {
+        close(l->hostfd);
+    }
+    g_free(l);
+}
+
 /*
- * The callback of every transfer: done, failed, canceled, or never sent
- * (usb_host_xfer_unsent). An isochronous one whose ring is gone knows no
- * device any more, so it is found by its handle.
+ * Close the handle of s, or leave that to the callback of the last transfer
+ * that libusb still has of it.
+ *
+ * libusb_close forgets the transfers in flight. One that a thread of libusb's
+ * has already seen done, as on Windows and on a Mac, is still completed at the
+ * next look at its events, and libusb writes to address 0 as it forgets it a
+ * second time. So this is the one way QEMU closes a device.
  */
-static void LIBUSB_CALL usb_host_xfer_complete(struct libusb_transfer *xfer)
+static void usb_host_close_handle(USBHostDevice *s)
+{
+    USBHostLeftover *l = g_new0(USBHostLeftover, 1);
+
+    l->dh = s->dh;
+    l->dev = s->dev;
+    l->hostfd = s->hostfd;
+    l->inflight = s->inflight;
+    s->dh = NULL;
+    s->dev = NULL;
+    s->hostfd = -1;
+    s->inflight = 0;
+
+    QTAILQ_INSERT_TAIL(&leftovers, l, next);
+    if (l->inflight) {
+        trace_usb_host_close_waits(s->bus_num, s->addr, l->inflight);
+    } else {
+        usb_host_leftover_close(l);
+    }
+}
+
+/* Whether a device that QEMU has let go of is still open */
+static bool usb_host_is_leftover(libusb_device *dev)
+{
+    USBHostLeftover *l;
+
+    QTAILQ_FOREACH(l, &leftovers, next) {
+        if (l->dev == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Count a transfer out of those that libusb has of its device */
+static void usb_host_xfer_out(struct libusb_transfer *xfer)
 {
     USBHostDevice *s;
+    USBHostLeftover *l;
 
     QTAILQ_FOREACH(s, &hostdevs, next) {
         if (s->dh == xfer->dev_handle) {
             assert(s->inflight > 0);
             s->inflight--;
+            return;
         }
+    }
+    QTAILQ_FOREACH(l, &leftovers, next) {
+        if (l->dh == xfer->dev_handle) {
+            assert(l->inflight > 0);
+            if (--l->inflight == 0) {
+                /* not from a callback: libusb goes on with the handle */
+                aio_bh_schedule_oneshot(qemu_get_aio_context(),
+                                        usb_host_leftover_close, l);
+            }
+            return;
+        }
+    }
+}
+
+/*
+ * The callback of every transfer: done, failed, canceled, or never sent
+ * (usb_host_xfer_unsent). One that its request or its ring did not wait for
+ * has no user_data any more, and knows no device: it is found by its handle.
+ */
+static void LIBUSB_CALL usb_host_xfer_complete(struct libusb_transfer *xfer)
+{
+    usb_host_xfer_out(xfer);
+    if (!xfer->user_data) {
+        g_free(xfer->buffer);
+        libusb_free_transfer(xfer);
+        return;
     }
     switch (xfer->type) {
     case LIBUSB_TRANSFER_TYPE_CONTROL:
@@ -720,7 +815,7 @@ static void LIBUSB_CALL usb_host_xfer_complete(struct libusb_transfer *xfer)
 /*
  * usb_host_submit_now, or its place in the deferred queue: the one way a
  * transfer goes to the device. Where this returns 0, the transfer's callback
- * runs once, and counts it out, unless the device is closed before.
+ * runs once, and counts it out.
  */
 static int usb_host_submit(USBHostDevice *s, struct libusb_transfer *xfer)
 {
@@ -1035,13 +1130,6 @@ static void usb_host_req_complete_iso(struct libusb_transfer *transfer)
 {
     USBHostIsoXfer *xfer = transfer->user_data;
 
-    if (!xfer) {
-        /* USBHostIsoXfer released while inflight */
-        g_free(transfer->buffer);
-        libusb_free_transfer(transfer);
-        return;
-    }
-
     QTAILQ_REMOVE(&xfer->ring->inflight, xfer, next);
     if (QTAILQ_EMPTY(&xfer->ring->inflight)) {
         USBHostDevice *s = xfer->ring->host;
@@ -1146,7 +1234,7 @@ static void usb_host_iso_reset_xfer(USBHostIsoXfer *xfer)
 static void usb_host_iso_free_xfer(USBHostIsoXfer *xfer, bool inflight)
 {
     if (inflight) {
-        xfer->xfer->user_data = NULL;
+        xfer->xfer->user_data = NULL; /* usb_host_xfer_complete frees it */
     } else {
         g_free(xfer->xfer->buffer);
         libusb_free_transfer(xfer->xfer);
@@ -1560,7 +1648,7 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
     if (s->bh_postld_pending) {
         return -1;
     }
-    if (s->dh != NULL) {
+    if (s->dh != NULL || (dev && usb_host_is_leftover(dev))) {
         goto fail;
     }
 
@@ -1679,24 +1767,37 @@ fail:
             libusb_reset_device(s->dh);
         }
         usb_host_attach_kernel(s);
-        libusb_close(s->dh);
-        s->dh = NULL;
-        s->dev = NULL;
+        usb_host_close_handle(s);
     }
     return -1;
 }
 
+/*
+ * Cancel all that libusb has of the device's transfers, and wait for them to
+ * complete, for a quarter of a second at most: usb_host_close_handle leaves the
+ * handle open for those that have not by then. The device is closing, so no
+ * other starts.
+ */
 static void usb_host_abort_xfers(USBHostDevice *s)
 {
+    int64_t end = g_get_monotonic_time() + G_USEC_PER_SEC / 4;
     USBHostDevice *other;
     USBHostRequest *r, *rtmp;
-    int limit = 100;
+    USBHostIsoRing *ring;
+    USBHostIsoXfer *xfer;
 
+    assert(s->closing && !s->deferring);
+    QTAILQ_FOREACH(ring, &s->isorings, next) {
+        QTAILQ_FOREACH(xfer, &ring->inflight, next) {
+            usb_host_cancel(s, xfer->xfer);
+        }
+    }
+    usb_host_iso_free_all(s);
     QTAILQ_FOREACH_SAFE(r, &s->requests, next, rtmp) {
         usb_host_req_abort(r);
     }
 
-    if (QTAILQ_FIRST(&s->requests) != NULL) {
+    if (s->inflight) {
         /*
          * libusb reaps every device's completed URBs below: no other
          * device's call may still run, or anything wait for it.
@@ -1706,24 +1807,17 @@ static void usb_host_abort_xfers(USBHostDevice *s)
         }
     }
 
-    while (QTAILQ_FIRST(&s->requests) != NULL) {
-        struct timeval tv;
-        memset(&tv, 0, sizeof(tv));
-        tv.tv_usec = 2500;
+    while (s->inflight && g_get_monotonic_time() < end) {
+        struct timeval tv = { .tv_usec = 2500 };
+
         libusb_handle_events_timeout(ctx, &tv);
-        if (--limit == 0) {
-            /*
-             * Don't wait forever for libusb calling the complete
-             * callback (which will unlink and free the request).
-             *
-             * Leaking memory here, to make sure libusb will not
-             * access memory which we have released already.
-             */
-            QTAILQ_FOREACH_SAFE(r, &s->requests, next, rtmp) {
-                QTAILQ_REMOVE(&s->requests, r, next);
-            }
-            return;
-        }
+    }
+
+    /* s can be gone before what is left completes: it frees itself then */
+    QTAILQ_FOREACH_SAFE(r, &s->requests, next, rtmp) {
+        QTAILQ_REMOVE(&s->requests, r, next);
+        r->xfer->user_data = NULL;
+        g_free(r);
     }
 }
 
@@ -1750,13 +1844,17 @@ static bool usb_host_lost(USBHostDevice *s)
     return false;
 }
 
-static int usb_host_close(USBHostDevice *s)
+/*
+ * Close the device, if s has one, without a look at what the host has now. s
+ * is in hostdevs until this returns, for its transfers' callbacks.
+ */
+static bool usb_host_let_go(USBHostDevice *s)
 {
     USBDevice *udev = USB_DEVICE(s);
     bool lost;
 
     if (s->dh == NULL) {
-        return -1;
+        return false;
     }
 
     trace_usb_host_close(s->bus_num, s->addr);
@@ -1764,7 +1862,6 @@ static int usb_host_close(USBHostDevice *s)
     s->closing = true;
     usb_host_calls_wait(s);
     usb_host_abort_xfers(s);
-    usb_host_iso_free_all(s);
 
     if (udev->attached) {
         usb_device_detach(udev);
@@ -1781,22 +1878,19 @@ static int usb_host_close(USBHostDevice *s)
         libusb_reset_device(s->dh);
     }
     usb_host_attach_kernel(s);
-    libusb_close(s->dh);
-    s->inflight = 0; /* libusb runs no callback of a closed device's */
-    s->dh = NULL;
-    s->dev = NULL;
-
-    if (s->hostfd != -1) {
-        close(s->hostfd);
-        s->hostfd = -1;
-    }
+    usb_host_close_handle(s);
     s->closing = false;
     if (s->left == USB_HOST_LEFT_NO) {
         s->left = USB_HOST_LEFT_BEFORE;
     }
+    return true;
+}
 
-    usb_host_auto_check(NULL);
-    return 0;
+static void usb_host_close(USBHostDevice *s)
+{
+    if (usb_host_let_go(s)) {
+        usb_host_auto_check(NULL);
+    }
 }
 
 static void usb_host_nodev_bh(void *opaque)
@@ -1890,7 +1984,7 @@ static void usb_host_exit_notifier(struct Notifier *n, void *data)
             libusb_reset_device(s->dh);
         }
         usb_host_attach_kernel(s);
-        libusb_close(s->dh);
+        usb_host_close_handle(s);
     }
 }
 
@@ -2089,14 +2183,18 @@ static void usb_host_instance_init(Object *obj)
 static void usb_host_unrealize(USBDevice *udev)
 {
     USBHostDevice *s = USB_HOST_DEVICE(udev);
+    bool had;
 
     qemu_remove_exit_notifier(&s->exit);
     notifier_remove(&s->wake);
     timer_free(s->back_timer);
+    had = usb_host_let_go(s);
     QTAILQ_REMOVE(&hostdevs, s, next);
-    usb_host_close(s);
+    if (had) {
+        usb_host_auto_check(NULL); /* another may want the device */
+    }
     /*
-     * Delete bottom halves after usb_host_close().  During close,
+     * Delete bottom halves after usb_host_let_go().  During it,
      * libusb callbacks (usb_host_req_complete_ctrl/data) can call
      * usb_host_nodev() which lazily creates bh_nodev.  If we
      * deleted them before close, a newly created BH would leak and
@@ -2633,7 +2731,7 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
                             p->pid == USB_TOKEN_IN,
                             p->ep->nr, p->iov.size);
 
-    if (s->dh == NULL) {
+    if (s->dh == NULL || s->closing) {
         p->status = USB_RET_NODEV;
         trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
         return;
@@ -2999,7 +3097,7 @@ static bool usb_host_is_open(libusb_device *dev)
             return true;
         }
     }
-    return false;
+    return usb_host_is_leftover(dev);
 }
 
 /*

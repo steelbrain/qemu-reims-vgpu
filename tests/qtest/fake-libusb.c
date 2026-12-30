@@ -18,9 +18,11 @@
  * has the bytes that one transfer may hold, beyond which the host refuses it
  * for want of memory, as Linux's usbfs; the bytes that the device moves; what
  * it does then, "short", "stall", or "silent", or "reset": nothing until the
- * device is reset, as which it moves the transfer whole; and the packets of
- * its endpoints' bursts, less one. The byte at offset n of what an endpoint moves
- * is fake_byte(n). Each transfer is logged with its length.
+ * device is reset, as which it moves the transfer whole, or "stuck": nothing,
+ * not as it is canceled either, until QEMU looks at the host's devices with the
+ * file let-go there; and the packets of its endpoints' bursts, less one. The
+ * byte at offset n of what an endpoint moves is fake_byte(n). Each transfer is
+ * logged with its length.
  *
  * Where the file iso is there, libusb has no file descriptors, as on Windows,
  * and each look for transfers that are done is logged as "poll". The device's
@@ -29,7 +31,13 @@
  * where the line says "held" too, once the file let-go is there. Where it says
  * "fast", the device is a high speed one, and each transfer out is logged with
  * its packets and its length. Its packets lie back to back, and the byte at
- * offset n of all of them is fake_byte(n).
+ * offset n of all of them is fake_byte(n). Where it says "stuck", a transfer is
+ * done as for "held", and to cancel it does nothing.
+ *
+ * libusb forgets the transfers in flight of a device that is closed, and then
+ * writes to address 0 where one of them had completed already, unseen by QEMU.
+ * Here a close with any in flight ends QEMU at once, as does one from a
+ * callback, after which libusb goes on with the handle.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -69,8 +77,11 @@ static struct {
     int takes;
     bool held;
     bool fast;
+    bool stuck;
 } iso;
 static GQueue held = G_QUEUE_INIT;
+static int inflight; /* the device's transfers whose callback is to run */
+static bool in_callback;
 
 static const uint8_t device_desc[18] = {
     18, LIBUSB_DT_DEVICE, 0x00, 0x02, 0xff, 0, 0, 64,
@@ -91,6 +102,9 @@ static struct libusb_interface intf = { alts, ARRAY_SIZE(alts) };
 static struct libusb_config_descriptor conf = {
     .bNumInterfaces = 1, .bConfigurationValue = 1, .interface = &intf,
 };
+
+static void complete(struct libusb_transfer *xfer,
+                     enum libusb_transfer_status status);
 
 static char *path(const char *name)
 {
@@ -163,7 +177,8 @@ int libusb_init(libusb_context **ctx)
     if (g_file_get_contents(iso_file, &iso_text, NULL, NULL)) {
         g_assert(sscanf(iso_text, "%d %15s", &iso.takes, then) == 2);
         iso.on = true;
-        iso.held = !strcmp(then, "held");
+        iso.stuck = !strcmp(then, "stuck");
+        iso.held = iso.stuck || !strcmp(then, "held");
         iso.fast = !strcmp(then, "fast");
         for (int i = 0; i < ARRAY_SIZE(eps); i++) {
             eps[i].bmAttributes = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
@@ -225,8 +240,14 @@ ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
     g_autofree char *text = NULL;
     g_autoptr(GString) opened = g_string_new("look");
     g_auto(GStrv) lines = NULL;
+    g_autofree char *let_go = path("let-go");
     int n = 0;
 
+    if (silent && !strcmp(bulk.then, "stuck") &&
+        g_file_test(let_go, G_FILE_TEST_EXISTS)) {
+        complete(silent, LIBUSB_TRANSFER_CANCELLED);
+        silent = NULL;
+    }
     *list = calloc(ARRAY_SIZE(plugged) + 1, sizeof(**list));
     if (!g_file_get_contents(file, &text, NULL, NULL)) {
         (*list)[0] = &device;
@@ -364,10 +385,10 @@ int libusb_open(libusb_device *dev, libusb_device_handle **dh)
 void libusb_close(libusb_device_handle *dh)
 {
     enter();
+    g_assert(!in_callback);
     if (dh == &handle) {
+        g_assert_cmpint(inflight, ==, 0);
         say("close\n");
-        /* as in libusb, no callback comes of what was in flight */
-        g_queue_clear(&held);
     } else {
         dh->dev->open = NULL;
         g_free(dh);
@@ -404,9 +425,6 @@ int libusb_release_interface(libusb_device_handle *dh, int i)
     leave();
     return 0;
 }
-
-static void complete(struct libusb_transfer *xfer,
-                     enum libusb_transfer_status status);
 
 int libusb_reset_device(libusb_device_handle *dh)
 {
@@ -476,6 +494,7 @@ static int submit_bulk(struct libusb_transfer *xfer)
     say("bulk %02x %d\n", xfer->endpoint, xfer->length);
     g_assert(xfer->type == LIBUSB_TRANSFER_TYPE_BULK && xfer->flags == 0);
     if (size < xfer->length && (!strcmp(bulk.then, "silent") ||
+                                !strcmp(bulk.then, "stuck") ||
                                 !strcmp(bulk.then, "reset"))) {
         silent = xfer;
         return 0;
@@ -550,6 +569,7 @@ int libusb_submit_transfer(struct libusb_transfer *xfer)
         say("submit ep %02x\n", xfer->endpoint);
         silent = xfer;
     }
+    inflight += rc == 0;
     leave();
     return rc;
 }
@@ -558,9 +578,11 @@ int libusb_cancel_transfer(struct libusb_transfer *xfer)
 {
     enter();
     say("cancel\n");
-    if (xfer == silent) {
+    if (xfer == silent && strcmp(bulk.then, "stuck")) {
         silent = NULL;
         xfer->actual_length = 0;
+        complete(xfer, LIBUSB_TRANSFER_CANCELLED);
+    } else if (!iso.stuck && g_queue_remove(&held, xfer)) {
         complete(xfer, LIBUSB_TRANSFER_CANCELLED);
     }
     leave();
@@ -585,7 +607,10 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *tv)
     leave();
     while ((xfer = g_queue_pop_head(&done)) != NULL) {
         g_assert(read(wake[0], &byte, 1) == 1);
+        inflight--;
+        in_callback = true;
         xfer->callback(xfer);
+        in_callback = false;
     }
     return 0;
 }

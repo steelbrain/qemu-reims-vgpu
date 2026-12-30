@@ -3870,6 +3870,125 @@ static void test_xhci_host_iso_polled_end(void)
     }
 }
 
+/* How often a line is in the log */
+static unsigned int fake_count(const char *line)
+{
+    g_autofree char *file = fake_path("log");
+    g_autofree char *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    unsigned int n = 0;
+
+    g_file_get_contents(file, &text, NULL, NULL);
+    lines = g_strsplit(text ?: "", "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        n += !strcmp(lines[i], line);
+    }
+    return n;
+}
+
+/*
+ * A device that is taken out while it records, or whose VM ends, is closed
+ * only once each of its transfers is done: the stand-in for libusb ends QEMU
+ * otherwise. They are canceled for that.
+ */
+static void test_xhci_host_iso_close(void)
+{
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    int quit;
+
+    for (quit = 0; quit < 2; quit++) {
+        if (!host_iso_start(&x, &c, &ring, "1000000 held")) {
+            return;
+        }
+        host_iso_queue(&x, ring);
+        await_polls(&x, 90, 110);
+        if (quit) {
+            qtest_qmp_assert_success(x.qts, "{'execute': 'quit'}");
+            qtest_wait_qemu(x.qts);
+        } else {
+            qtest_qmp_device_del(x.qts, "dev");
+        }
+        g_assert_cmpuint(fake_count("cancel"), >, 0);
+        g_assert_cmpuint(fake_count("close"), ==, 1);
+        host_end(&x, "iso");
+    }
+}
+
+#define HOST_ADD "{'execute': 'device_add', 'arguments': {"          \
+                 "'driver': 'usb-host', 'id': 'dev', "               \
+                 "'hostbus': 250, 'hostaddr': 120}}"
+
+/*
+ * Transfers that don't end as they are canceled keep the device open, and QEMU
+ * goes on without it. As the last one ends, the device is closed, and the
+ * guest can have it again.
+ */
+static void test_xhci_host_iso_close_late(void)
+{
+    g_autofree char *let_go = NULL;
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    QDict *answer;
+
+    if (!host_iso_start(&x, &c, &ring, "1000000 stuck")) {
+        return;
+    }
+    host_iso_queue(&x, ring);
+    await_polls(&x, 90, 110);
+    qtest_qmp_device_del(x.qts, "dev");
+    g_assert_cmpuint(fake_count("cancel"), >, 0);
+    await_polls(&x, 0, 1);
+    g_assert_cmpuint(fake_count("close"), ==, 0);
+    answer = qtest_qmp(x.qts, HOST_ADD);
+    g_assert_true(qdict_haskey(answer, "error"));
+    qobject_unref(answer);
+
+    let_go = fake_path("let-go");
+    g_assert(g_file_set_contents(let_go, "", -1, NULL));
+    qtest_clock_step(x.qts, 1100 * MS);
+    qtest_qmp_assert_success(x.qts, "{'execute': 'query-status'}");
+    g_assert_cmpuint(fake_count("close"), ==, 1);
+    qtest_qmp_assert_success(x.qts, HOST_ADD);
+    unlink(let_go);
+    host_end(&x, "iso");
+}
+
+/* The same for a transfer that the guest waits for: it hears of it at once. */
+static void test_xhci_host_bulk_close_late(void)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    g_autofree char *let_go = NULL;
+    HostBulk h;
+
+    if (!host_bulk_start(&h, "16777216 6291456 stuck 0", true, 28 * MiB)) {
+        return;
+    }
+    h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                 HOST_TRB_BYTES);
+    host_bulk_run(&h);
+    fake_await(TWO_PIECES);
+    qtest_qmp_device_del(h.x.qts, "dev");
+    fake_await(TWO_PIECES "cancel\n");
+    qtest_qmp_assert_success(h.x.qts, "{'execute': 'stop'}");
+    qtest_qmp_assert_success(h.x.qts, "{'execute': 'cont'}");
+    g_assert_cmpuint(fake_count("close"), ==, 0);
+
+    let_go = fake_path("let-go");
+    g_assert(g_file_set_contents(let_go, "", -1, NULL));
+    qtest_qmp_assert_success(h.x.qts, "{'execute': 'stop'}");
+    qtest_qmp_assert_success(h.x.qts, "{'execute': 'cont'}");
+    while (!fake_count("close")) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        g_usleep(1000);
+    }
+    unlink(let_go);
+    qtest_qmp_assert_success(h.x.qts, HOST_ADD);
+    host_bulk_end(&h);
+}
+
 /*
  * The packets of a transfer out lie back to back where their lengths differ,
  * as those of a sound stream at 44.1 kHz do: 5 or 6 frames each. Each was put
@@ -4608,6 +4727,11 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/usb-host/iso-uneven", test_xhci_host_iso_uneven);
     qtest_add_func("/xhci/pci/usb-host/iso-polled-end",
                    test_xhci_host_iso_polled_end);
+    qtest_add_func("/xhci/pci/usb-host/iso-close", test_xhci_host_iso_close);
+    qtest_add_func("/xhci/pci/usb-host/iso-close-late",
+                   test_xhci_host_iso_close_late);
+    qtest_add_func("/xhci/pci/usb-host/bulk-close-late",
+                   test_xhci_host_bulk_close_late);
 #endif
 
     qtest_start("-device nec-usb-xhci,id=xhci"
