@@ -145,6 +145,7 @@ struct RootstockState {
     char *check;                /* only say whether this can run: tell_check */
     WHV_PARTITION_HANDLE partition;
     uint64_t tsc_hz;
+    uint64_t apic_hz;           /* of the APICs' timers, 0 if not told */
     unsigned int low_bit;       /* ARM physical 0 is at 1 << this */
 
     uint64_t low_used;          /* how much of LOW_SIZE the monitor may use */
@@ -851,6 +852,7 @@ static void write_boot(uint32_t wide)
         .arm_x0 = wider ? was.arm_x0 : rs->x0_set ? rs->x0 : env->xregs[0],
         .counter_hz = cpu->gt_cntfrq_hz,
         .tsc_hz = rs->tsc_hz,
+        .apic_hz = rs->apic_hz,
         .pa_bits = rs->low_bit,
         .spis = rs->spis,
         /* Its distributor, and its one region of redistributors */
@@ -1944,6 +1946,11 @@ static bool open_platform(MachineState *ms, Error **errp)
     }
     rs->tsc_hz = clock.ProcessorClockFrequency;
 
+    /* Only a CPU without a TSC deadline timer needs it: check_guest_cpu(). */
+    hr = whp.WHvGetCapability(WHvCapabilityCodeInterruptClockFrequency, &clock,
+                              sizeof(clock), NULL);
+    rs->apic_hz = FAILED(hr) ? 0 : clock.InterruptClockFrequency;
+
     /*
      * The platform's CPUID never says that the counter has one rate, and the
      * monitor asks for that. The host's own CPUID does: check_cpu().
@@ -2019,18 +2026,19 @@ static Leaf guest_leaf(uint32_t function)
 
 /*
  * The platform may give a virtual machine less than the CPU has. And KVM makes
- * a TSC deadline timer for a CPU without one, as AMD's, and the platform not.
+ * a TSC deadline timer for a CPU without one, as AMD's, and the platform not:
+ * there the monitor has the APIC's timer count down, at the rate it is told.
  */
 static bool check_guest_cpu(Error **errp)
 {
+    const MonitorImageHeader *image = (const MonitorImageHeader *)rs->image;
+    bool has_deadline;
     const char *lacks;
 
     /* Each reset makes a new one. */
     MUST(WHvCreateVirtualProcessor, rs->partition, 0, 0);
     lacks = cpu_lacks(guest_leaf);
-    if (!lacks && !(guest_leaf(1).ecx & 1 << 24)) {
-        lacks = "TSC deadline timer";
-    }
+    has_deadline = guest_leaf(1).ecx & 1 << 24;
     MUST(WHvDeleteVirtualProcessor, rs->partition, 0);
     if (FAILED(guest_said)) {
         error_setg(errp, "Windows doesn't say what CPU a virtual machine has: "
@@ -2038,11 +2046,22 @@ static bool check_guest_cpu(Error **errp)
         return false;
     }
     if (lacks) {
-        error_setg(errp, "Windows gives a virtual machine no %s on this PC%s",
-                   lacks, leaf(0).ebx != MAKER_AMD ? "" : ". Rootstock doesn't "
-                   "support Windows on AMD's CPUs yet");
+        error_setg(errp, "Windows gives a virtual machine no %s on this PC",
+                   lacks);
+        return false;
     }
-    return !lacks;
+    if (!has_deadline && !rs->apic_hz) {
+        error_setg(errp, "Windows gives a virtual machine no TSC deadline "
+                   "timer on this PC, and no rate of its other timer");
+        return false;
+    }
+    if (!has_deadline && !(image->own_cpus & MONITOR_COUNTS)) {
+        error_setg(errp, "Windows gives a virtual machine no TSC deadline "
+                   "timer on this PC, and this monitor can't do without: take "
+                   "Rootstock 0.1.0-beta.6 or later");
+        return false;
+    }
+    return true;
 }
 
 /*

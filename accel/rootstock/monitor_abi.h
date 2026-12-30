@@ -27,6 +27,8 @@
 #define MONITOR_NUMBERS_CPUS 0x400
 /* And there: it knows midr of the boot's. One without this shows its own number, whatever stands there. */
 #define MONITOR_NAMES_CPU 0x1000
+/* And there: it needs no TSC deadline timer, if the boot has apic_hz. */
+#define MONITOR_COUNTS 0x2000
 /* In cpu_numbers of the boot: CPU n is n % 16 in affinity 0 and n / 16 in affinity 1, or n in affinity 0. */
 #define MONITOR_CPUS_BY_16 0
 #define MONITOR_CPUS_IN_A_ROW 1
@@ -91,6 +93,8 @@ typedef struct MonitorBoot {
     uint32_t wide;
     /* What MIDR_EL1 reads, or 0 for the monitor's own number. A machine that goes on from `state` keeps the one that it has shown. */
     uint32_t midr;
+    /* The rate at which the timer of the vCPUs' APICs counts, undivided: for a CPU without a TSC deadline timer. 0: not told. */
+    uint64_t apic_hz;
 } MonitorBoot;
 
 /* The ARM kernel may use 48 bits of address in each half. All that this costs falls on such machines alone. */
@@ -189,7 +193,7 @@ enum MonitorCall {
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
-static_assert(sizeof(MonitorBoot) == 400, "MonitorBoot");
+static_assert(sizeof(MonitorBoot) == 408, "MonitorBoot");
 static_assert(offsetof(MonitorBoot, image) == 16, "image");
 static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
@@ -203,6 +207,7 @@ static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
 static_assert(offsetof(MonitorBoot, mwait_leaves) == 388, "mwait_leaves");
 static_assert(offsetof(MonitorBoot, wide) == 392, "wide");
 static_assert(offsetof(MonitorBoot, midr) == 396, "midr");
+static_assert(offsetof(MonitorBoot, apic_hz) == 400, "apic_hz");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");
