@@ -2128,6 +2128,9 @@ static void take_heap(uint64_t guest)
     if (!guest) {
         return;                 /* nor is there a machine */
     }
+    if (free_blocks() < BLOCKS_LEFT) {
+        return;
+    }
     while (rs->taken < n && g_get_monotonic_time() - begin < PATIENCE) {
         if (!take_block(end - rs->taken - 1)) {
             break;
