@@ -106,7 +106,7 @@ class Machine:
 def stop_late(machine):
     """A stop that comes back without one vCPU"""
     _, took = machine.do("stop")
-    assert 1.5 < took < IN_TIME, took
+    assert 1.9 < took < IN_TIME, took
 
 
 def save(machine, path, status):
@@ -132,7 +132,7 @@ def load(path):
 
 
 def slow_machine():
-    """One of its vCPUs takes no interrupts for 3 s from now on."""
+    """One of its vCPUs takes no interrupts for 3 s from the next stop on."""
     machine = Machine(SLOW)
     machine.do("qmp_capabilities")
     assert machine.until("vCPU 1 is slow", 20), "".join(machine.said)

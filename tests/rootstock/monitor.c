@@ -1467,13 +1467,17 @@ static void __attribute__((noreturn, noinline)) hang(void)
     __builtin_unreachable();
 }
 
-/* Longer than a stop waits for it. */
+/* Longer than a stop waits for it, from the moment when that begins. */
 static void be_slow(void)
 {
-    u64 end = now() + boot->tsc_hz * 3;
+    u64 end;
 
     slow = 0;
     say("vCPU % is slow", self(), 0, 0);
+    while (!__atomic_load_n(&shared->park, __ATOMIC_ACQUIRE)) {
+        asm volatile("pause");
+    }
+    end = now() + boot->tsc_hz * 3;
     while (now() < end) {
         asm volatile("pause");
     }
