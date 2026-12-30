@@ -2712,7 +2712,20 @@ static bool tsc_offset(int fd, unsigned long request, uint64_t *offset)
 
 static void make_vcpu(AccelCPUState *a, unsigned int index)
 {
-    a->fd = MUST(rs->vmfd, KVM_CREATE_VCPU, (uintptr_t)index);
+    for (unsigned int attempt = 0; ; attempt++) {
+        a->fd = ioctl(rs->vmfd, KVM_CREATE_VCPU, (unsigned long)index);
+        if (a->fd >= 0) {
+            break;
+        }
+        if (errno != ENOMEM || attempt == 6) {
+            error_report("rootstock: KVM_CREATE_VCPU %u: %s", index,
+                         strerror(errno));
+            exit(1);
+        }
+        warn_report("rootstock: KVM_CREATE_VCPU %u out of memory,"
+                    " retrying (%u/6)", index, attempt + 1);
+        g_usleep(25000U << attempt);
+    }
     a->stats = ioctl(a->fd, KVM_GET_STATS_FD, NULL);
     a->run = mmap(NULL, rs->run_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                   a->fd, 0);
