@@ -4,6 +4,8 @@
  * TAKEN: how many large pages the host finds before it has none left. Whoever
  * advises 2 MiB to be in one and asks mincore() then sees one small page there.
  * DEFRAG: what /sys/kernel/mm/transparent_hugepage/defrag says.
+ * LIMIT: what each memory.max says once the first large page was asked for, as
+ * where somebody sets a limit for a program that runs already.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -25,6 +27,7 @@ static void *next(const char *name)
 }
 
 static __thread void *advised;  /* 2 MiB that are to be in a large page */
+static int asked;               /* for the first of them */
 
 int madvise(void *at, size_t size, int advice)
 {
@@ -37,6 +40,7 @@ int madvise(void *at, size_t size, int advice)
     }
     ret = real(at, size, advice);
     advised = advice == MADV_HUGEPAGE && size == 2 << 20 ? at : NULL;
+    asked |= !!advised;
     was = errno;
     ret = write(2, line, snprintf(line, sizeof(line),
                                   "madvise %d 0x%lx 0x%zx %d: %d\n", advice,
@@ -86,10 +90,12 @@ int mincore(void *at, size_t size, unsigned char *is)
 static int opened(const char *name, const char *path, int flags, mode_t mode)
 {
     int (*real)(const char *, int, ...) = next(name);
-    const char *defrag = getenv("DEFRAG");
+    const char *defrag = getenv("DEFRAG"), *limit = getenv("LIMIT");
 
     if (defrag && strstr(path, "transparent_hugepage/defrag")) {
         path = defrag;
+    } else if (limit && asked && strstr(path, "/memory.max")) {
+        path = limit;
     }
     return real(path, flags, mode);
 }

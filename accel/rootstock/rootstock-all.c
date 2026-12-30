@@ -2191,7 +2191,7 @@ static bool take_block(unsigned int i)
 static void take_heap(uint64_t guest)
 {
     enum { PATIENCE = 300000 };                         /* microseconds */
-    unsigned int end = monitor_heap_end(monitor_memory(guest)) / (2 * MiB);
+    unsigned int end = monitor_heap_end(rs->low_used) / (2 * MiB);
     unsigned int n = MIN(end - AT_HEAP / (2 * MiB), HEAP_FIRST / (2 * MiB));
     int64_t begin = g_get_monotonic_time();
 
@@ -2468,14 +2468,6 @@ static void write_boot(uint32_t wide)
         exit(1);
     }
     rs->tsc_khz = khz;
-    if (!rs->low_used) {
-        rs->low_used = monitor_memory(ms->ram_size);
-        info_report("rootstock: the monitor may use %" PRIu64 " MiB: the host"
-                    " has %" PRIu64 " MiB, the guest %" PRIu64 " MiB of them."
-                    " It has %u MiB from the start, after %" PRId64 " ms",
-                    rs->low_used / MiB, host_memory() / MiB,
-                    ms->ram_size / MiB, rs->taken * 2, rs->took_heap / 1000);
-    }
     /* The monitor shares out both spans together: it needs no equal ones. */
     cache = monitor_heap_end(rs->low_used);
 
@@ -5097,7 +5089,19 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     }
     rs->low = QEMU_ALIGN_PTR_UP(rs->low, 2 * MiB);
     qemu_madvise(rs->low, LOW_SIZE, QEMU_MADV_DONTFORK);
+    /*
+     * Reckoned once: where the monitor's heap ends follows from it, and the
+     * limit on our memory may be another by the time that the machine starts.
+     */
+    rs->low_used = monitor_memory(ms->ram_size);
     take_heap(ms->ram_size);
+    if (ms->ram_size) {
+        info_report("rootstock: the monitor may use %" PRIu64 " MiB: the host"
+                    " has %" PRIu64 " MiB, the guest %" PRIu64 " MiB of them."
+                    " It has %u MiB from the start, after %" PRId64 " ms",
+                    rs->low_used / MiB, host_memory() / MiB,
+                    ms->ram_size / MiB, rs->taken * 2, rs->took_heap / 1000);
+    }
     qemu_thread_create(&thread, "rootstock-pages", large_pages, NULL,
                        QEMU_THREAD_DETACHED);
     set_slot(0, 0, LOW_SIZE, rs->low, 0);
