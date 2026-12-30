@@ -887,6 +887,43 @@ static void test_clocks_stand_in_time(void)
     qatomic_set(&sets_clock, true);
 }
 
+/*
+ * What the clocks are to leave out of a hold that lasts is no wait to a hold
+ * that joins it, also where only the vCPUs' wait before makes it a long one.
+ */
+static void test_a_hold_joins_one_that_is_left_out(void)
+{
+    int64_t held, since;
+    int i, asked = 0, joined = 0;
+    bool joins;
+
+    vcpu_gate_set_clock(10, NULL, clocks_leave_out);
+    start();
+    for (i = 0; i < 200 && asked < 20; i++) {
+        since = hold_that_one_leaves_late();
+        held = get_clock();
+        /* The vCPUs have seen more than a quarter of WAIT_MS then. */
+        while (get_clock() - since < 70 * SCALE_MS) {
+            g_usleep(500);
+        }
+        joins = vcpu_gate_hold();
+        if (get_clock() - held < 48 * SCALE_MS) {
+            asked++;
+            joined += joins;
+        }
+        if (joins) {
+            release(since);
+        }
+        release(since);
+        g_usleep(5000);
+    }
+    /* A vCPU whose thread got no CPU may still wait for a hold before. */
+    g_assert_cmpint(joined, >, asked / 2);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -926,5 +963,7 @@ int main(int argc, char **argv)
                     test_a_guest_that_does_not_set_its_clock);
     g_test_add_func("/vcpu-gate/clocks-stand-in-time",
                     test_clocks_stand_in_time);
+    g_test_add_func("/vcpu-gate/a-hold-joins-one-that-is-left-out",
+                    test_a_hold_joins_one_that_is_left_out);
     return g_test_run();
 }

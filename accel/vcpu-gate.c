@@ -210,6 +210,26 @@ static int64_t vcpu_gate_stop_at(void)
     return MAX(at, gate.stop_again);
 }
 
+/*
+ * Whether clocks that nothing has stand are to leave out what the guest stood
+ * still for until @now: it, or what a vCPU has seen with it, is long. With the
+ * lock held
+ */
+static bool vcpu_gate_is_long(int64_t now)
+{
+    VcpuGateSlot *slot;
+
+    if (now - gate.still_since >= VCPU_GATE_SEEN_MS * SCALE_MS) {
+        return true;
+    }
+    QLIST_FOREACH(slot, &gate.slots, next) {
+        if (vcpu_gate_seen(slot, now) >= VCPU_GATE_SEEN_MS * SCALE_MS) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Since when a hold has the guest's clocks stand, or @now where none does */
 static int64_t vcpu_gate_clocks_stand(int64_t now)
 {
@@ -219,8 +239,7 @@ static int64_t vcpu_gate_clocks_stand(int64_t now)
     if (gate.stop) {
         return gate.stopped_since ? gate.stopped_since : now;
     }
-    return now - gate.still_since >= VCPU_GATE_SEEN_MS * SCALE_MS ?
-        gate.still_since : now;
+    return vcpu_gate_is_long(now) ? gate.still_since : now;
 }
 
 /* The guest, which stood still, is about to go on. With the lock held */
@@ -235,19 +254,12 @@ static void vcpu_gate_goes_on(void)
     if (!gate.still_since) {
         return;
     }
+    tell = gate.stop || vcpu_gate_is_long(now);
     gate.still_since = 0;
     gate.stopped_since = 0;
     gate.stop_failed = false;
     gate.stop_again = 0;
-    if (!has_clock || !from) {
-        return;
-    }
-    tell = gate.stop || now - from >= VCPU_GATE_SEEN_MS * SCALE_MS;
-    QLIST_FOREACH(slot, &gate.slots, next) {
-        tell = tell ||
-            vcpu_gate_seen(slot, now) >= VCPU_GATE_SEEN_MS * SCALE_MS;
-    }
-    if (!tell) {
+    if (!has_clock || !from || !tell) {
         return;
     }
     gate.leave_out(now - from);
