@@ -15,11 +15,23 @@
 
 static BOOL read_slowly(HANDLE file, void *to, DWORD len, DWORD *n,
                         OVERLAPPED *io);
+
+/* Its file is gone with this process, however that ends. */
+static HANDLE open_for_once(const wchar_t *name, DWORD access, DWORD share,
+                            SECURITY_ATTRIBUTES *security, DWORD how,
+                            DWORD flags, HANDLE like)
+{
+    return CreateFileW(name, access | DELETE, share, security, how,
+                       flags | FILE_FLAG_DELETE_ON_CLOSE, like);
+}
+
+#define CreateFileW open_for_once
 #define ReadFile read_slowly
 #ifndef STORE_WINDOWS
 #define STORE_WINDOWS "../../accel/rootstock/store-windows.c"
 #endif
 #include STORE_WINDOWS
+#undef CreateFileW
 #undef ReadFile
 
 #define FILE_SIZE (256 * MiB)
