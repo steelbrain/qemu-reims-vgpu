@@ -251,7 +251,9 @@ struct RootstockState {
     int store_call;             /* an eventfd for MONITOR_CALL_SAVE */
     bool store_held;            /* no more lists: the machine stands */
     bool writes;                /* the thread for lists is at one */
-    bool at_once;               /* the file can be read without waiting */
+    /* How a vCPU reads what the host has in memory */
+    enum { READ_BLIND, READ_NOWAIT, READ_LOOKS } at_once;
+    uint8_t *store_look;        /* for READ_LOOKS: all_in_memory() */
     QSLIST_HEAD(, FetchBuffer) spent; /* atomic: to be freed */
     QemuMutex fetch_lock;       /* of these. A vCPU never waits for it. */
     QemuCond fetch_cond;        /* there is something to fetch */
@@ -1407,23 +1409,74 @@ static bool read_can_be(const MonitorItem *item)
     return true;
 }
 
-/* Finds out whether what is in memory can be read without waiting. */
+/*
+ * Whether all of a read is in memory, by the mapping that is there to be asked
+ * about: nobody looks into it. A page on its way from the disk does not count.
+ */
+static bool all_in_memory(uint64_t at, uint64_t len)
+{
+    const uint64_t page = qemu_real_host_page_size();
+    uint64_t from = ROUND_DOWN(at, page);
+    unsigned int n = DIV_ROUND_UP(at + len - from, page);
+    unsigned char is[MiB / (4 * KiB) + 1];
+
+    if (n > sizeof(is) || mincore(rs->store_look + from, n * page, is) < 0) {
+        return false;
+    }
+    for (unsigned int i = 0; i < n; i++) {
+        if (!(is[i] & 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool look_at_store(void)
+{
+    uint64_t size = ROUND_UP(rs->store_size, qemu_real_host_page_size());
+    void *look = mmap(NULL, size, PROT_NONE, MAP_SHARED, rs->store_fd, 0);
+
+    rs->store_look = look == MAP_FAILED ? NULL : look;
+    return rs->store_look;
+}
+
+/*
+ * Finds out how to read what is in memory without waiting for the disk.
+ *
+ * Not every file system can say that a read would wait: bcachefs, NFS and tmpfs
+ * can't. Before Linux 6.5 there is no cachestat() to say when it would wait
+ * even so. There a vCPU looks first, and then reads: that can wait for the
+ * process's memory map, or for a page that went in between, but all through a
+ * thread is far worse. Nearly everything is in memory, and each piece would
+ * come too late.
+ *
+ * Any of it may wait to store the time of access, where that is not to be had
+ * without: store_no_atime(). Then too the file is another user's, and mincore()
+ * may say that all is there.
+ */
 static void try_reads(void)
 {
     g_autofree uint8_t *page = g_malloc(4 * KiB);
     struct iovec to = { page, 4 * KiB };
+    bool nowait = preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
+                  errno == EAGAIN;
+    const char *how;
 
-    /*
-     * Not every file system knows it: bcachefs and NFS do not. Before Linux 6.5
-     * there is no cachestat() to say when it would wait even so. And it may
-     * wait to store the time of access, where that is not to be had without:
-     * store_no_atime().
-     */
-    rs->at_once = (preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
-                   errno == EAGAIN) && in_memory(0, 4 * KiB) >= 0 &&
-                  fcntl(rs->store_fd, F_GETFL) & O_NOATIME;
-    info_report("rootstock: reads of the translation file %s", rs->at_once ?
-                "are tried without waiting" : "all go through a thread");
+    if (!(fcntl(rs->store_fd, F_GETFL) & O_NOATIME)) {
+        rs->at_once = READ_BLIND;
+        how = "all go through a thread";
+    } else if (nowait && in_memory(0, 4 * KiB) >= 0) {
+        rs->at_once = READ_NOWAIT;
+        how = "are tried without waiting";
+    } else if (look_at_store() && pread(rs->store_fd, page, 4 * KiB, 0) >= 0 &&
+               all_in_memory(0, 4 * KiB)) {
+        rs->at_once = READ_LOOKS;
+        how = "look first whether they would wait";
+    } else {
+        rs->at_once = READ_BLIND;
+        how = "all go through a thread";
+    }
+    info_report("rootstock: reads of the translation file %s", how);
 }
 
 /*
@@ -1609,13 +1662,15 @@ static uint32_t read_one(const MonitorItem *item, ReadSteps *steps)
     if (!read_can_be(item)) {
         return 2;
     }
-    if (rs->at_once) {
-        bool there = may_be_read(item->to, item->len);
+    if (rs->at_once != READ_BLIND) {
+        bool looks = rs->at_once == READ_LOOKS;
+        bool there = looks ? all_in_memory(item->to, item->len) :
+                             may_be_read(item->to, item->len);
         ssize_t n = -1;
 
         step_done(steps, &steps->ask);
         if (there) {
-            n = preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT);
+            n = preadv2(rs->store_fd, &to, 1, item->to, looks ? 0 : RWF_NOWAIT);
             step_done(steps, &steps->copy);
         }
         if (n == item->len) {

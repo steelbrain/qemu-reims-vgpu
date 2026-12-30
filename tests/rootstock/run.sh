@@ -275,12 +275,13 @@ grep "reads of the translation file\|came too early\|longest call" "$dir/log"
 if ! grep -q "5000 of 5000 reads were done by the first" "$dir/log"; then
     grep "read around: [1-9][0-9]* whole blocks and [1-9]" "$dir/log"
 fi
-# No vCPU waits for the file, whatever holds a read up: here half a second. First
-# on a file system that can't read without waiting, then on one whose way to do so
-# waits where a page isn't there. What was written can only be lost once the disk
-# has it.
+# Where a file system can't read without waiting, but all is in memory, a vCPU
+# still reads it at once. And none waits for what isn't: here that is half a
+# second, first on such a file system, then on one whose way to read without
+# waiting does wait where a page isn't there. What was written can only be lost
+# once the disk has it.
 ${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/late.c" -o "$dir/late.so" -ldl
-for LATE in any ahead; do
+for LATE in there any ahead; do
     export LATE
     rm -f "$dir/store"
     python3 - "$dir/store" <<'EOF' &
@@ -306,6 +307,12 @@ EOF
         "$dir/log" | sort -n | tail -n 1)
     echo "$longest ns at most for a call, with reads that wait: $LATE"
     test "$longest" -lt 250000000
+    first=$(sed -n \
+        's/.* \([0-9]*\) of 5000 reads were done by the first.*/\1/p' "$dir/log")
+    echo "$first of 5000 reads were done by the first call"
+    if [ "$LATE" = there ]; then
+        test "$first" -ge 4750
+    fi
 done
 # Not each host has such a file system.
 if grep -q "file are tried without waiting" "$dir/log"; then
