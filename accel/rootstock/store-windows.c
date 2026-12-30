@@ -210,7 +210,10 @@ static void mark(uint64_t at, uint64_t len)
     bitmap_set_atomic(store.seen, from, n);
 }
 
-/* All of them have been there, as far as this side has seen. */
+/*
+ * All of them have been there, as far as this side has seen. The range is the
+ * file's: `seen` ends with it.
+ */
 static bool were_there(uint64_t at, uint64_t len)
 {
     uint64_t end = DIV_ROUND_UP(at + len, 4096);
@@ -565,7 +568,7 @@ static uint32_t read_one(const MonitorItem *item, Taken *taken)
     Fetch *f;
     int64_t took;
     uint32_t is;
-    bool now = were_there(item->to, item->len);
+    bool now;
 
     if (!item->len || item->len > MiB || item->to > store.size ||
         item->len > store.size - item->to || !monitors_own(item)) {
@@ -586,7 +589,7 @@ static uint32_t read_one(const MonitorItem *item, Taken *taken)
         if (!f) {
             return 3;
         }
-        now = now && !store.slow;
+        now = !store.slow && were_there(item->to, item->len);
         *f = (Fetch) {
             .io = at_offset(item->to, NULL),
             .state = now ? FETCH_BEGUN : FETCH_WANTED,

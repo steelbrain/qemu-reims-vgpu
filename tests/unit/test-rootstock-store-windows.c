@@ -322,6 +322,58 @@ static void test_a_slow_disk_is_the_guests(void)
     g_assert_cmpuint(beside_us(8), >=, 12 * 8 * 3 / 4);
 }
 
+/*
+ * `seen` is as long as the file. Behind it nothing can be read here, so that a
+ * look there ends the test.
+ */
+static void guard_seen(void)
+{
+    const size_t is = FILE_SIZE / 4096 / 8;
+    void *at = VirtualAlloc(NULL, SEEN / 4096 / 8 + MiB, MEM_RESERVE,
+                            PAGE_READWRITE);
+
+    g_assert_nonnull(at);
+    g_assert_nonnull(VirtualAlloc(at, is, MEM_COMMIT, PAGE_READWRITE));
+    memcpy(at, store.seen, is);
+    store.seen = at;
+}
+
+/* No range that the monitor names wrongly may do more than fail. */
+static void test_what_is_not_in_the_file_is_refused(void)
+{
+    static const uint64_t bad[][2] = {
+        { FILE_SIZE, 4096 },
+        { FILE_SIZE - 4096, 8192 },
+        { SEEN - 8192, 8192 },
+        { SEEN, 4096 },
+        { UINT64_MAX - 4095, 4096 },
+        { UINT64_MAX - 4095, 8192 },
+    };
+    static const uint32_t lists[] = {
+        MONITOR_DO_WRITE, MONITOR_DO_GIVE_BACK, MONITOR_DO_READ_AHEAD
+    };
+    MonitorItem *item = (MonitorItem *)(memory + READS_AT);
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+    set_disk(0, 1000);
+    for (unsigned int i = 0; i < ARRAY_SIZE(bad); i++) {
+        *item = (MonitorItem) { .what = MONITOR_DO_READ, .at = TO,
+                                .to = bad[i][0], .len = bad[i][1] };
+        store_reads(0, 1);
+        g_assert_cmpuint(item->done, ==, 2);
+        for (unsigned int k = 0; k < ARRAY_SIZE(lists); k++) {
+            const MonitorItem its = { .what = lists[k], .at = TO,
+                                      .to = bad[i][0], .len = bad[i][1] };
+
+            forget_fetches(&its);
+            g_assert_false(item_do(&its, event));
+        }
+    }
+    CloseHandle(event);
+    /* The file's last bytes are still to be had. */
+    fetch(FILE_SIZE - PIECE);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -334,5 +386,8 @@ int main(int argc, char **argv)
     g_test_add_func("/rootstock-store/parts", test_two_parts_come_by_one_call);
     g_test_add_func("/rootstock-store/late", test_a_slow_read_is_not_lost);
     g_test_add_func("/rootstock-store/ahead", test_a_slow_disk_is_the_guests);
+    guard_seen();
+    g_test_add_func("/rootstock-store/outside",
+                    test_what_is_not_in_the_file_is_refused);
     return g_test_run();
 }
