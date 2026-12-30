@@ -23,6 +23,9 @@
  */
 #define WAIT_LONG_NS (VCPU_GATE_WAIT_LONG_MS * (int64_t)SCALE_MS)
 
+/* So many holds that ran out are said, each */
+#define RAN_OUT_SAID_MAX 16
+
 static struct {
     /* Whether vcpu_gate_init ran: the fields below are made */
     bool made;
@@ -45,9 +48,11 @@ static struct {
     bool overrun;
     /* When the guest was seen still by the holds that last, or 0 */
     int64_t still_since;
-    /* When @stop had the clocks stand since then, or 0; whether it failed */
+    /* When @stop had the clocks stand since then, or 0 */
     int64_t stopped_since;
+    /* Whether it failed the last time, and when it is asked again */
     bool stop_failed;
+    int64_t stop_again;
     /* All that @leave_out was told of */
     int64_t left_out;
     QLIST_HEAD(, VcpuGateSlot) slots;
@@ -173,9 +178,17 @@ static int64_t vcpu_gate_seen(const VcpuGateSlot *slot, int64_t now)
 /* Whether the guest's clocks can leave out a hold. With the lock held */
 static bool vcpu_gate_has_clock(void)
 {
-    /* Else nothing would put the guest's time of day right. */
-    return gate.stopped_since ||
-        (gate.leave_out && !gate.stop_failed && qemu_guest_sets_clock());
+    return gate.stopped_since || (gate.leave_out && !gate.stop_failed);
+}
+
+/*
+ * How long the guest stands still before its clocks do, in ns. Where nothing
+ * puts its time of day right, only a hold its kernel might not bear is left out
+ */
+static int64_t vcpu_gate_stop_after(void)
+{
+    return qemu_guest_sets_clock() ? gate.stop_after :
+        MAX(gate.stop_after, VCPU_GATE_SEEN_MS * SCALE_MS);
 }
 
 /* Since when a hold has the guest's clocks stand, or @now where none does */
@@ -206,6 +219,7 @@ static void vcpu_gate_goes_on(void)
     gate.still_since = 0;
     gate.stopped_since = 0;
     gate.stop_failed = false;
+    gate.stop_again = 0;
     if (!has_clock || !from) {
         return;
     }
@@ -232,8 +246,10 @@ static void vcpu_gate_goes_on(void)
  */
 static bool vcpu_gate_wait(VcpuGateSlot *slot)
 {
+    static unsigned int said;
     int64_t left, now, stop_in, ran_out = 0;
-    bool goes;
+    const char *clocks = "";
+    bool goes, say = false;
 
     qemu_mutex_lock(&gate.lock);
     if (!slot->waits_since) {
@@ -249,21 +265,27 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
         }
         if (left <= 0) {
             ran_out = now - slot->waits_since;
+            clocks = vcpu_gate_has_clock() ? "" : gate.stop_failed ?
+                " while its clocks do not stop" : " while its clocks go on";
+            say = said < RAN_OUT_SAID_MAX;
+            said += say;
             vcpu_gate_goes_on();
             put_back_vcpus();
             gate.overrun = true;
             qemu_cond_broadcast(&gate.go);
             break;
         }
-        if (gate.stop && !gate.stopped_since && vcpu_gate_has_clock()) {
+        if (gate.stop && !gate.stopped_since) {
             /* Where a vCPU is still in the guest: look again soon. */
             stop_in = gate.still_since ?
-                gate.still_since + gate.stop_after - now : SCALE_MS;
+                MAX(gate.still_since + vcpu_gate_stop_after(),
+                    gate.stop_again) - now : SCALE_MS;
             if (stop_in <= 0) {
-                if (gate.stop()) {
-                    gate.stopped_since = get_clock();
+                gate.stop_failed = !gate.stop();
+                if (gate.stop_failed) {
+                    gate.stop_again = get_clock() + SCALE_MS;
                 } else {
-                    gate.stop_failed = true;
+                    gate.stopped_since = get_clock();
                 }
                 continue;
             }
@@ -279,9 +301,10 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
     }
     qemu_mutex_unlock(&gate.lock);
     /* Without the lock: this blocks where the log's disk or reader is late. */
-    if (ran_out) {
-        error_report_once("the guest was held for %" PRId64 " ms, and runs on: "
-                          "a write of its own may be lost", ran_out / SCALE_MS);
+    if (say) {
+        error_report("the guest was held for %" PRId64 " ms, the most it can be"
+                     "%s, and runs on: a write of its own may be lost",
+                     ran_out / SCALE_MS, clocks);
     }
     return goes;
 }

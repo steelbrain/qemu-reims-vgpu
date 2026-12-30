@@ -628,6 +628,12 @@ static bool clocks_do_not_stop(void)
     return false;
 }
 
+/* The hypervisor says no three times at each hold, and then yes. */
+static bool clocks_stop_late(void)
+{
+    return !(++stops % 4);
+}
+
 static void clocks_leave_out(int64_t ns)
 {
     left_out_last = ns;
@@ -725,19 +731,22 @@ static void test_clocks_leave_out_one_that_runs_out(void)
     vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-/* Where the clocks do not stand a hold runs out as without them. */
-static void clocks_do_not_leave_out(bool (*stop)(void), unsigned int asks)
+/*
+ * Where the clocks do not stand a hold runs out as without them, and they are
+ * asked for again until then.
+ */
+static void test_clocks_that_do_not_stand(void)
 {
     unsigned int times, stopped;
 
-    vcpu_gate_set_clock(10, stop, clocks_leave_out);
+    vcpu_gate_set_clock(10, clocks_do_not_stop, clocks_leave_out);
     start();
     hold();
     times = left_out_times;
     stopped = stops;
     g_usleep(WAIT_MS * 2 * 1000);
     g_assert_false(vcpu_gate_release());
-    g_assert_cmpuint(stops, ==, stopped + asks);
+    g_assert_cmpuint(stops, >, stopped + 1);
     g_assert_cmpuint(left_out_times, ==, times);
     look_at_priorities();
     all_go_on(-1);
@@ -745,17 +754,62 @@ static void clocks_do_not_leave_out(bool (*stop)(void), unsigned int asks)
     vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-static void test_clocks_that_do_not_stand(void)
+/* A hold past the shorter wait lasts, and the guest's clocks leave it out. */
+static void a_long_hold_lasts(bool (*stop)(void))
 {
-    clocks_do_not_leave_out(clocks_do_not_stop, 1);
+    unsigned int times;
+
+    vcpu_gate_set_clock(10, stop, clocks_leave_out);
+    stops = 0;
+    start();
+    hold();
+    times = left_out_times;
+    g_usleep(WAIT_MS * 2 * 1000);
+    g_assert_true(vcpu_gate_release());
+    g_assert_cmpuint(left_out_times, ==, times + 1);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-/* Nor do they for a guest whose time of day would stay late. */
+/* One no of the hypervisor's does not cut a hold short. */
+static void test_clocks_that_stand_late(void)
+{
+    a_long_hold_lasts(clocks_stop_late);
+}
+
+/*
+ * Nor does a guest that has not said, or not yet, that it sets its time of day:
+ * a new macOS on Windows lost a hold that way. Its clocks show what it bears.
+ */
 static void test_a_guest_that_does_not_set_its_clock(void)
 {
+    unsigned int times, shorts = 0, told = 0;
+    int64_t since;
+    int i;
+
     qatomic_set(&sets_clock, false);
-    clocks_do_not_leave_out(clocks_stop, 0);
-    clocks_do_not_leave_out(NULL, 0);
+    a_long_hold_lasts(clocks_stop);
+    a_long_hold_lasts(NULL);
+
+    vcpu_gate_set_clock(10, clocks_stop, clocks_leave_out);
+    start();
+    for (i = 0; i < 50; i++) {
+        times = left_out_times;
+        since = hold();
+        g_usleep(20000);
+        g_assert_true(vcpu_gate_release());
+        if (get_clock() - since < 40 * SCALE_MS) {
+            shorts++;
+            told += left_out_times - times;
+        }
+        g_usleep(5000);
+    }
+    /* As for a guest that does: a vCPU may still wait for the hold before. */
+    g_assert_cmpuint(told, <=, shorts / 2);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
     qatomic_set(&sets_clock, true);
 }
 
@@ -792,6 +846,8 @@ int main(int argc, char **argv)
                     test_clocks_leave_out_one_that_runs_out);
     g_test_add_func("/vcpu-gate/clocks-that-do-not-stand",
                     test_clocks_that_do_not_stand);
+    g_test_add_func("/vcpu-gate/clocks-that-stand-late",
+                    test_clocks_that_stand_late);
     g_test_add_func("/vcpu-gate/a-guest-that-does-not-set-its-clock",
                     test_a_guest_that_does_not_set_its_clock);
     return g_test_run();
