@@ -37,7 +37,7 @@ tests = {
   # hw/block/read-ahead-pace.h
   'test-read-ahead-pace': [],
   # all code tested by test-rootstock-ahead is inside
-  # accel/rootstock/ahead-room.h
+  # accel/rootstock/ahead-room.h and ahead-pace.h
   'test-rootstock-ahead': [],
   # and by test-rootstock-around inside accel/rootstock/read-around.h
   'test-rootstock-around': [],

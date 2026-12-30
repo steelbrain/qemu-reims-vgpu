@@ -24,6 +24,7 @@
 #include "hw/core/boards.h"
 #include "system/runstate.h"
 #include "system/system.h"
+#include "ahead-pace.h"
 #include "ahead-room.h"
 #include "store-windows.h"
 
@@ -36,6 +37,8 @@
 #define AHEADS (64 * KiB)       /* asks to read ahead that can wait */
 /* One read ahead. A slow disk takes as long for a small one. */
 #define AHEAD_PIECE MiB
+/* In us for such a piece: 25 MB/s. ahead-pace.h has the reckoning. */
+#define AHEAD_SLOW 40000
 /* Threads that ask Windows for what a vCPU might have to wait for */
 #define FETCHERS 8
 /*
@@ -107,6 +110,7 @@ static struct {
     unsigned int first, n;
     unsigned int start;         /* counts resets */
     uint64_t asked, read, limit; /* bytes in this start */
+    int64_t took;               /* us for those that were read */
 } store;
 
 /* ------------------------------------------------------------- Windows --- */
@@ -217,13 +221,18 @@ static bool were_there(uint64_t at, uint64_t len)
 /*
  * Reads [@at, @end) into Windows' cache, but for the holes, as far as the limit
  * goes: what comes behind it is read when it is wanted.
+ *
+ * The guest reads its own disk at the same time, and what is not here can be
+ * translated again. So a disk that is too slow for both is left to the guest:
+ * ahead-pace.h.
  */
 static void read_ahead(Span ask, unsigned int start, uint8_t *buffer,
-                       Span *run, HANDLE event)
+                       Span *run, int64_t *mean, HANDLE event)
 {
     while (ask.at < ask.end) {
         OVERLAPPED io;
         DWORD n = 0, len;
+        int64_t took;
 
         if (ask.at < run->at || ask.at >= run->end) {
             /* The next piece that has data. Later asks go by its end too. */
@@ -250,11 +259,19 @@ static void read_ahead(Span ask, unsigned int start, uint8_t *buffer,
             store.read += len;
         }
         io = at_offset(ask.at, event);
+        took = -g_get_monotonic_time();
         if (await(ReadFile(store.file, buffer, len, NULL, &io), &io, &n)) {
             return;
         }
+        took += g_get_monotonic_time();
+        WITH_QEMU_LOCK_GUARD(&store.ahead_lock) {
+            if (store.start == start) {
+                store.took += took;
+            }
+        }
         mark(ask.at, len);
         ask.at += len;
+        g_usleep(ahead_rest(mean, took, AHEAD_SLOW));
     }
 }
 
@@ -263,6 +280,7 @@ static void *ahead_thread(void *arg)
     HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
     uint8_t *buffer = g_malloc(AHEAD_PIECE);
     Span run = { 0 };
+    int64_t mean = 0;
     unsigned int of = 0;
 
     qemu_mutex_lock(&store.ahead_lock);
@@ -282,7 +300,7 @@ static void *ahead_thread(void *arg)
             run = (Span) { 0 };
             of = start;
         }
-        read_ahead(ask, start, buffer, &run, event);
+        read_ahead(ask, start, buffer, &run, &mean, event);
         qemu_mutex_lock(&store.ahead_lock);
     }
     return NULL;
@@ -313,12 +331,14 @@ static void tell_ahead(void)
     if (store.asked) {
         info_report("rootstock: the monitor asked for %" PRIu64 " MiB of the "
                     "translation file ahead: %" PRIu64 " MiB were read, of %"
-                    PRIu64 " MiB at most", store.asked / MiB, store.read / MiB,
-                    store.limit / MiB);
+                    PRIu64 " MiB at most, in %" PRId64 " ms",
+                    store.asked / MiB, store.read / MiB, store.limit / MiB,
+                    store.took / 1000);
     }
     store.start++;
     store.n = 0;
     store.asked = store.read = 0;
+    store.took = 0;
 }
 
 /* ------------------------------------------------------------- reading --- */

@@ -222,6 +222,41 @@ static void test_a_busy_host_is_no_slow_disk(void)
     }
 }
 
+static void *read_as_the_guest(void *opaque)
+{
+    int64_t *end = opaque;
+    uintptr_t n = 0;
+
+    while (g_get_monotonic_time() < *end) {
+        use_disk(MiB);
+        n++;
+    }
+    return (void *)n;
+}
+
+/* So many MiB the guest gets of its disk in 12 s beside our reading ahead */
+static unsigned int beside_us(int64_t rate)
+{
+    int64_t end = g_get_monotonic_time() + 12 * G_USEC_PER_SEC;
+    QemuThread guest;
+    unsigned int n;
+
+    set_disk(0, rate);
+    will_need(0, FILE_SIZE);
+    qemu_thread_create(&guest, "guest", read_as_the_guest, &end,
+                       QEMU_THREAD_JOINABLE);
+    n = (uintptr_t)qemu_thread_join(&guest);
+    g_test_message("at %d MB/s the guest had %u MiB in 12 s, and %u were read "
+                   "ahead", (int)rate, n, (unsigned int)(store.read / MiB));
+    tell_ahead();
+    return n;
+}
+
+static void test_a_slow_disk_is_the_guests(void)
+{
+    g_assert_cmpuint(beside_us(8), >=, 12 * 8 * 3 / 4);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -231,5 +266,6 @@ int main(int argc, char **argv)
     g_test_add_func("/rootstock-store/busy", test_a_busy_host_is_no_slow_disk);
     g_test_add_func("/rootstock-store/gone",
                     test_one_waits_when_the_cache_has_gone);
+    g_test_add_func("/rootstock-store/ahead", test_a_slow_disk_is_the_guests);
     return g_test_run();
 }
