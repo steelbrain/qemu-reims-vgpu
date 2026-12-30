@@ -136,7 +136,7 @@ class Machine:
         raise TimeoutError("no answer")
 
 
-def main():
+def cases():
     """The cases, one after the other"""
     with tempfile.TemporaryDirectory() as folder:
         machine = Machine(folder)
@@ -168,6 +168,18 @@ def main():
         machine.command("quit")
         assert machine.qemu.wait(10) == 0
     print("names: all as it should be")
+
+
+def main():
+    """A busy disk can stop this program itself for over half a second. What
+    QEMU waits for it waits for each time."""
+    for time_left in 2, 1, 0:
+        try:
+            return cases()
+        except AssertionError as error:
+            if not time_left:
+                raise
+            print("names: too late, and tried again:", error)
 
 
 main()

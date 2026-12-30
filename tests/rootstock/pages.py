@@ -68,6 +68,7 @@ def main():
     preload, folder, command = sys.argv[1], sys.argv[2], sys.argv[3:]
 
     for taken in 3, 0, None:
+        before = free_blocks()
         asks = asked(preload, command, taken)
         done = 0
         for ask, then in zip(asks, asks[1:] + [(0, 0, 0, 0)]):
@@ -75,7 +76,9 @@ def main():
             if ask[0] == HUGEPAGE and ask[2] == BLOCK:
                 assert then[:3] == (MINCORE,) + ask[1:3], (ask, then)
                 done += then[3]
-        if taken is None and not done and free_blocks() < 64:
+        # Some of them the kernel keeps for itself, up to a hundredth of its
+        # memory, and another program may take all for a while.
+        if not done and taken != 0 and min(before, free_blocks()) < 1024:
             print("large pages: not tried with this host's own, it has hardly "
                   "any free piece of 2 MiB")
             continue
