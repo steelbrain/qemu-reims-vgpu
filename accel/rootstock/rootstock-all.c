@@ -269,6 +269,7 @@ struct RootstockState {
     int64_t park_failed;        /* when a vCPU last was too late; ms, or 0 */
     QEMUBH *widen;              /* asked for by the monitor: widen() */
     bool wants_wide;            /* and not done yet; atomic */
+    uint32_t wide;              /* what this monitor was started with */
     unsigned int not_wide;      /* so often it could not be done */
 
     SavedState *saved;          /* on its way out or in */
@@ -2305,12 +2306,14 @@ static uint64_t monitor_heap_end(uint64_t size)
     "update of the PC's BIOS may cure it"
 
 /*
- * For a machine at its start or reset. Or, @wider, for the same machine in a new
- * monitor: what QEMU's copies of the registers say is no matter then, and the
- * lines stay as they are, as a device may move one at any time.
+ * For a machine at its start or reset, @wide is MONITOR_MAY_WIDEN. Else it's for
+ * the same machine in a new monitor: what QEMU's copies of the registers say is
+ * no matter then, and the lines stay as they are, as a device may move one at
+ * any time.
  */
-static void write_boot(bool wider)
+static void write_boot(uint32_t wide)
 {
+    const bool wider = wide != MONITOR_MAY_WIDEN;
     MachineState *ms = current_machine;
     MachineClass *mc = MACHINE_GET_CLASS(ms);
     CPUARMState *env = cpu_env(first_cpu);
@@ -2385,7 +2388,7 @@ static void write_boot(bool wider)
         .midr = guest_cpu_midr(image, rs->monitor),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
-        .wide = wider ? MONITOR_WIDE : MONITOR_MAY_WIDEN,
+        .wide = wide,
     };
     memory_region_unref(ram.mr);
     rs->booted = true;
@@ -2896,7 +2899,12 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         a->parked = true;
         return EXCP_INTERRUPT;
     case MONITOR_CALL_WIDER:
-        /* It waits for the park as one that sleeps does. */
+        /* It waits for the park as one that sleeps does, or runs on. */
+        if (rs->wide == MONITOR_WIDE_SECOND) {
+            error_report("rootstock: the monitor asked for more than the "
+                         "second way to have 48 bits of address");
+            return -1;
+        }
         qatomic_set(&rs->wants_wide, true);
         qemu_bh_schedule(rs->widen);
         return 0;
@@ -4146,8 +4154,21 @@ static bool rootstock_cpu_thread_is_idle(CPUState *cpu)
     return false;
 }
 
-/* A new monitor, once all vCPUs are out of the guest. @wider: write_boot() */
-static void new_monitor(bool wider)
+/* Has the monitor go on from there instead of beginning with a reset. */
+static void go_on_from(const uint8_t *state, uint32_t len)
+{
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+
+    boot->state = (MonitorSpan) { AT_STATE, ROUND_UP(len, 4 * KiB) };
+    memset(rs->low + AT_STATE, 0, boot->state.len);
+    memcpy(rs->low + AT_STATE, state, len);
+}
+
+/*
+ * A new monitor, once all vCPUs are out of the guest. @wide: write_boot(). It
+ * goes on from @state, or begins with a reset if that is NULL.
+ */
+static void new_monitor(uint32_t wide, const uint8_t *state, uint32_t len)
 {
     bool there = rs->own->there;
 
@@ -4164,7 +4185,11 @@ static void new_monitor(bool wider)
     qatomic_set(&rs->wants_wide, false);
     rs->not_wide = 0;
     write_tables();
-    write_boot(wider);
+    write_boot(wide);
+    rs->wide = wide;
+    if (state) {
+        go_on_from(state, len);
+    }
     if (rs->store_fd >= 0) {
         qatomic_set(&rs->store_held, false);
     }
@@ -4175,20 +4200,10 @@ static void new_monitor(bool wider)
 static void rootstock_synchronize_post_reset(CPUState *cpu)
 {
     if (cpu == first_cpu) {
-        new_monitor(false);
+        new_monitor(MONITOR_MAY_WIDEN, NULL, 0);
     }
     cpu->vcpu_dirty = true;
     cpu->accel->parked = false;
-}
-
-/* Has the monitor go on from there instead of beginning with a reset. */
-static void go_on_from(const uint8_t *state, uint32_t len)
-{
-    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
-
-    boot->state = (MonitorSpan) { AT_STATE, ROUND_UP(len, 4 * KiB) };
-    memset(rs->low + AT_STATE, 0, boot->state.len);
-    memcpy(rs->low + AT_STATE, state, len);
 }
 
 /*
@@ -4270,6 +4285,15 @@ static void widen(void *opaque)
                              AGAIN * 1000);
             return;
         }
+        if (rs->wide == MONITOR_WIDE) {
+            /* This monitor goes on too, with programs that are slow. */
+            qatomic_set(&rs->wants_wide, false);
+            error_prepend(&err, "rootstock: programs run slower in this guest "
+                          "until its next start, as the machine can't be made "
+                          "anew: ");
+            warn_report_err(err);
+            return;
+        }
         error_prepend(&err, "rootstock: this guest needs 48 bits of address, "
                       "and the machine can't be made anew for that: ");
         error_report_err(err);
@@ -4279,11 +4303,13 @@ static void widen(void *opaque)
     state = g_memdup2(there, len);
     print_log();
 
-    new_monitor(true);
+    /* Whoever asked for it asked this monitor, however many they were. */
+    new_monitor(rs->wide == MONITOR_MAY_WIDEN ? MONITOR_WIDE
+                                              : MONITOR_WIDE_SECOND,
+                state, len);
     CPU_FOREACH(cpu) {
         cpu->vcpu_dirty = true;
     }
-    go_on_from(state, len);
     release();
 }
 

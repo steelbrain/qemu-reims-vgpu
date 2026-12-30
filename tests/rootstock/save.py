@@ -128,7 +128,8 @@ def disks_of(command):
 
 def widens(command):
     """The monitor asks for a machine with 48 bits of address, and another one
-    goes on from its state. A stop may come before that or behind it."""
+    goes on from its state. That one asks for the second way, and a third goes
+    on. A stop may come before that or behind it."""
     for pause in None, 0, 0, 0.001, 0.002, 0.004, 0.01:
         machine = Machine(command, WIDEN)
         machine.ask("qmp_capabilities")
@@ -142,6 +143,8 @@ def widens(command):
                 assert "QEMU has ended: 0" in str(error), error
         went = machine.end(0)
         assert "all tests passed" in went, went
+        assert "wants 48 bits in way 2" in went, went
+        assert "wants 48 bits in way 1" in went, went
 
 
 def main():

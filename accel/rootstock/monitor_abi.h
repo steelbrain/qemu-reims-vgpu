@@ -87,7 +87,7 @@ typedef struct MonitorBoot {
     uint32_t own_cpus;
     /* Not 0 where the CPU leaves the machine for mwait and mwaitx: KVM did not take KVM_X86_DISABLE_EXITS_MWAIT. */
     uint32_t mwait_leaves;
-    /* MONITOR_WIDE or MONITOR_MAY_WIDEN; 0: only kernels with 47 bits of address in each half. */
+    /* MONITOR_WIDE, MONITOR_MAY_WIDEN or MONITOR_WIDE_SECOND; 0: only kernels with 47 bits of address in each half. */
     uint32_t wide;
     /* What MIDR_EL1 reads, or 0 for the monitor's own number. A machine that goes on from `state` keeps the one that it has shown. */
     uint32_t midr;
@@ -97,6 +97,8 @@ typedef struct MonitorBoot {
 #define MONITOR_WIDE 1u
 /* It isn't so yet, and the VMM knows MONITOR_CALL_WIDER. */
 #define MONITOR_MAY_WIDEN 2u
+/* Wide too, with the ARM kernel's half 512 GiB lower in x86's addresses. */
+#define MONITOR_WIDE_SECOND 3u
 
 #define MONITOR_LOG_LEN (16384 - 496)
 
@@ -181,7 +183,8 @@ enum MonitorCall {
     /* place << 8 | count << 16 | this */
     MONITOR_CALL_READ = 10,
     MONITOR_CALL_FITS = 11,
-    /* The kernel wants 48 bits of address and `wide` is MONITOR_MAY_WIDEN: suspend the machine, and go on from there with MONITOR_WIDE. */
+    /* The kernel wants 48 bits of address and `wide` is MONITOR_MAY_WIDEN: suspend the machine, and go on from there with MONITOR_WIDE. Or it is MONITOR_WIDE already: the same, with
+       MONITOR_WIDE_SECOND. */
     MONITOR_CALL_WIDER = 12,
 };
 

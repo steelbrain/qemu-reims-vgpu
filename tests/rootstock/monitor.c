@@ -1322,8 +1322,12 @@ static void to_be_saved(void)
     shared->state_at = (u64)state;
     slow = boot->arm_x0 == SLOW;
     if (boot->arm_x0 == WIDEN) {
-        say("wants 48 bits", 0, 0, 0);
+        say("wants 48 bits in way %", boot->wide, 0, 0);
         call(MONITOR_CALL_WIDER);
+        if (boot->wide == MONITOR_WIDE) {
+            /* This one doesn't wait, and another vCPU may ask too. */
+            call(MONITOR_CALL_WIDER);
+        }
         for (;;) {
             asm volatile("pause");
         }
@@ -1513,8 +1517,9 @@ void start(MonitorBoot *b, u64 cpu)
     if (boot->arm_x0 == LOOK) {
         wait_for_debugger();
     }
-    if (boot->wide != (boot->arm_x0 == WIDEN && boot->state.len ?
-                       MONITOR_WIDE : MONITOR_MAY_WIDEN)) {
+    if (boot->arm_x0 == WIDEN && boot->state.len ?
+        boot->wide != MONITOR_WIDE && boot->wide != MONITOR_WIDE_SECOND :
+        boot->wide != MONITOR_MAY_WIDEN) {
         crash("this machine is wide in way %", boot->wide, 0, 0);
     }
     if (boot->state.len) {
@@ -1531,6 +1536,9 @@ void start(MonitorBoot *b, u64 cpu)
             leave(MONITOR_CALL_FITS);
         }
         was_saved();
+        if (boot->wide == MONITOR_WIDE) {
+            to_be_saved();
+        }
         say("all tests passed, off", 0, 0, 0);
         leave(MONITOR_CALL_OFF);
     }
