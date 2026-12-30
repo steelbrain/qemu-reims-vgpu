@@ -144,9 +144,10 @@ def main():
                 place >= KERNELS * 2 and place % 2 == 0)
         if not fits or min(before, free_blocks()) >= 1024:
             assert len(kernels) == (KERNELS if fits else 0), (size, taken)
-        taken = taken[len(kernels):][:3]
-        # A host that has none is asked for one, and for no more.
+        # A host that has none is asked for one, and for no more. Where it has
+        # few or is slow, the thread that looks ahead takes others, far below.
         ends = [end - BLOCK * i for i in (1, 2, 3)]
+        taken = [a for a in taken[len(kernels):] if a >= end // 2][:3]
         assert taken and taken == ends[:len(taken)], (size, taken)
         print(f"large pages: {len(kernels)} blocks for the kernel's code, of a "
               f"monitor with {size} MiB, where the host has "
