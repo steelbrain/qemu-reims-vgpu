@@ -330,6 +330,8 @@ struct AccelCPUState {
     uint64_t left;              /* the host's counter */
     /* For watch_thread(), which asks where the vCPU is and waits for it */
     pthread_t thread;
+    bool has_wakes;             /* set before it is watched. 0 is a timer too */
+    timer_t wakes;              /* see out_after_sleep() */
     clockid_t used;             /* the thread's own time */
     int schedstat;              /* that, and how long it waited for a CPU */
     bool look;                  /* atomic: it is asked, and has not answered */
@@ -2849,14 +2851,22 @@ static void make_vcpu(AccelCPUState *a, unsigned int index)
     MUST(a->fd, KVM_GET_LAPIC, &a->lapic);
 }
 
+#ifndef sigev_notify_thread_id          /* older C libraries have no name for it */
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+
 /* On the thread of a vCPU, which a signal then gets out of the guest */
 static void take_signals(AccelCPUState *a, unsigned int index)
 {
     struct sigaction action = { .sa_handler = rootstock_ipi };
+    struct sigevent wakes = { .sigev_notify = SIGEV_THREAD_ID,
+                              .sigev_signo = SIG_IPI };
     sigset_t set;
 
     here = a;
     sigaction(SIG_IPI, &action, NULL);
+    wakes.sigev_notify_thread_id = qemu_get_thread_id();
+    a->has_wakes = timer_create(CLOCK_BOOTTIME, &wakes, &a->wakes) == 0;
     pthread_sigmask(SIG_BLOCK, NULL, &set);
     sigdelset(&set, SIG_IPI);
     pthread_sigmask(SIG_SETMASK, &set, NULL);
@@ -3314,6 +3324,31 @@ static bool counter_should_stand(void)
 }
 
 /*
+ * Between its look for a sleep and KVM_RUN a vCPU has some instructions left. If
+ * the host sleeps just there it goes in without a look, and the guest sees its
+ * counter step, and go back once another vCPU has looked. So each has a signal
+ * to come by a clock that goes on in the sleep: it is due when the host wakes,
+ * and has KVM_RUN come back at once. Put off each second, it never comes else.
+ * But one that is due and was not taken yet would be gone by that, so nothing is
+ * put off until a vCPU has seen the sleep.
+ */
+static void out_after_sleep(void)
+{
+    static const struct itimerspec soon = { .it_value.tv_sec = 2 };
+
+    if (host_slept() - qatomic_read(&rs->slept) >= SLEPT) {
+        return;
+    }
+    for (unsigned int i = 0; i < MONITOR_MAX_CPUS; i++) {
+        AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
+
+        if (a && a->has_wakes) {
+            timer_settime(a->wakes, 0, &soon, NULL);
+        }
+    }
+}
+
+/*
  * The guest may say at any time that it sets its clock, or be another one after
  * a reset or a load. From then on its counter stands, or goes on as the host's
  * does: what was noted before is of no use. Under the BQL.
@@ -3329,6 +3364,9 @@ static void follow_guest(void)
         qatomic_set(&rs->slept, host_slept());
         rs->mark = mark_counter(first_cpu->accel);
         qatomic_set(&rs->stands, stands);
+        if (stands) {
+            out_after_sleep();
+        }
         vcpus_release(hold, "as the guest's counter changed its way", NULL,
                       NULL);
     }
@@ -3568,6 +3606,9 @@ static void *watch_thread(void *arg)
         bool runs, hangs = false;
 
         g_usleep(G_USEC_PER_SEC);
+        if (qatomic_read(&rs->stands)) {
+            out_after_sleep();
+        }
         if (cpus < MONITOR_MAX_CPUS &&
             qatomic_load_acquire(&rs->watched[cpus])) {
             n++;                /* the monitor's own */
@@ -4295,6 +4336,9 @@ static void *vcpu_thread(void *arg)
      * this would have to wait for watch_thread(), which may look at it now.
      */
     qatomic_set(&rs->watched[cpu->cpu_index], NULL);
+    if (cpu->accel->has_wakes) {
+        timer_delete(cpu->accel->wakes);
+    }
     here = NULL;
     if (cpu->accel->schedstat >= 0) {
         close(cpu->accel->schedstat);

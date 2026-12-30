@@ -25,6 +25,10 @@ import time
 import child
 
 
+HOLD = 16                       # in what SLEPT.SO has of the host
+VCPUS = 4                       # as -smp says
+
+
 class Slow(Exception):
     """The host took so long that what the counter did shows nothing"""
 
@@ -37,7 +41,7 @@ class Machine:
         self.file = os.memfd_create("slept")
         self.slept = 0
         self.began = time.monotonic()
-        os.write(self.file, bytes(16))
+        os.write(self.file, bytes(32))
         Machine.qemu = self.qemu = subprocess.Popen(
             command + ["-monitor", "none", "-qmp", "stdio"],
             env={**os.environ, "LD_PRELOAD": preload,
@@ -88,6 +92,22 @@ class Machine:
         os.pwrite(self.file, struct.pack("<qq", self.slept, anew * took), 0)
         os.kill(self.qemu.pid, signal.SIGCONT)
         time.sleep(1.5)
+
+    def sleep_at_the_door(self, seconds):
+        """All vCPUs have looked for a sleep, and are about to go in. In truth
+        one may be, but then others look soon and get it out."""
+        self.ask("stop")
+        os.pwrite(self.file, struct.pack("<q", 1), HOLD)
+        self.ask("cont")
+        end = time.monotonic() + 20
+        while struct.unpack("<q", os.pread(self.file, 8, HOLD + 8))[0] < VCPUS:
+            assert time.monotonic() < end, "not all vCPUs go in"
+            time.sleep(0.01)
+        os.kill(self.qemu.pid, signal.SIGSTOP)
+        os.waitid(os.P_PID, self.qemu.pid, os.WSTOPPED | os.WNOWAIT)
+        time.sleep(0.05)
+        os.pwrite(self.file, bytes(8), HOLD)
+        self.sleep(seconds, False)
 
     def stop(self, seconds):
         self.stopped = time.monotonic()
@@ -179,9 +199,12 @@ def main():
 
     assert machine.stepped(sleep_in_a_stop, 0)
     assert machine.stepped(lambda: machine.stop(3), 0)
+    for _ in range(3):
+        assert machine.stepped(lambda: machine.sleep_at_the_door(3), 0)
+        stood.append(machine.stood)
     assert not machine.wrong(), machine.wrong()
     found = steps(machine)
-    assert len(found) == 3, found
+    assert len(found) == 6, found
     assert all(abs(f - s) < 0.1 for f, s in zip(found, stood)), (found, stood)
     machine.end()
 
@@ -201,12 +224,12 @@ def main():
     # A guest that is no longer the one that had it, behind the same stop:
     # nothing is taken off, or the counter would go back.
     machine.stands(True)
-    machine.sleep(1, False)
+    machine.sleep(3, False)
     machine.ask("stop")
     machine.stands(False)
     assert machine.stepped(lambda: machine.stop(3), 1)
     machine.stands(True)
-    machine.sleep(1, False)
+    machine.sleep(3, False)
     machine.ask("stop")
     machine.ready.clear()
     machine.ask("system_reset")
