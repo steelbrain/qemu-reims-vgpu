@@ -61,7 +61,8 @@ timer, which takes Rootstock 0.1.0-beta.6 or later. A machine can't be saved.
 While it is paused its clock stands if the guest sets its time of day itself as
 it goes on, as macOS does with ``reims-graphics-pci``, and otherwise it goes on.
 All this has run on one PC, with Windows 11 and an Intel Core of the 8th
-generation, and macOS 27 on another, with AMD's Zen 4.
+generation. On AMD's CPUs one PC has been tried, with a Zen 4 and Windows 11:
+macOS 27 came to its desktop there, and pausing it wasn't tried.
 
 A guest
 -------
