@@ -259,8 +259,16 @@ struct RootstockState {
     bool store_held;            /* no more lists: the machine stands */
     bool writes;                /* the thread for lists is at one */
     /* How a vCPU reads what the host has in memory */
-    enum { READ_BLIND, READ_NOWAIT, READ_LOOKS } at_once;
-    uint8_t *store_look;        /* for READ_LOOKS: all_in_memory() */
+    enum { READ_BLIND, READ_NOWAIT, READ_COUNTS, READ_LOOKS } at_once;
+    uint8_t *store_look;        /* for the last two: all_in_memory() */
+    /*
+     * For READ_COUNTS, one for each block of read-around.h: how many reads from
+     * the disk may still be on their way there. Atomic
+     */
+    unsigned int *coming;
+    QemuMutex come_lock;        /* of the next one */
+    QemuCond come_cond;
+    GArray *asked;              /* of Asked: what come_thread() will look at */
     unsigned int reads[N_READS]; /* atomic: how they went, for the log */
     QSLIST_HEAD(, FetchBuffer) spent; /* atomic: to be freed */
     QemuMutex fetch_lock;       /* of these. A vCPU never waits for it. */
@@ -987,6 +995,141 @@ typedef struct AheadRun {
 } AheadRun;
 
 /*
+ * Whether all of a read is in memory, by the mapping that is there to be asked
+ * about: nobody looks into it. A page on its way from the disk does not count.
+ */
+static bool all_in_memory(uint64_t at, uint64_t len)
+{
+    const uint64_t page = qemu_real_host_page_size();
+    uint64_t from = ROUND_DOWN(at, page);
+    unsigned int n = DIV_ROUND_UP(at + len - from, page);
+    unsigned char is[MiB / (4 * KiB) + 1];
+
+    if (n > sizeof(is) || mincore(rs->store_look + from, n * page, is) < 0) {
+        return false;
+    }
+    for (unsigned int i = 0; i < n; i++) {
+        if (!(is[i] & 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* No file system brings in more than this behind what it was asked for. */
+#define BEYOND  (2 * MiB)
+
+/* A part of the file that the kernel was asked to read */
+typedef struct Asked {
+    uint64_t at, end;
+} Asked;
+
+/*
+ * [@at, @end) is about to be read from the disk, or @n is -1 and that is over.
+ * In between cachestat() says that it is there, and to read it waits. Nobody
+ * but us reads the file from the disk, so whoever does says so here, first.
+ */
+static void count_coming(uint64_t at, uint64_t end, int n)
+{
+    if (rs->at_once != READ_COUNTS) {
+        return;
+    }
+    for (; at < end; at = ROUND_DOWN(at, AROUND_BLOCK) + AROUND_BLOCK) {
+        qatomic_add(&rs->coming[at / AROUND_BLOCK], n);
+    }
+}
+
+static bool is_coming(uint64_t at, uint64_t end)
+{
+    for (; at < end; at = ROUND_DOWN(at, AROUND_BLOCK) + AROUND_BLOCK) {
+        if (qatomic_read(&rs->coming[at / AROUND_BLOCK])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Whether what the kernel was asked for has come. A page that neither call sees
+ * was never asked for, or is gone again.
+ */
+static bool has_come(uint64_t at, uint64_t end)
+{
+    const uint64_t page = qemu_real_host_page_size();
+
+    if (all_in_memory(at, end - at)) {
+        return true;
+    }
+    for (at = ROUND_DOWN(at, page); at < end; at += page) {
+        if (!all_in_memory(at, 1) && in_memory(at, page)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Has the kernel read a part of the file, and doesn't wait until it is there.
+ *
+ * A file system may bring in more: bcachefs reads whole extents, and vCPUs
+ * stood for up to 0.35 s at a page behind the end of what was asked for. So for
+ * as long as the ask itself takes, what lies BEYOND it counts too, and then what
+ * of that is on its way.
+ */
+static void ask_ahead(uint64_t at, uint64_t end)
+{
+    const uint64_t page = qemu_real_host_page_size();
+    uint64_t most = MIN(end + BEYOND, rs->store_size);
+    Asked asked = { at, ROUND_UP(end, page) };
+
+    count_coming(at, most, 1);
+    posix_fadvise(rs->store_fd, at, end - at, POSIX_FADV_WILLNEED);
+    if (rs->at_once != READ_COUNTS) {
+        return;
+    }
+    while (asked.end < most && !has_come(asked.end, asked.end + page)) {
+        asked.end += page;
+    }
+    asked.end = MIN(ROUND_UP(asked.end, AROUND_BLOCK), most);
+    count_coming(asked.end, most, -1);
+    /* Only now: all of its pages are on their way, or never will be. */
+    QEMU_LOCK_GUARD(&rs->come_lock);
+    g_array_append_val(rs->asked, asked);
+    qemu_cond_signal(&rs->come_cond);
+}
+
+/*
+ * Ends the count of what was read ahead. This one may ask mincore(): when that
+ * waits for whoever changes the process's memory map, no vCPU does.
+ */
+static void *come_thread(void *arg)
+{
+    g_autoptr(GArray) left = g_array_new(false, false, sizeof(Asked));
+
+    for (;;) {
+        WITH_QEMU_LOCK_GUARD(&rs->come_lock) {
+            while (!left->len && !rs->asked->len) {
+                qemu_cond_wait(&rs->come_cond, &rs->come_lock);
+            }
+            g_array_append_vals(left, rs->asked->data, rs->asked->len);
+            g_array_set_size(rs->asked, 0);
+        }
+        for (unsigned int i = left->len; i--;) {
+            const Asked asked = g_array_index(left, Asked, i);
+
+            if (has_come(asked.at, asked.end)) {
+                count_coming(asked.at, asked.end, -1);
+                g_array_remove_index_fast(left, i);
+            }
+        }
+        if (left->len) {
+            g_usleep(2000);
+        }
+    }
+    return NULL;
+}
+
+/*
  * Has the host's kernel read [@at, @end) of the file, as far as the limit goes:
  * what comes behind it is read when it is wanted. The kernel would fill its
  * memory with a hole's zeros too, so not the holes. And by small pieces: of a
@@ -1023,7 +1166,7 @@ static void read_ahead(uint64_t at, uint64_t end, unsigned int start,
         around_seen(rs->around, at, at + n);
         here = MIN(MAX(in_memory(at, n), 0), n);
         if (here < n) {
-            posix_fadvise(rs->store_fd, at, n, POSIX_FADV_WILLNEED);
+            ask_ahead(at, at + n);
         }
         WITH_QEMU_LOCK_GUARD(&rs->ahead_lock) {
             if (rs->ahead_start != start) {
@@ -1443,28 +1586,6 @@ static void tell_reads(void)
     }
 }
 
-/*
- * Whether all of a read is in memory, by the mapping that is there to be asked
- * about: nobody looks into it. A page on its way from the disk does not count.
- */
-static bool all_in_memory(uint64_t at, uint64_t len)
-{
-    const uint64_t page = qemu_real_host_page_size();
-    uint64_t from = ROUND_DOWN(at, page);
-    unsigned int n = DIV_ROUND_UP(at + len - from, page);
-    unsigned char is[MiB / (4 * KiB) + 1];
-
-    if (n > sizeof(is) || mincore(rs->store_look + from, n * page, is) < 0) {
-        return false;
-    }
-    for (unsigned int i = 0; i < n; i++) {
-        if (!(is[i] & 1)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool look_at_store(void)
 {
     uint64_t size = ROUND_UP(rs->store_size, qemu_real_host_page_size());
@@ -1478,11 +1599,15 @@ static bool look_at_store(void)
  * Finds out how to read what is in memory without waiting for the disk.
  *
  * Not every file system can say that a read would wait: bcachefs, NFS and tmpfs
- * can't. Before Linux 6.5 there is no cachestat() to say when it would wait
- * even so. There a vCPU looks first, and then reads: that can wait for the
- * process's memory map, or for a page that went in between, but all through a
- * thread is far worse. Nearly everything is in memory, and each piece would
- * come too late.
+ * can't. There a vCPU asks cachestat(), which counts what is on its way as
+ * well, and what is on its way we count by ourselves. A page that goes between
+ * the question and the read is waited for.
+ *
+ * Before Linux 6.5 there is no cachestat(). There a vCPU asks mincore(), which
+ * needs the lock of the process's memory map. It waits for whoever changes
+ * that, and for whom that one waits: up to 0.38 s were seen, all vCPUs at once.
+ * But all through a thread is far worse. Nearly everything is in memory, and
+ * each piece would come too late.
  *
  * Any of it may wait to store the time of access, where that is not to be had
  * without: store_no_atime(). Then too the file is another user's, and mincore()
@@ -1504,8 +1629,14 @@ static void try_reads(void)
         how = "are tried without waiting";
     } else if (look_at_store() && pread(rs->store_fd, page, 4 * KiB, 0) >= 0 &&
                all_in_memory(0, 4 * KiB)) {
-        rs->at_once = READ_LOOKS;
-        how = "look first whether they would wait";
+        if (in_memory(0, 4 * KiB) >= 0) {
+            rs->coming = g_new0(unsigned int, around_blocks(rs->store_size));
+            rs->at_once = READ_COUNTS;
+            how = "look first, and wait for nobody";
+        } else {
+            rs->at_once = READ_LOOKS;
+            how = "look first whether they would wait";
+        }
     } else {
         rs->at_once = READ_BLIND;
         how = "all go through a thread";
@@ -1651,7 +1782,7 @@ static void read_around(uint64_t at, uint64_t len)
 
     while (at < end) {
         at = around_next(rs->around, at, end, &from);
-        posix_fadvise(rs->store_fd, from, at - from, POSIX_FADV_WILLNEED);
+        ask_ahead(from, at);
     }
 }
 
@@ -1683,12 +1814,14 @@ static void *fetch_thread(void *arg)
         f->state = FETCH_BEGUN;
         qemu_mutex_unlock(&rs->fetch_lock);
         free_spent();
+        count_coming(f->at, f->at + f->len, 1);
         read_around(f->at, f->len);
         buffer = g_malloc(sizeof(*buffer) + f->len);
         buffer->users = 1;
         if (!store_read(buffer->bytes, f->at, f->len)) {
             g_free(g_steal_pointer(&buffer));
         }
+        count_coming(f->at, f->at + f->len, -1);
         qemu_mutex_lock(&rs->fetch_lock);
         f->buffer = buffer;
         f->state = buffer ? FETCH_DONE : FETCH_FAILED;
@@ -1702,14 +1835,16 @@ static void *fetch_thread(void *arg)
 
 /*
  * Whether all pages of a read are in memory, or on their way there from the
- * disk. To ask takes no lock and begins nothing.
+ * disk, where the read itself will say so. To ask takes no lock and begins
+ * nothing. The count comes last: it goes up before the first page is there.
  */
 static bool may_be_read(uint64_t at, uint64_t len)
 {
     const uint64_t page = qemu_real_host_page_size();
     uint64_t from = ROUND_DOWN(at, page), end = ROUND_UP(at + len, page);
 
-    return in_memory(from, end - from) >= (int64_t)(end - from);
+    return in_memory(from, end - from) >= (int64_t)(end - from) &&
+           (rs->at_once != READ_COUNTS || !is_coming(from, end));
 }
 
 /*
@@ -1728,14 +1863,15 @@ static uint32_t read_one(const MonitorItem *item, ReadSteps *steps)
         return 2;
     }
     if (rs->at_once != READ_BLIND) {
-        bool looks = rs->at_once == READ_LOOKS;
-        bool there = looks ? all_in_memory(item->to, item->len) :
-                             may_be_read(item->to, item->len);
+        int flags = rs->at_once == READ_NOWAIT ? RWF_NOWAIT : 0;
+        bool there = rs->at_once == READ_LOOKS ?
+                     all_in_memory(item->to, item->len) :
+                     may_be_read(item->to, item->len);
         ssize_t n = -1;
 
         step_done(steps, &steps->ask);
         if (there) {
-            n = preadv2(rs->store_fd, &to, 1, item->to, looks ? 0 : RWF_NOWAIT);
+            n = preadv2(rs->store_fd, &to, 1, item->to, flags);
             step_done(steps, &steps->copy);
         }
         qatomic_inc(&rs->reads[n == item->len ? READ_AT_ONCE :
@@ -1858,6 +1994,13 @@ static void store_threads(void)
     /* There is nothing to do before the machine's first reset. */
     qatomic_set(&rs->store_held, true);
     try_reads();
+    if (rs->at_once == READ_COUNTS) {
+        qemu_mutex_init(&rs->come_lock);
+        qemu_cond_init(&rs->come_cond);
+        rs->asked = g_array_new(false, false, sizeof(Asked));
+        qemu_thread_create(&thread, "rootstock-come", come_thread, NULL,
+                           QEMU_THREAD_DETACHED);
+    }
     qemu_thread_create(&thread, "rootstock-store", list_thread, NULL,
                        QEMU_THREAD_DETACHED);
     for (int i = 0; i < FETCHERS; i++) {
