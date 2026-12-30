@@ -80,15 +80,16 @@ static bool cpu_was_tried(LeafFn *leaf, unsigned int *family,
         /* AMD's Zen 4: Zen 3 has the same family, and no AVX-512 */
         return *family == 0x19 && leaf(7).ebx & 1 << 16;
     }
-    /* Intel's Core of the 13th generation */
+    /* Intel's Core of the 8th generation for desktops, and of the 13th */
     return maker.ebx == 0x756e6547 && *family == 6 &&
-           (*model == 0xb7 || *model == 0xba || *model == 0xbf);
+           (*model == 0x9e ||
+            *model == 0xb7 || *model == 0xba || *model == 0xbf);
 }
 
 G_NORETURN void tell_check(const char *check, LeafFn *leaf, const char *place,
                            Error *err)
 {
-    /* 14 and 15 have run on AMD's Zen 4, and not on Intel yet. */
+    /* 15 has run on AMD's Zen 4, and not on Intel yet. */
     static const char *const macos[] = { "14", "15", "26", "27" };
     unsigned int family, model;
     size_t major = strcspn(check, ".");
