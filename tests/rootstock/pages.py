@@ -119,7 +119,8 @@ def main():
     enough = KERNELS + LEFT
     for limit, pieces, place in (
             ("max", None, 96), (5 << 30, None, 96), ("max", enough, 96),
-            ("max", enough - 1, 96), ("max", enough, KERNELS * 2),
+            ("max", enough - 1, 96), ("max", LEFT, 96), ("max", LEFT - 1, 96),
+            ("max", enough, KERNELS * 2),
             ("max", enough, KERNELS * 2 - 2), ("max", enough, 97),
             ("max", enough, 0xfffe)):
         with open(f"{folder}/limit", "w") as f:
@@ -144,11 +145,17 @@ def main():
                 place >= KERNELS * 2 and place % 2 == 0)
         if not fits or min(before, free_blocks()) >= 1024:
             assert len(kernels) == (KERNELS if fits else 0), (size, taken)
-        # A host that has none is asked for one, and for no more. Where it has
-        # few or is slow, the thread that looks ahead takes others, far below.
+        # Where the host has few, none is asked for at the start, and else no
+        # more than one that it doesn't have. And where it has few or is slow,
+        # the thread that looks ahead takes others, far below.
+        first = int(re.search(r"It has (\d+) MiB from the start", said)[1])
+        if pieces and pieces < LEFT:
+            assert not first, first
+        else:
+            assert first or min(before, free_blocks()) < 1024, before
         ends = [end - BLOCK * i for i in (1, 2, 3)]
         taken = [a for a in taken[len(kernels):] if a >= end // 2][:3]
-        assert taken and taken == ends[:len(taken)], (size, taken)
+        assert not first or taken and taken == ends[:len(taken)], (size, taken)
         print(f"large pages: {len(kernels)} blocks for the kernel's code, of a "
               f"monitor with {size} MiB, where the host has "
               f"{pieces or 'its own'} free, {place} MiB before the end")
