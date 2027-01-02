@@ -343,6 +343,8 @@ struct ReimsGraphicsPCIState {
      * on a device made with one (reims_graphics_connected_set).
      */
     uint32_t connected;
+    /* Host policy, deliberately outside VMState. */
+    bool clipboard;
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
@@ -2303,6 +2305,29 @@ static void reims_graphics_pool_reserve(ReimsGraphicsPCIState *s)
 #endif
 }
 
+/* The property supplies the initial policy. Once realized the device owns it. */
+static bool reims_graphics_clipboard_get(Object *obj, Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+
+    return s->device ? rvg_graphics_device_clipboard_enabled(s->device)
+                     : s->clipboard;
+}
+
+static void reims_graphics_clipboard_set(Object *obj, bool enabled,
+                                         Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+
+    if (s->device &&
+        rvg_graphics_device_set_clipboard_enabled(s->device, enabled) != RVG_OK) {
+        error_setg(errp, "%s: could not set clipboard sharing",
+                   TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    s->clipboard = enabled;
+}
+
 /*
  * The `connected` property's get: which displays are plugged in, display i
  * where bit i is set; 0 for a device without a connected state.
@@ -3835,6 +3860,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     config.display_count = s->displays;
     /* Which displays are plugged in, where they have a connected state. */
     config.connected_displays = s->connected;
+    config.clipboard_disabled = !s->clipboard;
     /*
      * With an incoming migration, a VM's saved state among them, the device
      * takes nothing of the GPU before its load has the guest's memory again.
@@ -4147,6 +4173,11 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
     device_class_set_props(dc, reims_graphics_pci_properties);
+    object_property_set_default_bool(
+        object_class_property_add_bool(klass, "clipboard",
+                                       reims_graphics_clipboard_get,
+                                       reims_graphics_clipboard_set),
+        true);
     object_class_property_add(klass, "connected", "uint32",
                               &uint32_type_info, reims_graphics_connected_get,
                               reims_graphics_connected_set, NULL, NULL);

@@ -170,11 +170,34 @@ static void test_refused_create(void)
 #endif
 }
 
+static void test_clipboard(void)
+{
+    const char *path = "/machine/peripheral/gpu";
+    QTestState *s;
+
+    if (!device_starts()) {
+        g_test_skip("the reims-graphics device does not start here");
+        return;
+    }
+    s = qtest_init(DEVICE ",id=gpu");
+    g_assert_true(qtest_qom_get_bool(s, path, "clipboard"));
+    qtest_qom_set_bool(s, path, "clipboard", false);
+    g_assert_false(qtest_qom_get_bool(s, path, "clipboard"));
+    qtest_qom_set_bool(s, path, "clipboard", true);
+    g_assert_true(qtest_qom_get_bool(s, path, "clipboard"));
+    qtest_quit(s);
+
+    s = qtest_init(DEVICE ",id=gpu,clipboard=off");
+    g_assert_false(qtest_qom_get_bool(s, path, "clipboard"));
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     /* No window of the library's at the host */
     g_setenv("REIMS_VGPU_WINDOW", "0", true);
+    qtest_add_func("/reims-graphics/clipboard", test_clipboard);
     qtest_add_func("/reims-graphics/load/first-run", test_first_run);
     qtest_add_func("/reims-graphics/check/beside-machine",
                    test_check_beside_machine);
