@@ -4046,6 +4046,8 @@ static void own_reset(void)
         own->index = cpus;
         make_vcpu(&own->a, own->index);
         own->holds = 1;
+        /* A guest's reset changes no state that own_go() would be told of. */
+        own->runs = runstate_is_running();
         own->there = true;
         qemu_thread_create(&own->thread, "rootstock-own", own_thread, own,
                            QEMU_THREAD_DETACHED);

@@ -218,6 +218,16 @@ wait $!
 grep "lines of the log are lost" "$dir/log"
 grep -q "all tests passed" "$dir/log"
 
+# The monitor's own vCPU runs also if the host has a CPU for it only later.
+if [ "$own" = 1 ]; then
+    rm -f "$dir/store"
+    python3 "$here/later.py" "$qemu" -M "$machine" \
+        -accel rootstock,monitor="$dir/monitor.bin",store="$dir/store" \
+        -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
+else
+    left="$left; a vCPU of the monitor's own from a reset on"
+fi
+
 # A debugger sees the ARM registers and memory.
 rm "$dir/store"
 python3 "$here/debug.py" "$qemu" -M "$machine" \
