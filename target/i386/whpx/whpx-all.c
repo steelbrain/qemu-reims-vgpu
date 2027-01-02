@@ -12,6 +12,7 @@
 #include "cpu.h"
 #include "qemu/typedefs.h"
 #include "system/address-spaces.h"
+#include "system/first-touch.h"
 #include "system/ioport.h"
 #include "gdbstub/helpers.h"
 #include "qemu/accel.h"
@@ -2894,6 +2895,13 @@ int whpx_vcpu_run(CPUState *cpu)
 
         switch (vcpu->exit_ctx.ExitReason) {
         case WHvRunVpExitReasonMemoryAccess:
+            /* To a page that is mapped: it may be one Windows only reserved. */
+            if (!vcpu->exit_ctx.MemoryAccess.AccessInfo.GpaUnmapped &&
+                first_touch(vcpu->exit_ctx.MemoryAccess.Gpa) !=
+                FIRST_TOUCH_NONE) {
+                ret = 0;
+                break;
+            }
             ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx,
                                   exclusive_step_mode == WHPX_STEP_NONE);
             break;

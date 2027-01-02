@@ -1,6 +1,9 @@
 common_ss.add(files('accel-common.c'))
 system_ss.add(files('accel-system.c', 'accel-blocker.c', 'accel-qmp.c', 'accel-irq.c',
                     'vcpu-gate.c'))
+if host_os == 'windows'
+  system_ss.add(files('first-touch-win32.c'))
+endif
 user_ss.add(files('accel-user.c'))
 
 subdir('tcg')

@@ -3999,6 +3999,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     base = rvg_graphics_device_region(s->device, &size);
     memory_region_init_ram_ptr(&s->region, OBJECT(dev),
                                "reims-graphics-pci.region", size, base);
+    /* On Windows the library commits a page of it as it is first touched. */
+    s->region.first_touch = true;
 #ifdef CONFIG_LINUX
     /*
      * A memfd of the library's, like the guest's RAM: khugepaged keeps off it,

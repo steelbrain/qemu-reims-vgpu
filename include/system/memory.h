@@ -574,6 +574,8 @@ struct MemoryRegion {
     bool unmergeable;
     uint8_t dirty_log_mask;
     bool is_iommu;
+    /* RAM whose pages Windows may have only reserved (system/first-touch.h) */
+    bool first_touch;
     RAMBlock *ram_block;
     Object *owner;
     /* owner as TYPE_DEVICE. Used for re-entrancy checks in MR access hotpath */

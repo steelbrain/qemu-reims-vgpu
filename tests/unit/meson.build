@@ -67,6 +67,8 @@ tests = {
   'test-reims-pool-asks': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
+  # all code tested by test-first-touch is inside system/first-touch.h
+  'test-first-touch': [],
   # all code tested by test-whpx-dirty is inside system/whpx-dirty.h
   'test-whpx-dirty': [],
   # all code tested by test-arm-gtimer is inside target/arm/gtimer-count.h

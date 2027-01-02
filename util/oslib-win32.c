@@ -952,6 +952,28 @@ int qemu_ftruncate64(int fd, int64_t length)
     return res ? 0 : -1;
 }
 
+int qemu_win32_commit_at(void *ptr, size_t room)
+{
+    MEMORY_BASIC_INFORMATION page;
+    size_t at, from;
+
+    if (!VirtualQuery(ptr, &page, sizeof(page))) {
+        return 0;
+    }
+    if (page.State == MEM_COMMIT) {
+        /* Another thread may have done it since the access. */
+        return page.Type == MEM_PRIVATE && page.Protect == PAGE_READWRITE;
+    }
+    if (page.State != MEM_RESERVE) {
+        return 0;
+    }
+    at = (uint8_t *)ptr - (uint8_t *)page.AllocationBase;
+    from = QEMU_ALIGN_DOWN(at, QEMU_WIN32_COMMIT_PIECE);
+    return VirtualAlloc((uint8_t *)page.AllocationBase + from,
+                        MIN(QEMU_WIN32_COMMIT_PIECE, at + room - from),
+                        MEM_COMMIT, PAGE_READWRITE) ? 1 : -ENOMEM;
+}
+
 int qemu_win32_raise_low_threads(void)
 {
     THREADENTRY32 entry = { .dwSize = sizeof(entry) };

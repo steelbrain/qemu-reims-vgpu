@@ -283,6 +283,18 @@ void *qemu_win32_ram_alloc(size_t size, uint64_t *align, HANDLE *h,
                            Error **errp);
 void qemu_win32_map_free(void *ptr, HANDLE h, Error **errp);
 
+/* What one touch of reserved memory commits, from a multiple of it on */
+#define QEMU_WIN32_COMMIT_PIECE (2 * 1024 * 1024)
+
+/*
+ * Commits the piece of reserved memory that @ptr lies in, counted from the
+ * reservation's first byte, and no byte from @ptr + @room on. 1: the page at
+ * @ptr is committed now, by this call or by another thread's. 0: there is
+ * nothing to commit, as it was committed before or is not reserved. -ENOMEM:
+ * Windows refuses the charge.
+ */
+int qemu_win32_commit_at(void *ptr, size_t room);
+
 #ifdef __cplusplus
 }
 #endif
