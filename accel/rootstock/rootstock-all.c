@@ -23,6 +23,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -1895,6 +1896,7 @@ static void reads_now(unsigned int index, uint32_t place, uint32_t count)
     uint64_t at = qatomic_load_acquire(&shared()->reads_at);
     const int64_t begin = g_get_monotonic_time();
     ReadSteps steps = { .at = begin };
+    struct rusage was, is;              /* this thread's alone */
     uint32_t said[4] = { 0 };
     uint64_t bytes = 0;
     unsigned int more;
@@ -1909,6 +1911,7 @@ static void reads_now(unsigned int index, uint32_t place, uint32_t count)
         store_broken("call for reads", (uint64_t)count << 16 | place);
         return;
     }
+    getrusage(RUSAGE_THREAD, &was);
     items = (MonitorItem *)(rs->low + at) + place;
     for (uint32_t i = 0; i < count; i++) {
         const MonitorItem item = items[i];
@@ -1927,15 +1930,21 @@ static void reads_now(unsigned int index, uint32_t place, uint32_t count)
         drop_taken(&steps);
     }
     if (tell_slow(&slow, steps.at - begin, steps.at, &more)) {
+        getrusage(RUSAGE_THREAD, &is);
         log_later("rootstock: translation file: vCPU %u's call for %u reads of "
                   "%" PRIu64 " KiB took %.1f ms: asking what is in memory "
                   "%.1f, reading that %.1f, the search for what a thread has read %.1f, taking "
                   "that %.1f%s. %u are done, %u failed, %u are to be asked for "
-                  "again; %u others over %d ms before",
+                  "again; %u others over %d ms before. Meanwhile its thread "
+                  "began to read %ld KiB from the disk, had %ld page faults, "
+                  "and left the CPU %ld times to wait and %ld times for others",
                   index, count, bytes / KiB, (steps.at - begin) / 1000.0,
                   steps.ask / 1000.0, steps.copy / 1000.0,
                   steps.search / 1000.0, steps.take / 1000.0, steps.held ? ", and the lock was held" :
-                  "", said[1], said[2], said[3], more, SLOW / 1000);
+                  "", said[1], said[2], said[3], more, SLOW / 1000,
+                  (is.ru_inblock - was.ru_inblock) / 2,
+                  is.ru_minflt - was.ru_minflt + is.ru_majflt - was.ru_majflt,
+                  is.ru_nvcsw - was.ru_nvcsw, is.ru_nivcsw - was.ru_nivcsw);
     }
 }
 
