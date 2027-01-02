@@ -42,6 +42,7 @@
 #include "system/accel-blocker.h"
 #include "system/address-spaces.h"
 #include "system/cpus.h"
+#include "system/first-touch.h"
 #include "system/guest-clock.h"
 #include "system/memory.h"
 #include "system/rootstock.h"
@@ -1119,6 +1120,11 @@ static int do_access(AccelCPUState *a, unsigned int index,
         return 0;
     }
     if (is_memory(at, access->AccessInfo.AccessType == WHvMemoryAccessWrite)) {
+        /* A device's memory may be only reserved where nobody used it yet. */
+        if (at >= rs->low_used &&
+            first_touch(at >= low ? at - low : at) == FIRST_TOUCH_REFUSED) {
+            return 0;
+        }
         return access_again(a, out);
     }
     if (!read_mov(access->InstructionBytes,
@@ -1136,6 +1142,14 @@ static int do_access(AccelCPUState *a, unsigned int index,
         return -1;
     }
     at = at >= low ? at - low : at;
+    /*
+     * The same, while its range is only being mapped: QEMU does the access,
+     * which may end in the next piece.
+     */
+    if (first_touch(at) == FIRST_TOUCH_REFUSED ||
+        first_touch(at + mov.bytes - 1) == FIRST_TOUCH_REFUSED) {
+        return 0;
+    }
     names[1] = WHvX64RegisterRax + mov.reg;
     MUST(WHvGetVirtualProcessorRegisters, rs->partition, index, names, 2,
          values);
